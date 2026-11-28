@@ -486,8 +486,11 @@ enum TerminalAppleEvents {
         return try inputMetadata(tty:tty,windowID:windowID,owner:owner)
     }
 
-    private static func send(_ event:NSAppleEventDescriptor, owner:TerminalProcessIdentity, timeout:TimeInterval, readOnly:Bool) throws -> NSAppleEventDescriptor {
-        let budget = min(timeout,2)
+    private static func send(_ event:NSAppleEventDescriptor, owner:TerminalProcessIdentity, timeout:TimeInterval, readOnly:Bool,
+                             purpose: RemoteTerminalPerformance.NativePurpose = .other) throws -> NSAppleEventDescriptor {
+        // The monitor passes the remaining time for the entire scan to each event.
+        // Cutting it short here can open the whole host circuit while Terminal is replying.
+        let budget = min(timeout, readOnly && purpose == .monitor ? 5 : 2)
         guard budget > 0 else { throw AutomationIPC.Failure.timeout }
         return try AutomationIPC.shared.run(host:ScreenHost.terminal.title,readOnly:readOnly,budget:budget) {
             guard TerminalProcessLookup.identity(pid:owner.pid) == owner else { throw AutomationIPC.Failure.invalidated }
@@ -586,7 +589,7 @@ enum TerminalAppleEvents {
                 targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid), returnID: -1, transactionID: 0)
             event.setParam(subject, forKeyword: aeCode("----"))
             let reply: NSAppleEventDescriptor
-            do { reply = try send(event,owner:owner,timeout:timeout,readOnly:true) }
+            do { reply = try send(event,owner:owner,timeout:timeout,readOnly:true,purpose:purpose) }
             catch {
                 if [-1743, -1744].contains((error as NSError).code) { throw TerminalAdapterError.permissionDenied }
                 throw error
