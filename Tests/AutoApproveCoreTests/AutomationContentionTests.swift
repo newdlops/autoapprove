@@ -128,13 +128,43 @@ extension ApprovalTests {
         },true)
     }
 
+    @MainActor func testMonitoringActivityFollowsTerminalSessions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(directory: root)
+        try paths.prepare()
+        let store = try AuditStore(path: paths.database)
+        try store.set("terminalEnabled","true")
+        try store.set("screenHost.iterm.enabled","true")
+        let adapter = ScreenHostAdapter(screens:{ _ in .init() }, approve:{ _,_,_ in .missingTarget }, reveal:{ _ in nil })
+        let engine = try ApprovalEngine(paths: paths, processReader: { [] }, screenAdapters:[.terminal:adapter,.iterm:adapter])
+        defer { engine.stop() }
+        try engine.start()
+        try expect(engine.sessionMonitoringActivity == nil)
+        var session = AgentSession(id:"process:fixture",agent:.codex,pid:42,started:"fixture",tty:"/dev/ttys621",cwd:root.path,terminal:.terminal)
+        engine.updateDiscovery([session],records:[])
+        guard let activity = engine.sessionMonitoringActivity else { throw AppError.message("Expected session monitoring activity") }
+        engine.updateDiscovery([session],records:[])
+        try expect(engine.sessionMonitoringActivity === activity)
+        engine.disconnectScreenHost(.terminal)
+        try expect(engine.sessionMonitoringActivity == nil)
+        session.terminal = .iterm
+        engine.updateDiscovery([session],records:[])
+        try expect(engine.sessionMonitoringActivity != nil)
+        engine.updateDiscovery([],records:[])
+        try expect(engine.sessionMonitoringActivity == nil)
+        engine.updateDiscovery([session],records:[])
+        engine.stop()
+        try expect(engine.sessionMonitoringActivity == nil)
+    }
+
     @MainActor func testMonitorRecoversVerifiedConnectionAfterTimeout() async throws {
         final class Probe: @unchecked Sendable {
             let lock = NSLock()
             var calls = 0
             func read(_ targets: [ScreenTarget]) throws -> TerminalSnapshot {
                 let count = lock.withLock { calls += 1; return calls }
-                if count == 2 { throw AutomationIPC.Failure.timeout }
+                if count == 2 || count == 3 { throw AutomationIPC.Failure.timeout }
                 return TerminalSnapshot(screens:targets.map { TerminalScreen(tty:$0.tty, contents:"Working\nesc to interrupt") })
             }
         }
@@ -146,13 +176,19 @@ extension ApprovalTests {
         let session = AgentSession(id:"fixture",agent:.codex,pid:42,started:"fixture",tty:"/dev/ttys621",cwd:root.path,terminal:.terminal)
         engine.updateDiscovery([session],records:[])
         await engine.connectScreenHost(.terminal)
+        // A background scheduling gap puts the previous frame outside the freshness window.
+        try await Task.sleep(for:.milliseconds(20100))
         await engine.refreshScreenHost(.terminal)
         try expect(engine.snapshot.health.terminalConnected && engine.snapshot.health.terminal.contains("재확인"))
         try expectEqual(engine.snapshot.sessions.first?.channel, .terminalScreen)
         try await Task.sleep(for:.milliseconds(1100))
         await engine.refreshScreenHost(.terminal)
+        try expect(!engine.snapshot.health.terminalConnected)
+        try expectEqual(engine.snapshot.sessions.first?.channel, ApprovalChannel.none)
+        try await Task.sleep(for:.milliseconds(1100))
+        await engine.refreshScreenHost(.terminal)
         try expect(engine.snapshot.health.terminalConnected && engine.snapshot.health.terminal.contains("연결됨"))
-        try expectEqual(probe.lock.withLock { probe.calls },3)
+        try expectEqual(probe.lock.withLock { probe.calls },4)
     }
 
     func testBlockedAutomationIsolation() async throws {

@@ -426,6 +426,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var pollTask: Task<Void, Never>?
     private var historyPollTask: Task<Void, Never>?
     private var screenPollTasks: [ScreenHost: Task<Void, Never>] = [:]
+    package private(set) var sessionMonitoringActivity: NSObjectProtocol?
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
     private var unchangedScreenReads: [ScreenHost: Int] = [:]
     // Each session keeps its own monitor cadence. One question screen must not
@@ -997,6 +998,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     do { try await Task.sleep(for: .seconds(4)) } catch { break }
                 }
             }
+            updateSessionMonitoringActivity()
             startObservationPolling()
             startMouseActivityPolling()
             let observation = keepAwakeSignal.observe()
@@ -1075,6 +1077,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         webQuestions.clear()
         tmuxRelay.stop()
         revision &+= 1; pollTask?.cancel(); pollTask = nil
+        updateSessionMonitoringActivity()
         historyPollTask?.cancel(); historyPollTask = nil
         for task in screenPollTasks.values { task.cancel() }; screenPollTasks.removeAll()
         requestedScreenRefresh.removeAll()
@@ -9093,6 +9096,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return result
     }
 
+    private func updateSessionMonitoringActivity() {
+        let needed = pollTask != nil && sessions.values.contains { session in
+            guard session.phase != .ended, session.agent != .shell,
+                  session.terminal == .terminal || session.terminal == .iterm,
+                  let host = ScreenHost(kind: session.terminal) else { return false }
+            return screenConnections[host]?.enabled == true
+        }
+        if needed, sessionMonitoringActivity == nil {
+            sessionMonitoringActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Terminal 및 iTerm2 세션 연결 감시")
+        } else if !needed, let activity = sessionMonitoringActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            sessionMonitoringActivity = nil
+        }
+    }
+
     private func startObservationPolling() {
         guard pollTask != nil, !remoteInputStopped, !Task.isCancelled else { return }
         if historyPollTask == nil {
@@ -9812,6 +9831,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let added = (nextPolling[host] ?? []).subtracting(previousPolling[host] ?? [])
             requestScreenRefresh(host, ids: Set(added.map(\.sessionID)))
         }
+        updateSessionMonitoringActivity()
         if previousPolling != nextPolling {
             let monitored = Set(nextPolling.values.flatMap { $0.map(\.sessionID) })
             screenReadAt = screenReadAt.filter { monitored.contains($0.key) }
@@ -10047,6 +10067,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let connectID = UUID()
         screenConnections[host,default:ScreenConnection()].connectID = connectID
         screenConnections[host]?.enabled = true
+        updateSessionMonitoringActivity()
         screenConnections[host]?.admissionMisses = 0
         screenConnections[host]?.batchSize = RemoteTerminalPolling.BatchSize()
         if screenAdapters[host]?.usesHostIPC == true {
@@ -10084,6 +10105,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if screenAdapters[host]?.usesHostIPC == true { AutomationIPC.shared.invalidate(host.title) }
         screenConnections[host]?.connectID = nil
         screenConnections[host]?.enabled = false; revision &+= 1
+        updateSessionMonitoringActivity()
         requestedScreenRefresh.removeValue(forKey: host)
         screenPollSignals[host]?.notify()
         unchangedScreenReads[host] = 0
@@ -10380,8 +10402,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
                           (automationEpochs[target.id] ?? automationDefaultEpoch) == automationRuntime.epoch(target.id) else { return false }
                     return true
                 }
+                // After a scheduling gap, allow one fresh read of the same verified
+                // process before dropping its channel. Old frames cannot drive input.
+                let firstMiss = Set(relevant.compactMap { target -> String? in
+                    guard sessions[target.id]?.channel == host.channel, screenReadSucceeded.contains(target.id),
+                          !automationNeedsFreshScreen.contains(target.id) else { return nil }
+                    return target.id
+                })
                 let stillConnected = snapshot.health.screen(host).connected &&
-                    (hostTargets ?? pollingTargets(host)).contains { recentlyConfirmed($0.id) }
+                    (!firstMiss.isEmpty || (hostTargets ?? pollingTargets(host)).contains { recentlyConfirmed($0.id) })
                 updateHealth(host) {
                     $0.connected = stillConnected
                     $0.status = stillConnected ? "화면 조회 지연 · 자동 재확인 중" : "화면 응답 대기 · 자동 재연결 중"
@@ -10390,7 +10419,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     screenReadAt[target.id] = now
                     guard sessions[target.id]?.channel == host.channel else { continue }
                     automationNeedsFreshScreen.insert(target.id)
-                    if !recentlyConfirmed(target.id) {
+                    if !firstMiss.contains(target.id), !recentlyConfirmed(target.id) {
                         sessions[target.id]?.channel = .none
                         screenReadSucceeded.remove(target.id)
                     }
