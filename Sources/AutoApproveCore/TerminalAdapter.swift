@@ -87,6 +87,7 @@ public struct ScreenHostAdapter: Sendable {
     /// Explicit read-only scrollback; never used by monitoring or approval detection.
     public var history: (@Sendable (ScreenTarget) throws -> String)?
     public var approve: @Sendable (ScreenTarget, String, AgentKind) throws -> TerminalDelivery
+    var supportsDirectChildApproval = false
     package var terminalIsInBackground: @Sendable () -> Bool = { false }
     /// nil means the host revealed the tab but reports no window frame to highlight.
     public var reveal: @Sendable (ScreenTarget) throws -> TerminalWindowBounds?
@@ -155,6 +156,7 @@ public struct ScreenHostAdapter: Sendable {
             adapter.identityScreens = { try TerminalAdapter.screens(ttys: $0.map(\.tty), includeCursor: false, freshTitles: true) }
             adapter.checkedTypeLine = { try TerminalAdapter.typeLine(target: $0, text: $1, expected: $2) }
             adapter.typeLine = { try TerminalAdapter.typeLine(target: $0, text: $1) }
+            adapter.supportsDirectChildApproval = true
             adapter.terminalIsInBackground = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID }
             adapter.backgroundInput = { try TerminalDeviceInput.deliverBackground(target: $0, screen: $1, agent: $2, input: $3) }
             if terminalReader == nil { adapter.profileTitles = { try TerminalAppleEvents.profileTitles($0) } }
@@ -175,6 +177,7 @@ public struct ScreenHostAdapter: Sendable {
                 restart: { try ITermAdapter.restart(target:$0,expected:$1,command:$2) },
                 input: { try RemoteTerminalAdapter.input(host: .iterm, target: $0, expected: $1, agent: $2, input: $3) },
                 setTabLabel:{try TerminalTabLabelAdapter.apply(host:.iterm,target:$0,label:$1)})
+            adapter.supportsDirectChildApproval = true
             adapter.profileTitles = { ttys in
                 let snapshot = try ITermAdapter.screens(ttys: ttys, titlesOnly: true)
                 let failed = Set(snapshot.failures.compactMap(\.tty))
@@ -230,7 +233,8 @@ enum AutomationScript {
     static func dialogData(tty: String, expectedScreen: String, agent: AgentKind) throws -> JSONObject {
         guard agent != .shell else { throw AppError.message("일반 셸에는 승인 입력을 전달할 수 없습니다.") }
         guard let prompt = PromptDetector.detect(expectedScreen, agent: agent) else { throw AppError.message("승인 요청의 내용과 선택지를 확인하지 못했습니다.") }
-        return ["tty": tty, "dialog": prompt.dialog, "agent": agent.rawValue, "submitSelected": prompt.isToolPermission || (agent == .codex && CodexChildApprovalNavigation.request(expectedScreen) != nil)]
+        let isOverlay = agent == .codex && CodexChildApprovalNavigation.request(expectedScreen) != nil
+        return ["tty": tty, "dialog": prompt.dialog, "agent": agent.rawValue, "childOverlay": isOverlay, "submitSelected": prompt.isToolPermission || isOverlay]
     }
 }
 
@@ -669,13 +673,25 @@ public enum TerminalAdapter {
             return null;
           }
         }
-        if (app.running()) for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || []) {
-          if (skipClosed(() => tab.tty()) !== target.tty) continue;
+        function approveTab(tab) {
+          if (skipClosed(() => tab.tty()) !== target.tty) return 'missingTarget';
           if (!tab.processes().some(p => p.toLowerCase().includes(target.agent))) return 'agentMissing';
           if (inputHeld()) return 'inputHeld';
           if (tab.tty() !== target.tty || activeDialog(tab.contents()) !== normalize(target.dialog)) return 'screenChanged';
           app.doScript(target.submitSelected ? '' : '1', {in:tab});
           return 'sent';
+        }
+        if (!app.running()) return 'missingTarget';
+        if (target.childOverlay && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
+          const groups = skipClosed(() => app.windows.tabs.whose({tty:target.tty})());
+          if (Array.isArray(groups) && groups.every(Array.isArray)) {
+            const candidates = [].concat(...groups);
+            return candidates.length === 1 ? approveTab(candidates[0]) : 'missingTarget';
+          }
+        }
+        for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || []) {
+          const delivery = approveTab(tab);
+          if (delivery !== 'missingTarget') return delivery;
         }
         return 'missingTarget';
         })();

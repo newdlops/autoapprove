@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import TerminalInputSupport
 #if DEBUG
 @testable import AutoApproveCore
@@ -151,6 +152,47 @@ extension ApprovalTests {
         reopened.updateDiscovery([], records: [])
         reopened.updateDiscovery([session], records: records)
         try expectEqual(reopened.snapshot.sessions.first?.automatic, true, "Rediscovery of the same process restores its saved choice")
+    }
+
+    func testNativeSubagentApprovalsUseOriginalTab() async throws {
+        let target = ScreenTarget(tty: "/dev/fixture", jobPIDs: [42])
+        for host in [ScreenHost.terminal, .iterm] {
+            let probe = ApprovalRecoveryProbeForOverlay()
+            var adapter = ScreenHostAdapter.live(host)
+            adapter.terminalIsInBackground = { false }
+            adapter.input = { _, _, _, _ in probe.record("navigation"); return .screenChanged }
+            adapter.approve = { _, raw, _ in
+                guard raw == navigationOverlay else { return .screenChanged }
+                probe.record("confirm"); return .sent
+            }
+            do {
+                _ = try await CodexChildApprovalNavigation.approve(target: target, initial: navigationOverlay,
+                    parentThreadID: navigationParent, adapter: adapter, host: host, valid: { false })
+                throw AppError.message("A blocked validation unexpectedly dispatched")
+            } catch is AutomationIPC.InputNotStarted {}
+            try expectEqual(probe.calls, [])
+            let result = try await CodexChildApprovalNavigation.approve(target: target, initial: navigationOverlay,
+                parentThreadID: navigationParent, adapter: adapter, host: host, valid: { true })
+            try expect(result.approved && result.confirmedFromOverlay)
+            try expectEqual(probe.calls, ["confirm"])
+
+            let js = JSContext()!
+            js.setObject(navigationOverlay, forKeyedSubscript: "frame" as NSString)
+            js.evaluateScript("""
+            var writes=[];
+            const session={tty:()=>'/dev/fixture',contents:()=>frame,processes:()=>['codex'],variable:()=>42,rows:()=>80,write:x=>writes.push(x.text)};
+            const tabs=()=>[{sessions:()=>[session]}];
+            const windows=()=>[{tabs}];
+            windows.tabs={whose:p=>()=>p.tty==='/dev/fixture'?[[session]]:[]};
+            function Application(){return {frontmost:()=>false,running:()=>true,windows,doScript:x=>writes.push(x)}}
+            """)
+            let script = host == .terminal ? try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: navigationOverlay, agent: .codex)
+                : try ITermAdapter.approvalScript(target: target, expectedScreen: navigationOverlay, agent: .codex)
+            try expectEqual(js.evaluateScript(script)?.toString(), "sent")
+            js.setObject(navigationOwn, forKeyedSubscript: "frame" as NSString)
+            try expectEqual(js.evaluateScript(script)?.toString(), "screenChanged")
+            try expectEqual(js.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]")
+        }
     }
 
     func testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus() async throws {

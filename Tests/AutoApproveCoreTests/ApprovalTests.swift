@@ -700,6 +700,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Native typing: answered permission survives composer repaint",tests.testAnsweredPermissionSurvivesManualComposerRepaints),
             ("Native typing: host isolation and physical idle",tests.testNativeTypingActivitySeparatesHostsAndPhysicalIdle),
             ("Native typing: uncertain child permission preserves the saved preference and the next request",tests.testChildApprovalUncertaintyPreservesPreferenceAcrossRestart),
+            ("Native typing: foreground and background subagents confirm once in the original native tab",tests.testNativeSubagentApprovalsUseOriginalTab),
             ("Native typing: hidden Terminal confirms the selected Codex child approval without opening its thread",tests.testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus),
             ("Native typing: local input yields without disabling automation",tests.testNativeTypingYieldsApprovalWithoutDisablingAutomation),
             ("Native typing: input during process validation cancels dispatch",tests.testNativeTypingCancelsApprovalDuringProcessValidation),

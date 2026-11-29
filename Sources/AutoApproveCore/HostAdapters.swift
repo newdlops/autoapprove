@@ -152,7 +152,7 @@ public enum ITermAdapter {
           let job = 0;
           try { job = Number(session.variable({named: 'jobPid'})) || 0; } catch (_) {}
           if (job > 0 && !target.jobPIDs.includes(job)) return 'agentMissing';
-          session.write({text: '1'});
+          session.write({text: target.childOverlay ? '' : '1'});
           return 'sent';
         }
         return 'missingTarget';

@@ -16044,8 +16044,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if delay > 0 { do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return } }
             }
             guard !Task.isCancelled, let self else { return }
-            let checkTargetTab = session.channel == .terminalScreen &&
-                !(session.agent == .codex && CodexChildApprovalNavigation.requiresNavigation(state.raw))
+            let checkTargetTab = session.channel == .terminalScreen
             let inputHeld = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
             guard !Task.isCancelled, !inputHeld else {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
@@ -16172,8 +16171,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func codexChildNavigationValid(_ original: AgentSession, epoch: UInt64, records: [ProcessRecord]?) -> Bool {
-        guard !remoteInputStopped, !snapshot.paused, !userInputHasPriority(original.id),
+    private func codexChildNavigationValid(_ original: AgentSession, epoch: UInt64, records: [ProcessRecord]?) async -> Bool {
+        let held = await userInputHasPriority(original.id, backgroundOnly: original.channel == .terminalScreen)
+        guard !remoteInputStopped, !snapshot.paused, !held, !automationNeedsFreshScreen.contains(original.id),
               !hasOSPermissionWait(original.id), !codexAccountInputHeld(original.id),
               automationRuntime.epoch(original.id) == epoch,
               let current = sessions[original.id], current.automatic, current.phase != .ended,

@@ -113,7 +113,8 @@ package enum CodexChildApprovalNavigation {
             guard await valid() else { throw AppError.message("원본 세션 또는 입력 상태가 바뀌어 화면 조작을 멈췄습니다.") }
         }
         func work<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-            try await check()
+            try Task.checkCancellation()
+            guard await valid() else { throw AutomationIPC.InputNotStarted(.invalidated) }
             let task = Task.detached(priority: .userInitiated, operation: operation)
             return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
         }
@@ -153,7 +154,9 @@ package enum CodexChildApprovalNavigation {
             }
             return Outcome(delivery: result, approved: result == .sent, confirmedFromOverlay: result == .sent)
         }
-        if host == .terminal && adapter.terminalIsInBackground() { return try await confirmOverlay() }
+        if (!original.belongsToMain && adapter.supportsDirectChildApproval) || (host == .terminal && adapter.terminalIsInBackground()) {
+            return try await confirmOverlay()
+        }
         let opened: TerminalDelivery
         do { opened = try await deliver(.init(kind: .characters, text: "o"), frame: initial) }
         catch let deferred as AutomationIPC.InputNotStarted { throw deferred }
