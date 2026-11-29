@@ -84,7 +84,8 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         if matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#) {
             return Self(kind: .privileged, evidence: "sudo를 통한 관리자 권한 명령")
         }
-        if matches(command, #"(?i)\b(?:defaults\s+(?:write|delete)\b|pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#) ||
+        if (matches(command, #"(?i)\bdefaults\s+(?:write|delete)\b"#) && !writesProjectPlist(command, cwd: cwd)) ||
+            matches(command, #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#) ||
             (matches(text, #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#) && matches(command, writePattern)) {
             return Self(kind: .settings, evidence: "Mac 전역 설정 또는 시스템 파일 쓰기")
         }
@@ -97,10 +98,87 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         return nil
     }
 
+    /// An explicit plist path can belong to a project. Named defaults domains are user preferences.
+    private static func writesProjectPlist(_ command: String, cwd: String) -> Bool {
+        guard cwd.hasPrefix("/"), cwd != "/",
+              command.rangeOfCharacter(from: CharacterSet(charactersIn: ";&|`$<>*?[]{}~\\\n\r")) == nil,
+              let match = projectDefaults.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)),
+              let capture = (1...3).compactMap({ Range(match.range(at: $0), in: command) }).first else { return false }
+        let path = String(command[capture])
+        guard let root = FileDeletionCommand.physicalPath(cwd), root != "/", root != NSHomeDirectory(),
+              let resolved = FileDeletionCommand.physicalPath(path) else { return false }
+        let file = URL(fileURLWithPath: resolved).standardizedFileURL.path
+        guard file.hasPrefix(root + "/"),
+              file.range(of: #"(?i)^/Users/[^/]+/Library/(?:Preferences|Containers|Group Containers)/"#, options: .regularExpression) == nil,
+              FileDeletionCommand.pathRisk(file, cwd: cwd, literalPath: true) == nil,
+              fileWriteRisk(path, cwd: cwd) == nil else { return false }
+        return true
+    }
+
+    private static let projectDefaults = try! NSRegularExpression(pattern:
+        #"^\s*(?:/usr/bin/)?defaults\s+(?:write|delete)\s+(?:"(/[^"]+\.plist)"|'(/[^']+\.plist)'|(/[^\s'"!]+\.plist))(?=\s|$)"#)
+
     static func mayReferenceInstaller(_ command: String) -> Bool {
         let value = command.lowercased()
         return value.contains("--install") || value.contains("--register") ||
             (value.contains("install_") && value.contains(".py"))
+    }
+
+    /// A path supplied by a file-edit tool is data. Only the destination is being written.
+    static func fileWriteRisk(_ target: String, cwd: String) -> SystemCommandRisk? {
+        let homePrefixes = ["$HOME/", "${HOME}/"]
+        let expanded = homePrefixes.first(where: target.hasPrefix).map { NSHomeDirectory() + "/" + target.dropFirst($0.count) } ?? target
+        let path = (expanded as NSString).expandingTildeInPath
+        let absolute = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
+        guard absolute.hasPrefix("/") else { return nil }
+        func classify(_ path: String) -> SystemCommandRisk? {
+            let p = path.lowercased()
+            let parts = p.split(separator: "/")
+            let user = parts.count >= 2 && parts[0] == "users" ? "/users/" + parts[1] : ""
+            let data = "/system/volumes/data"
+            if p.hasPrefix(data + "/") { return classify(String(path.dropFirst(data.count))) }
+            let library = user + "/library/"
+            if ["launchagents", "launchdaemons", "startupitems", "privilegedhelpertools"].contains(where: { p.hasPrefix(library + $0 + "/") }) ||
+                p.hasPrefix(NSHomeDirectory().lowercased() + "/.config/autostart/") ||
+                p.hasPrefix("/etc/cron") || p.hasPrefix("/etc/systemd/") || p.hasPrefix("/private/etc/cron") || p.hasPrefix("/private/etc/systemd/") {
+                return Self(kind: .persistence, evidence: "자동 실행 경로에 파일 쓰기")
+            }
+            if ["/etc/", "/private/etc/", "/system/", "/library/preferences/", "/library/security/"].contains(where: p.hasPrefix) {
+                return Self(kind: .settings, evidence: "시스템 경로에 파일 쓰기")
+            }
+            return nil
+        }
+        let lexical = URL(fileURLWithPath: absolute).standardizedFileURL.path
+        if let risk = classify(lexical) { return risk }
+        if let physical = FileDeletionCommand.physicalPath(absolute), physical != lexical { return classify(physical) }
+        return nil
+    }
+
+    /// In an apply_patch document only unprefixed operation headers name destinations.
+    private static func editPatchRisk(_ patch: String, cwd: String) -> SystemCommandRisk? {
+        var result: SystemCommandRisk?
+        var update: String?
+        for line in patch.components(separatedBy: .newlines) where line.hasPrefix("*** ") {
+            let risk: SystemCommandRisk?
+            if line.hasPrefix("*** Delete File: ") {
+                update = nil
+                risk = FileDeletionCommand.pathRisk(String(line.dropFirst("*** Delete File: ".count)), cwd: cwd, literalPath: true)
+            } else if line.hasPrefix("*** Update File: ") {
+                let path = String(line.dropFirst("*** Update File: ".count))
+                update = path
+                risk = fileWriteRisk(path, cwd: cwd)
+            } else if line.hasPrefix("*** Move to: ") {
+                let removal = FileDeletionCommand.pathRisk(update, cwd: cwd, literalPath: true)
+                risk = removal ?? fileWriteRisk(String(line.dropFirst("*** Move to: ".count)), cwd: cwd)
+                update = nil
+            } else if line.hasPrefix("*** Add File: ") {
+                update = nil
+                risk = fileWriteRisk(String(line.dropFirst("*** Add File: ".count)), cwd: cwd)
+            } else { continue }
+            if risk?.blocksAutomatically == true { return risk }
+            result = result ?? risk
+        }
+        return result
     }
 
     public static func detect(tool: String, input: JSONObject, summary: String = "", cwd: String = "") -> SystemCommandRisk? {
@@ -110,15 +188,21 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         let directory = input["workdir"] as? String ?? input["cwd"] as? String ?? cwd
         let deletesPath = name == "delete" && (input["file_path"] is String || input["path"] is String)
         if deletesPath || ["deletefile", "delete_file", "remove_file", "delete_directory", "remove_directory", "trash_file"].contains(name) {
-            return FileDeletionCommand.pathRisk(input["file_path"] as? String ?? input["path"] as? String, cwd: directory)
+            return FileDeletionCommand.pathRisk(input["file_path"] as? String ?? input["path"] as? String, cwd: directory, literalPath: true)
         }
-        if name == "apply_patch", let patch = (input["patch"] ?? input["input"] ?? input["patchText"]) as? String,
-           let risk = FileDeletionCommand.patchRisk(patch, cwd: directory) { return risk }
+        if name == "apply_patch", let patch = (input["patch"] ?? input["input"] ?? input["patchText"]) as? String {
+            let document = patch.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if document.hasPrefix("*** Begin Patch\n"), document.hasSuffix("*** End Patch") {
+                return editPatchRisk(document, cwd: directory)
+            }
+            if let risk = FileDeletionCommand.patchRisk(patch, cwd: directory) { return risk }
+        }
         if let command = input["command"] as? String { return detect(command, cwd: directory) }
         if ["exec_command", "run_command", "shell"].contains(name),
            let command = (input["cmd"] ?? input["CommandLine"]) as? String { return detect(command, cwd: directory) }
-        if ["Write", "Edit", "MultiEdit"].contains(tool), let path = input["file_path"] as? String ?? input["path"] as? String {
-            return detect("write_text " + path, cwd: cwd)
+        if ["Write", "Edit", "MultiEdit", "write_file", "edit_file", "mcp__filesystem__write_file", "mcp__filesystem__edit_file"].contains(tool),
+           let path = input["file_path"] as? String ?? input["path"] as? String {
+            return fileWriteRisk(path, cwd: directory)
         }
         let encoded = (try? JSONSerialization.data(withJSONObject: input, options: [.withoutEscapingSlashes]))
             .map { String(decoding: $0, as: UTF8.self) } ?? ""
@@ -203,7 +287,8 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             #"--install|--register|write_bytes|write_text|writeFile|copyFile|등록|설치|생성|수정|삭제"#,
             #"(?i)\b(?:spctl|csrutil|tccutil)\s+(?:(?:authenticated-root)\s+)?(?:--master-disable|--global-disable|disable|reset)\b|\b(?:security|dscl)\s+(?:add-|delete-|authorizationdb|create|passwd)|\bchmod\s+(?:-\S+\s+)*(?:777|666)\b|with\s+administrator\s+privileges"#,
             #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#,
-            #"(?i)\b(?:defaults\s+(?:write|delete)\b|pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#,
+            #"(?i)\bdefaults\s+(?:write|delete)\b"#,
+            #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#,
             #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#,
             #"(?i)--(?:install|register)|\binstall_[^\s]+\.py\b"#,
             #"LaunchAgents|LaunchDaemons|PrivilegedHelperTools|\.config/autostart"#,

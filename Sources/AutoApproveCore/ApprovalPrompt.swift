@@ -14,6 +14,7 @@ public struct ApprovalPrompt: Equatable, Sendable {
     public var requestIdentity: String
     /// A known request boundary lets a consecutive dialog retire the preceding reservation.
     public var hasRequestBoundary: Bool = true
+    var fileEditDestination: String? = nil
 }
 
 public enum PromptDetector {
@@ -96,7 +97,8 @@ public enum PromptDetector {
         }
         return ApprovalPrompt(summary: String(context.suffix(4000)), answer: "1", isToolPermission: isToolPermission, fingerprint: fingerprint(screen),
             dialog: rawLines[start...].joined(separator: "\n"), requestIdentity: fingerprint(compactIdentity),
-            hasRequestBoundary: requestStart != nil)
+            hasRequestBoundary: requestStart != nil,
+            fileEditDestination: agent == .claude ? claudeEditDestination(lines, start: requestStart, heading: promptIndex, selected: promptIndex + selectedYes) : nil)
     }
 
     public static func normalizedLines(_ screen: String) -> [String] {
@@ -387,6 +389,22 @@ public enum PromptDetector {
         guard lines[..<start].filter({ $0.hasPrefix("```") }).count % 2 == 0 else { return nil }
         return start
     }
+    private static func claudeEditDestination(_ rows: [String], start: Int?, heading: Int, selected: Int) -> String? {
+        guard let start, start + 1 < heading, ["Create file", "Edit file"].contains(rows[start]) else { return nil }
+        // The native panel names the path above the preview and repeats its name in the question.
+        let pathRows = rows[(start + 1)..<heading].prefix { row in
+            !row.isEmpty && !row.hasPrefix("╌") && !row.hasPrefix("─") &&
+                row.range(of: #"^\d+\s"#, options: .regularExpression) == nil
+        }
+        let path = pathRows.joined()
+        let question = rows[heading..<selected].joined()
+        let prefix = rows[start] == "Edit file" ? "Do you want to make this edit to " : "Do you want to create "
+        guard !path.isEmpty, !path.contains("…"), question.hasPrefix(prefix), question.hasSuffix("?") else { return nil }
+        let name = question.dropFirst(prefix.count).dropLast()
+        guard name == path || name == (path as NSString).lastPathComponent else { return nil }
+        return path
+    }
+
     static let optionPrefix = #"^[›❯»>]?\s*[1-9][0-9]?\.\s+"#
     static func isOption(_ line: String) -> Bool {
         // An ASCII option number or selection cursor must be the first nonspace

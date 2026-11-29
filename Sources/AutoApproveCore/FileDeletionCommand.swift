@@ -23,7 +23,7 @@ enum FileDeletionCommand {
         return ["/system", "/library", "/usr", "/bin", "/sbin", "/dev", "/etc", "/private/etc", "/var", "/private/var", "/cores", "/boot", "/proc", "/sys", "/lib", "/lib64"].contains { p == $0 || p.hasPrefix($0 + "/") }
     }
 
-    private static func physicalPath(_ path: String) -> String? {
+    static func physicalPath(_ path: String) -> String? {
         var prefix = path as NSString, suffix: [String] = []
         while !prefix.isEqual(to: "") {
             if let pointer = realpath(prefix.fileSystemRepresentation, nil) {
@@ -39,13 +39,13 @@ enum FileDeletionCommand {
         return nil
     }
 
-    static func pathRisk(_ target: String?, cwd: String, unlinkLeaf: Bool = false) -> SystemCommandRisk? {
+    static func pathRisk(_ target: String?, cwd: String, unlinkLeaf: Bool = false, literalPath: Bool = false) -> SystemCommandRisk? {
         guard var target, !target.isEmpty, !target.contains("…"), !target.contains("\n") else { return review }
         for prefix in ["~", "$HOME", "${HOME}"] where target == prefix || target.hasPrefix(prefix + "/") {
             target = NSHomeDirectory() + target.dropFirst(prefix.count)
             break
         }
-        let literal = target.prefix { !"$*?[]{}`~<>!\\".contains($0) }
+        let literal = literalPath ? target[...] : target.prefix { !"$*?[]{}`~<>!\\".contains($0) }
         guard !literal.isEmpty || target.first == "*" || target.first == "?" else { return review }
         let dynamic = literal.count != target.count
         let base = dynamic ? (literal.hasSuffix("/") ? String(literal) : (String(literal) as NSString).deletingLastPathComponent) : target
@@ -85,22 +85,22 @@ enum FileDeletionCommand {
         var oldPath: String?, deleted = false, result: SystemCommandRisk?
         for line in patch.components(separatedBy: .newlines) {
             if line.hasPrefix("diff --git ") {
-                if deleted { result = strongest(result, pathRisk(oldPath, cwd: cwd)) }
+                if deleted { result = strongest(result, pathRisk(oldPath, cwd: cwd, literalPath: true)) }
                 let fields = line.split(separator: " ")
                 oldPath = fields.count == 4 && fields[2].hasPrefix("a/") && fields[3].hasPrefix("b/") && fields[2].dropFirst(2) == fields[3].dropFirst(2) ? String(fields[2].dropFirst(2)) : nil
                 deleted = false
             } else if line.hasPrefix("*** Delete File: ") {
-                result = strongest(result, pathRisk(String(line.dropFirst(17)), cwd: cwd))
+                result = strongest(result, pathRisk(String(line.dropFirst(17)), cwd: cwd, literalPath: true))
             } else if line.hasPrefix("--- ") {
                 var path = String(line.dropFirst(4).prefix { $0 != "\t" })
                 if path.hasPrefix("a/") { path.removeFirst(2) }
                 oldPath = path.hasPrefix("\"") ? nil : path
             } else if line == "+++ /dev/null" {
-                result = strongest(result, pathRisk(oldPath, cwd: cwd))
+                result = strongest(result, pathRisk(oldPath, cwd: cwd, literalPath: true))
                 oldPath = nil; deleted = false
             } else if line.hasPrefix("deleted file mode ") { deleted = true }
         }
-        return deleted ? strongest(result, pathRisk(oldPath, cwd: cwd)) : result
+        return deleted ? strongest(result, pathRisk(oldPath, cwd: cwd, literalPath: true)) : result
     }
 
     private static let commands = try! NSRegularExpression(pattern: #"(?i)\b(rm|rmdir|unlink|trash|shred|find|git|python\w*|node|ruby|perl|diskutil|newfs\w*|mkfs|dd|wipefs|blkdiscard|gpt)\b"#)

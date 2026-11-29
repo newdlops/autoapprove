@@ -91,7 +91,7 @@ struct CodexServerApproval {
             let risks = changes.compactMap { change -> SystemCommandRisk? in
                 guard let path = change["path"] as? String else { return nil }
                 let kind = change["kind"] as? String ?? (change["kind"] as? JSONObject)?["type"] as? String
-                if kind == "delete" { return FileDeletionCommand.pathRisk(path, cwd: cwd) }
+                if kind == "delete" { return FileDeletionCommand.pathRisk(path, cwd: cwd, literalPath: true) }
                 return SystemCommandRisk.detect(tool: "Edit", input: ["file_path": path], cwd: cwd)
             }
             risk = risks.first(where: \.blocksAutomatically) ?? risks.first

@@ -15970,21 +15970,69 @@ private struct ScreenAnalysisStorageKey: Hashable {
         agent == .codex && prompt.dialog.prefix(256).filter { !$0.isWhitespace }.hasPrefix("Wouldyouliketomakethefollowingedits?")
     }
     private static func screenApprovalRisk(_ prompt:ApprovalPrompt,agent:AgentKind,cwd:String)->SystemCommandRisk? {
+        if agent == .claude, let path = prompt.fileEditDestination {
+            return SystemCommandRisk.fileWriteRisk(path, cwd: cwd)
+        }
         if isCodexFileEdit(prompt, agent: agent) {
             let rows = prompt.dialog.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-            var risks = [FileDeletionCommand.patchRisk(rows.joined(separator: "\n"), cwd: cwd)].compactMap { $0 }
-            let description = rows.contains { $0.range(of: #"(?i)^description:\s*(?:delete|remove)\b"#, options: .regularExpression) != nil }
-            var paths = rows.compactMap { row -> String? in
-                for header in ["Deleted ", "Delete File: "] where row.hasPrefix(header) { return String(row.dropFirst(header.count)) }
-                return nil
+            let body = rows.prefix { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) == nil }
+            var risks = [FileDeletionCommand.patchRisk(body.joined(separator: "\n"), cwd: cwd)].compactMap { $0 }
+            let deletion = body.indices.contains { i in
+                guard body[i].hasPrefix("Description:") else { return false }
+                let description = body[i...].prefix { !$0.isEmpty && !$0.hasPrefix("Destination:") }.joined()
+                return description.range(of: #"(?i)^description:\s*(?:delete|remove)(?:\s|$)"#, options: .regularExpression) != nil
             }
-            if description {
-                let destinations = rows.filter { $0.hasPrefix("Destination: ") }.map { String($0.dropFirst(13)) }
-                if destinations.isEmpty { risks.append(FileDeletionCommand.review) }
-                paths += destinations
+            let deletionHeaders = ["Deleted ", "Delete File: ", "*** Delete File: "]
+            let headers = deletionHeaders + ["Destination: ", "*** Add File: ", "*** Update File: ", "*** Move to: "]
+            var writes = Set<String>(), removals = Set<String>()
+            var paragraphStart = body.startIndex
+            for i in body.indices {
+                let row = body[i]
+                if row.isEmpty { paragraphStart = i + 1; continue }
+                if let header = headers.first(where: row.hasPrefix) {
+                    paragraphStart = i + 1
+                    var path = String(row.dropFirst(header.count))
+                    // Terminal wraps a destination across rows. Reassemble up to the next field or diff.
+                    for rest in body.dropFirst(i + 1) {
+                        guard !rest.isEmpty, !headers.contains(where: rest.hasPrefix), !rest.hasPrefix("Description:"),
+                              !rest.hasPrefix("*** "), !rest.hasPrefix("@@"), !rest.hasPrefix("+"), !rest.hasPrefix("-"),
+                              rest.range(of: #"^\d+\s+[+-]| \(\+\d+ -\d+\)$"#, options: .regularExpression) == nil else { break }
+                        path += rest
+                    }
+                    if deletion || deletionHeaders.contains(header) { removals.insert(path) }
+                    else { writes.insert(path) }
+                } else if let counts = row.range(of: #" \(\+[0-9]+ -[0-9]+\)$"#, options: .regularExpression) {
+                    // A diff summary starts a new paragraph. The path can wrap before the counts.
+                    let last = String(row[..<counts.lowerBound])
+                    let path = body[paragraphStart..<i].joined() + last
+                    paragraphStart = i + 1
+                    if last.hasPrefix("/") && last != path {
+                        if deletion { removals.insert(last) } else { writes.insert(last) }
+                    }
+                    guard !path.isEmpty, !path.hasPrefix("+"), !path.hasPrefix("-"), !path.hasPrefix("@@"),
+                          path.range(of: #"^\d+\s"#, options: .regularExpression) == nil else { continue }
+                    if deletion { removals.insert(path) } else { writes.insert(path) }
+                }
             }
-            risks += paths.compactMap { FileDeletionCommand.pathRisk($0, cwd: cwd) }
-            if let risk = risks.first(where: \.blocksAutomatically) ?? risks.first { return risk }
+            // Some terminal layouts quote paths with spaces. Check both readings.
+            func displayedPaths(_ paths: Set<String>) -> Set<String> {
+                let unquoted = paths.compactMap { path -> String? in
+                    guard path.count >= 2, let first = path.first, first == "'" || first == "\"", path.last == first else { return nil }
+                    return String(path.dropFirst().dropLast())
+                }
+                return paths.union(unquoted)
+            }
+            if deletion && removals.isEmpty { risks.append(FileDeletionCommand.review) }
+            for path in displayedPaths(removals) {
+                if let risk = FileDeletionCommand.pathRisk(path, cwd: cwd, literalPath: true) { risks.append(risk) }
+            }
+            for path in displayedPaths(writes) {
+                if path.contains("…") { risks.append(FileDeletionCommand.review) }
+                else if let risk = SystemCommandRisk.fileWriteRisk(path, cwd: cwd) { risks.append(risk) }
+            }
+            if !writes.isEmpty || !removals.isEmpty || !risks.isEmpty {
+                return risks.first(where: \.blocksAutomatically) ?? risks.first
+            }
             return SystemCommandRisk.detect("write_text " + prompt.summary, cwd: cwd)
         }
         if agent == .codex, let option = prompt.dialog.range(of: #"(?m)^\s*[›❯»>]\s*1\.\s+"#, options: .regularExpression) {

@@ -83,7 +83,9 @@ extension ApprovalTests {
 
         Description: Apply proposed file edits
         Destination: /tmp/approval-fixture/first.py
-        Destination: /tmp/approval-fixture/second.py
+        Destination: /tmp/approval-fixture/[local]/.settings/config.json
+
+        +example: defaults write example key 1; rm /etc/fixture
 
         › 1. Yes, proceed (y)
           2. Yes, and don't ask again for these files (a)
@@ -128,6 +130,26 @@ extension ApprovalTests {
             try await waitForRecovery({resizedProbe.inputs.count==1},"A complete resized file-edit screen must be approved at width \(width)")
         }
     }
+    func testBoundCodexProjectConfigDiffApproval() async throws {
+        let probe = ApprovalRecoveryProbe()
+        let (engine, sessions, directory) = try recoveryEngine(probe, host: .terminal, boundCodex: true)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let raw = """
+        Would you like to make the following edits?
+
+        /tmp/approval-fixture/[local]/settings.json (+1 -0)
+
+        1 +{"example": "defaults write example key 1; rm /etc/fixture"}
+
+        › 1. Yes, proceed (y)
+          2. No (esc)
+
+        Press enter to confirm or esc to cancel
+        """
+        engine.receiveScreen(sessionID: sessions[0].id, raw: raw, generation: "project-config")
+        try await waitForRecovery({ probe.inputs.count == 1 }, "Configuration examples are file content")
+    }
+
     func testBoundCodexScreenApprovalRejectsOtherAndUncertainRequests() async throws {
         let probe=ApprovalRecoveryProbe();probe.throwFirst=true
         let (engine,sessions,directory)=try recoveryEngine(probe,host:.terminal,boundCodex:true)
@@ -151,7 +173,7 @@ extension ApprovalTests {
         try expectEqual(probe.inputs.count,1,"The same request must not be approved twice")
     }
     func testBoundCodexFileEditScreenRespectsPauseSelectionAndSafety() async throws {
-        for mode in ["paused","disabled","selection","protected","protected_settings","protected_etc"] {
+        for mode in ["paused","disabled","selection","protected","protected_settings","protected_etc","wrapped_settings","diff_settings","multi_settings","quoted_settings"] {
             let probe=ApprovalRecoveryProbe(),(engine,sessions,directory)=try recoveryEngine(probe,host:.terminal,boundCodex:true)
             defer {engine.stop();try? FileManager.default.removeItem(at:directory)}
             let id=sessions[0].id
@@ -161,6 +183,10 @@ extension ApprovalTests {
             if mode=="selection" {raw=raw.replacingOccurrences(of:"› 1.",with:"  1.").replacingOccurrences(of:"  2.",with:"› 2.")}
             if mode=="protected" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"/Library/LaunchAgents/test.plist")}
             if mode=="protected_settings" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"/Library/Preferences/test.plist")}
+            if mode=="multi_settings" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"/tmp/approval-fixture/file.py\n*** Update File: /etc/fixture")}
+            if mode=="quoted_settings" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"'/Library/Preferences/project fixture.plist'")}
+            if mode=="diff_settings" {raw=raw.replacingOccurrences(of:"Destination: /tmp/approval-fixture/file.py",with:"\n/tmp/approval-fixture/file.py (+1 -0)\n/Libra\nry/Preferences/test.plist (+1 -0)")}
+            if mode=="wrapped_settings" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"/Libra\nry/Preferences/test.plist")}
             if mode=="protected_etc" {raw=raw.replacingOccurrences(of:"/tmp/approval-fixture/file.py",with:"/etc/ssh/test.conf")}
             engine.receiveScreen(sessionID:id,raw:raw,generation:"guarded")
             try await Task.sleep(for:.milliseconds(160));try expectEqual(probe.inputs.count,0,"Screen approval must remain blocked for \(mode)")
@@ -632,7 +658,7 @@ extension ApprovalTests {
             try expectEqual(probe.inputs.count, expected, "The same long Claude request must not repeat after history changes")
         }
         for (title, question) in [("Edit file", "Do you want to make this edit to fixture.swift?"), ("Create file", "Do you want to create fixture.swift?")] {
-            let large = title + "\n/fixture/fixture.swift\n" + String(repeating: "  1 + fixture content\n", count: 1200) + question + "\n❯ 1. Yes\n  2. No\nEsc to cancel"
+            let large = title + "\n/fixture/fixture.swift\n" + String(repeating: "  1 + fixture content\n", count: 1199) + "  1 + example: defaults write local.fixture flag 1; rm /etc/fixture\n" + question + "\n❯ 1. Yes\n  2. No\nEsc to cancel"
             let prompt = PromptDetector.detect(large, agent: .claude)
             try expect(prompt?.hasRequestBoundary == true, "A complete file panel keeps its boundary regardless of body length")
             let cocoa = NSAppleEventDescriptor(string: large).stringValue!

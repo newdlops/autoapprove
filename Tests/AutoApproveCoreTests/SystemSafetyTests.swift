@@ -150,6 +150,40 @@ extension ApprovalTests {
         try expectNil(SystemCommandRisk.detect(tool: "Write", input: ["file_path": "/Users/test/project/tools/installer.py", "content": "Path.home().joinpath('Library/LaunchAgents/a.plist').write_text(payload)"]))
     }
 
+    func testProjectSettingsEditsUseOperationTargets() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-project-settings-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.path
+        let link = root.appendingPathComponent("system-link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/etc")
+        let sample = "defaults write example local 1; rm /etc/fixture"
+        let config = "[local]/.settings/config.json"
+        for tool in ["Edit", "Write", "MultiEdit", "mcp__filesystem__edit_file", "mcp__filesystem__write_file"] {
+            try expectNil(SystemCommandRisk.detect(tool: tool, input: ["file_path": config, "content": sample], summary: sample, cwd: cwd), tool)
+            try expectEqual(SystemCommandRisk.detect(tool: tool, input: ["path": "system-link/config.json"], cwd: cwd)?.kind, .settings, tool)
+        }
+        func patch(_ body: String) -> SystemCommandRisk? {
+            SystemCommandRisk.detect(tool: "apply_patch", input: ["patch": "*** Begin Patch\n" + body + "\n*** End Patch"], summary: sample, cwd: cwd)
+        }
+        try expectNil(patch("*** Update File: " + config + "\n@@\n-old\n+" + sample))
+        try expectNil(patch("*** Add File: config.plist\n+" + sample))
+        try expectNil(patch("*** Delete File: " + config))
+        try expectNil(SystemCommandRisk.detect(tool: "mcp__filesystem__delete_file", input: ["path": config], cwd: cwd))
+        try expectEqual(patch("*** Delete File: " + config + "\n*** Delete File: system-link/fixture")?.kind, .fileDeletion)
+        try expectEqual(patch("*** Update File: /Library/Preferences/fixture.plist\n@@\n-a\n+b")?.kind, .settings)
+        try expectEqual(patch("*** Update File: system-link/fixture\n*** Move to: project.cfg\n@@\n-a\n+b")?.kind, .fileDeletion)
+        for command in ["defaults write " + cwd + "/config.plist option 1", "defaults delete '" + cwd + "/project config.plist' option",
+                        "/usr/bin/defaults write '" + cwd + "/config.plist' option 2"] {
+            try expectNil(SystemCommandRisk.detect(command, cwd: cwd), command)
+        }
+        for command in ["defaults write local.fixture option 1", "defaults write " + cwd + "/system-link/config.plist option 1",
+                        "defaults write ./config.plist option 1",
+                        "defaults delete ../elsewhere.plist option", "defaults write " + cwd + "/config.plist key 1 && defaults delete local.fixture"] {
+            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .settings, command)
+        }
+    }
+
     func testSystemRiskLocalInstallerIsBoundedAndNeverExecuted() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-risk-installer-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
