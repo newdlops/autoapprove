@@ -44,6 +44,15 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
         return Int(command).map { selected + $0 }
     }
 
+    /// Terminal adds Return to do script. A digit would submit by itself and
+    /// leave that Return for the next prompt. Arrow keys only move the highlight.
+    func backgroundSelection(for command: String) -> String? {
+        guard numericSubmission == true, question.hasPrefix("Question 1/1 (1 unanswered)\n"),
+              let index = targetIndex(command: command), options.indices.contains(index),
+              self.command(for: index) == command else { return nil }
+        return String(repeating: index < selected ? "\u{1b}[A" : "\u{1b}[B", count: abs(index - selected))
+    }
+
     public static func detect(_ screen: String, agent: AgentKind) -> Self? {
         let prepared = DetectionLines(screen)
         let prompt = PromptDetector.detect(screen, agent: agent, prepared: prepared)
@@ -74,7 +83,10 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
               let footer = PromptDetector.dialogFooterStart(in: lines, after: last) ?? (header != nil ? codexFooter(lines, after: last, optionsOnly: true) : nil) else { return nil }
         let numericSubmission = header != nil && codexFooter(lines, after: last, optionsOnly: true) == footer
         let start: Int
-        if numericSubmission, let header { start = header }
+        if numericSubmission, let header {
+            guard header < first, lines[(header + 1)..<first].contains(where: { !$0.isEmpty }) else { return nil }
+            start = header
+        }
         else if let heading = request?.summary.components(separatedBy: .newlines).first, let headingIndex = lines[..<first].lastIndex(of: heading) { start = headingIndex }
         else {
             guard let headingIndex = lines[..<first].lastIndex(where: { !$0.isEmpty && !$0.allSatisfy({ "─━╌- ".contains($0) }) }) else { return nil }
@@ -107,7 +119,7 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
         guard options.count >= 2, let selected, options.allSatisfy({ !$0.isEmpty }),
               !numericSubmission || options.count <= 9,
               lines[start...].joined(separator: "\n").count < 4000,
-              allowPermission || !permissionLabels || AutomaticQuestionDecision.currentModelIndex(question: question, options: options) != nil else { return nil }
+              numericSubmission || allowPermission || !permissionLabels || AutomaticQuestionDecision.currentModelIndex(question: question, options: options) != nil else { return nil }
         // Include visible conversation context to distinguish identical labels
         // in successive questions. Selection movement and line wrapping are cosmetic.
         let all = prepared.raw

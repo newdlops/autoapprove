@@ -250,6 +250,7 @@ public struct TerminalAppleEventReader {
     /// window's ID in one exact-TTY event, without a JXA process or a
     /// scan of unrelated titles. The callback independently verifies visibility.
     public func screens(ttys: [String], includeTitles: Bool = true, titleTTYS: [String]? = nil,
+                        observed: ((TerminalScreen) -> Void)? = nil,
                         presentation: ((String, UInt32) -> TerminalTextSnapshot?)? = nil) throws -> TerminalSnapshot {
         try autoreleasepool {
             guard !ttys.isEmpty else { return TerminalSnapshot() }
@@ -309,6 +310,9 @@ public struct TerminalAppleEventReader {
                     }
                     if !values.isEmpty {
                         contentsByTTY = values
+                        if let observed {
+                            for (tty, contents) in values { observed(TerminalScreen(tty: tty, contents: contents)) }
+                        }
                     } else {
                         slowContentsBatch()
                     }
@@ -361,6 +365,7 @@ public struct TerminalAppleEventReader {
                     }
                     guard contents.count <= 1 else { throw TerminalReadEventError.ambiguous }
                     guard let screen = contents.first else { continue }
+                    if contentsByTTY?[tty] == nil { observed?(TerminalScreen(tty: tty, contents: screen)) }
                     var title: String?
                     if includeTitles && !titleReadTimedOut && titleTargets.contains(tty) { do {
                         let titles = try titlesByTTY[tty].map { [$0] } ?? RemoteTerminalPerformance.shared.measure(.terminalMetadata) { try get(property("titl", of: tab),.customTitle) }
@@ -544,7 +549,7 @@ enum TerminalAppleEvents {
 
     static func screens(ttys: [String], includeTitles: Bool = true, includeCursor: Bool = false,
                         purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
-                        deferTitles: Bool = false) throws -> TerminalSnapshot? {
+                        deferTitles: Bool = false, observed: ((TerminalScreen) -> Void)? = nil) throws -> TerminalSnapshot? {
         guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else {
             throw AppError.message("Terminal 앱을 먼저 실행해주세요.")
         }
@@ -608,7 +613,7 @@ enum TerminalAppleEvents {
         }
         do {
             var snapshot = try reader.screens(ttys: ttys, includeTitles: includeTitles && !titleTargets.isEmpty && !suppressTitleReads,
-                titleTTYS: titleTargets,
+                titleTTYS: titleTargets, observed: observed,
                 presentation: includeCursor ? { TerminalCursorReader.snapshot(screen: $0, windowID: $1) } : nil)
             guard includeTitles else { return snapshot }
             let recordedAt = ProcessInfo.processInfo.systemUptime

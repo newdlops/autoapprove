@@ -176,7 +176,7 @@ package enum CodexChildApprovalNavigation {
             if let prompt = PromptDetector.detect(frame, agent: .codex) {
                 guard content(prompt) == original.content else { throw AppError.message("하위 요청이 바뀌었습니다.") }
                 let expected = frame
-                let delivery = try await work { try adapter.dispatchInput(host,budget:10) { try adapter.approve(target, expected, .codex) } }
+                let delivery = try await work { try adapter.dispatchApproval(host, target: target, screen: expected, agent: .codex) }
                 guard delivery == .sent else { throw AppError.message("하위 요청의 승인 입력을 전달하지 못했습니다.") }
                 approved = true
                 if original.belongsToMain {

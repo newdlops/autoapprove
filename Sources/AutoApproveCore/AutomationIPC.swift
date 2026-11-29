@@ -44,7 +44,8 @@ package final class AutomationIPC: @unchecked Sendable {
         package var errorDescription: String? {
             switch self {
             case .busy: return "터미널 자동화가 사용 중입니다. 잠시 후 다시 확인해주세요."
-            case .timeout,.open: return "터미널 자동화 응답이 지연되어 일시 중단했습니다. 대기 중인 요청은 원본 터미널에서 직접 확인해주세요."
+            case .timeout: return "터미널 응답이 제한 시간 안에 도착하지 않았습니다."
+            case .open: return "터미널 연결이 응답을 기다리고 있습니다."
             case .invalidated: return "자동화 대상 또는 요청 상태가 변경되었습니다."
             }
         }

@@ -7,6 +7,11 @@ public enum TerminalDeviceInput {
         captureIdentity: @escaping @Sendable (Int32) throws -> TTYInputIdentity = { try TTYInputIdentity.capture(pid: $0) },
         run: (@Sendable (String) throws -> String)? = nil) throws -> TerminalDelivery {
         try input.validate()
+        if input.kind == .choice {
+            guard agent == .codex, let question = TerminalChoiceQuestion.detect(screen, agent: agent),
+                  let movement = question.backgroundSelection(for: input.text) else { return .screenChanged }
+            return try writeToTab(target: target, screen: screen, agent: agent, text: movement, uniqueTab: true, captureIdentity: captureIdentity, run: run)
+        }
         if [.eraseLine,.escape].contains(input.kind) {
             guard let pid = target.sourcePID, let identity = target.sourceIdentity,
                   let current = try? captureIdentity(pid), identity.sameProcess(as: current),
@@ -32,7 +37,7 @@ public enum TerminalDeviceInput {
                               captureIdentity: { try TTYInputIdentity.capture(pid: $0) }, run: nil)
     }
 
-    private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String,
+    private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String, uniqueTab: Bool = false,
                                    captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity,
                                    run: (@Sendable (String) throws -> String)?) throws -> TerminalDelivery {
         guard let pid = target.sourcePID, target.jobPIDs.contains(pid), let original = target.sourceIdentity,
@@ -46,30 +51,46 @@ public enum TerminalDeviceInput {
         let script = """
         (() => {
           const app = Application('com.apple.Terminal'), target = \(data);
-          \(AutomationScript.terminalSelectionGuard)
+          \(uniqueTab ? AutomationScript.terminalTypingGuard : AutomationScript.terminalSelectionGuard)
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
           if (!app.running()) return 'missingTarget';
           function skipClosed(read) {try {return read();} catch(error) {if ([-1743,-1744].includes(Number(error.errorNumber || error.number))) throw error;return null;}}
-          const matches = [];
-          for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || []) {
-            if (skipClosed(() => String(tab.tty())) === target.tty) matches.push(tab);
+          let groups;
+          if (app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
+            try { groups = app.windows.tabs.whose({tty:target.tty})(); } catch (error) {
+              const code = Number(error.errorNumber || error.number);
+              if (code === -1728) return 'missingTarget';
+              if (code !== -1700 && code !== -1708) throw error;
+            }
           }
-          if (!matches.length) return 'missingTarget';
-          for (const tab of matches) {
-            if (normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
-            if (!tab.processes().some(name => String(name).toLowerCase().includes(target.agent))) return 'agentMissing';
+          let matches;
+          if (Array.isArray(groups) && groups.every(Array.isArray)) {
+            matches = [].concat(...groups);
+          } else {
+            matches = [];
+            for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || []) {
+              if (skipClosed(() => String(tab.tty())) === target.tty) matches.push(tab);
+            }
+          }
+          if (!matches.length || (\(uniqueTab) && matches.length !== 1)) return 'missingTarget';
+          for (const alias of matches.slice(1)) {
+            if (String(alias.tty()) !== target.tty || normalize(alias.contents()) !== normalize(target.screen)) return 'screenChanged';
+            if (!alias.processes().some(name => String(name).toLowerCase().includes(target.agent))) return 'agentMissing';
           }
           const tab = matches[0];
+          if (String(tab.tty()) !== target.tty) return 'missingTarget';
           if (normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
           if (!tab.processes().some(name => String(name).toLowerCase().includes(target.agent))) return 'agentMissing';
-          if (!preservesSelection(target.tty)) return 'focusHeld';
+          \(uniqueTab ? "if (inputHeld(target.tty)) return 'focusHeld';" : "if (!preservesSelection(target.tty)) return 'focusHeld';")
+          if (String(tab.tty()) !== target.tty || normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
           app.doScript(target.text, {in: tab});
           return 'sent';
         })();
         """
         let result = try run?(script) ?? AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 25)
         if result == "focusHeld" {
-            throw RemoteHTTPError(409, "다른 Terminal 창이나 탭의 포커스를 유지하기 위해 입력을 보류했습니다.",
+            let message = uniqueTab ? "원래 탭의 키보드 사용 상태를 확인한 뒤 답변을 전달할 수 있습니다." : "다른 Terminal 창이나 탭의 포커스를 유지하기 위해 입력을 보류했습니다."
+            throw RemoteHTTPError(409, message,
                 diagnostics: ["delivery":"not_started", "reason":"terminal_focus"])
         }
         guard let delivered = TerminalDelivery(rawValue: result) else {

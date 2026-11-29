@@ -28,6 +28,29 @@ public struct TerminalSnapshot: Codable {
     public init(screens: [TerminalScreen] = [], failures: [TerminalReadFailure] = []) { self.screens = screens; self.failures = failures }
 }
 
+/// One observation flight. The caller can take a snapshot at its IPC deadline
+/// even when the worker is still unwinding a later Apple event.
+private final class MonitorReadProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var byTTY: [String: TerminalScreen] = [:]
+
+    func record(_ screen: TerminalScreen) { lock.withLock { byTTY[screen.tty] = screen } }
+    func snapshot() -> [TerminalScreen] { lock.withLock { Array(byTTY.values) } }
+}
+
+package struct TerminalApprovalPermit: Sendable {
+    fileprivate let path: String
+
+    fileprivate init() throws {
+        path = FileManager.default.temporaryDirectory.appendingPathComponent("aa-approval-" + UUID().uuidString).path
+        let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(fd)
+    }
+
+    fileprivate func revoke() -> Bool { unlink(path) == 0 }
+}
+
 public enum TerminalAdapterError: LocalizedError, Equatable {
     case permissionDenied
     case automationDenied(String)
@@ -78,6 +101,23 @@ public struct ScreenHostAdapter: Sendable {
     }
 
     public var screens: @Sendable ([ScreenTarget]) throws -> TerminalSnapshot
+    package var monitorScreens: (@Sendable ([ScreenTarget], @escaping @Sendable (TerminalScreen) -> Void) throws -> TerminalSnapshot)?
+
+    func readMonitor(_ targets: [ScreenTarget], host: ScreenHost, waitForSlot: Bool) async throws -> (TerminalSnapshot, Set<String>) {
+        guard let monitorScreens else { return (try await isolatedRead(host, waitForSlot: waitForSlot) { try screens(targets) }, []) }
+        let progress = MonitorReadProgress()
+        do {
+            return (try await isolatedRead(host, waitForSlot: waitForSlot) {
+                try monitorScreens(targets) { progress.record($0) }
+            }, [])
+        } catch {
+            guard !Task.isCancelled, TerminalAppleEvents.isTransientReadFailure(error) else { throw error }
+            let frames = progress.snapshot()
+            guard !frames.isEmpty else { throw error }
+            let pending = Set(targets.map(\.tty)).subtracting(frames.map(\.tty))
+            return (TerminalSnapshot(screens: frames), pending)
+        }
+    }
     /// Explicit identity reads require a current title even when the monitor has cached one.
     var identityScreens: (@Sendable ([ScreenTarget]) throws -> TerminalSnapshot)?
     public var profileTitles: (@Sendable ([String]) throws -> [String: String])?
@@ -87,6 +127,25 @@ public struct ScreenHostAdapter: Sendable {
     /// Explicit read-only scrollback; never used by monitoring or approval detection.
     public var history: (@Sendable (ScreenTarget) throws -> String)?
     public var approve: @Sendable (ScreenTarget, String, AgentKind) throws -> TerminalDelivery
+    package var guardedApproval: (@Sendable (ScreenTarget, String, AgentKind, TerminalApprovalPermit) throws -> TerminalDelivery)?
+
+    package func dispatchApproval(_ host: ScreenHost, target: ScreenTarget, screen: String, agent: AgentKind) throws -> TerminalDelivery {
+        guard let guardedApproval else {
+            return try dispatchInput(host, budget: 10) { try approve(target, screen, agent) }
+        }
+        // Both processes must unlink the same single-use file. If the timeout
+        // handler wins, even an osascript that wakes up later cannot send input.
+        let permit = try TerminalApprovalPermit()
+        defer { _ = permit.revoke() }
+        do {
+            return try dispatchInput(host, budget: 10) { try guardedApproval(target, screen, agent, permit) }
+        } catch {
+            if TerminalAppleEvents.isTransientReadFailure(error), permit.revoke() {
+                throw AutomationIPC.InputNotStarted(.timeout)
+            }
+            throw error
+        }
+    }
     var supportsDirectChildApproval = false
     package var terminalIsInBackground: @Sendable () -> Bool = { false }
     /// nil means the host revealed the tab but reports no window frame to highlight.
@@ -161,6 +220,14 @@ public struct ScreenHostAdapter: Sendable {
             adapter.backgroundInput = { try TerminalDeviceInput.deliverBackground(target: $0, screen: $1, agent: $2, input: $3) }
             if terminalReader == nil { adapter.profileTitles = { try TerminalAppleEvents.profileTitles($0) } }
             adapter.usesHostIPC = terminalReader == nil
+            if terminalReader == nil {
+                adapter.guardedApproval = { target, screen, agent, permit in
+                    try TerminalAdapter.approve(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit)
+                }
+                adapter.monitorScreens = { targets, observed in
+                    try TerminalAdapter.screens(ttys: targets.map(\.tty), includeCursor: false, purpose: .monitor, observed: observed)
+                }
+            }
             if let terminalReader {
                 adapter.screens = { try terminalReader($0.map(\.tty)) }
                 adapter.identityScreens = nil
@@ -206,6 +273,21 @@ public struct ScreenHostAdapter: Sendable {
 }
 
 enum AutomationScript {
+    static let terminalTypingGuard = """
+        function inputHeld(tty) {
+          if (!app.frontmost()) return false;
+          try {
+            ObjC.import('CoreGraphics');
+            const idle = Math.min($.CGEventSourceSecondsSinceLastEventType(1, 10), $.CGEventSourceSecondsSinceLastEventType(1, 11));
+            const flags = Number($.CGEventSourceFlagsState(1));
+            if (!Number.isFinite(idle) || idle < 0 || !Number.isFinite(flags)) return true;
+            if (idle >= 1.5 && !(flags & 0x1e0000)) return false;
+            const selected = app.windows[0].selectedTab().tty();
+            return typeof selected !== 'string' || !selected.startsWith('/dev/') || selected === tty;
+          } catch (_) { return true; }
+        }
+        """
+
     static let terminalSelectionGuard = """
     function preservesSelection(tty) {
       if (!app.frontmost()) return true;
@@ -461,13 +543,14 @@ public enum TerminalAdapter {
     }
     private static func literal(_ object: Any) throws -> String { try AutomationScript.literal(object) }
     public static func screens(ttys: [String], includeCursor: Bool = true, includeTitles: Bool = true,
-                               purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false) throws -> TerminalSnapshot {
+                               purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
+                               observed: ((TerminalScreen) -> Void)? = nil) throws -> TerminalSnapshot {
         // A background monitor needs the terminal contents. Looking up an optional
         // window title can occupy the same Apple-event channel until its deadline.
         let deferTitles = purpose == .monitor && !freshTitles &&
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID
         if let snapshot = try TerminalAppleEvents.screens(ttys: ttys, includeTitles: includeTitles,
-            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles, deferTitles: deferTitles) { return snapshot }
+            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles, deferTitles: deferTitles, observed: observed) { return snapshot }
         guard try TerminalAppleEvents.readPermission() else { throw TerminalAdapterError.permissionDenied }
         return try scriptScreens(ttys: ttys, includeCursor: includeCursor, includeTitles: includeTitles && !deferTitles)
     }
@@ -637,30 +720,26 @@ public enum TerminalAdapter {
         """
     }
     @discardableResult public static func approve(tty: String, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
+        try approve(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil)
+    }
+    fileprivate static func approve(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> TerminalDelivery {
         if NativeKeyboardActivity.live.hasPriority(terminal: .terminal, tty: tty) { return .inputHeld }
-        let result = try javascript(approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent))
+        let result = try javascript(approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit))
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
         return delivery
     }
 
     public static func approvalScript(tty: String, expectedScreen: String, agent: AgentKind) throws -> String {
-        let target = try AutomationScript.dialogData(tty: tty, expectedScreen: expectedScreen, agent: agent)
+        try approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil)
+    }
+    package static func approvalScript(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> String {
+        var target = try AutomationScript.dialogData(tty: tty, expectedScreen: expectedScreen, agent: agent)
+        if let permit { target["permit"] = permit.path }
         let data = try literal(target)
         return """
         (() => {
         const app = Application('com.apple.Terminal'); const target = \(data);
-        function inputHeld() {
-          if (!app.frontmost()) return false;
-          try {
-            ObjC.import('CoreGraphics');
-            const idle = Math.min($.CGEventSourceSecondsSinceLastEventType(1, 10), $.CGEventSourceSecondsSinceLastEventType(1, 11));
-            const flags = Number($.CGEventSourceFlagsState(1));
-            if (!Number.isFinite(idle) || idle < 0 || !Number.isFinite(flags)) return true;
-            if (idle >= 1.5 && !(flags & 0x1e0000)) return false;
-            const tty = app.windows[0].selectedTab().tty();
-            return typeof tty !== 'string' || !tty.startsWith('/dev/') || tty === target.tty;
-          } catch (_) { return true; }
-        }
+        \(AutomationScript.terminalTypingGuard)
         function normalize(text) { return String(text).normalize('NFC').replace(/\\r\\n?/g, '\\n'); }
         function activeDialog(text) {
           const lines = normalize(text).split('\\n');
@@ -680,8 +759,12 @@ public enum TerminalAdapter {
         function approveTab(tab) {
           if (skipClosed(() => tab.tty()) !== target.tty) return 'missingTarget';
           if (!tab.processes().some(p => p.toLowerCase().includes(target.agent))) return 'agentMissing';
-          if (inputHeld()) return 'inputHeld';
+          if (inputHeld(target.tty)) return 'inputHeld';
           if (tab.tty() !== target.tty || activeDialog(tab.contents()) !== normalize(target.dialog)) return 'screenChanged';
+          if (target.permit) {
+            ObjC.bindFunction('unlink', ['int', ['char *']]);
+            if (Number($.unlink(target.permit)) !== 0) return 'missingTarget';
+          }
           app.doScript(target.submitSelected ? '' : '1', {in:tab});
           return 'sent';
         }

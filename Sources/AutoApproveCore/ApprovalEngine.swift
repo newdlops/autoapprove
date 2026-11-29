@@ -9520,11 +9520,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func automaticQuestionAnswer(sessionID: String, question: QueuedQuestion,
                                          confirmations: inout QuestionConfirmationCache) -> String? {
-        guard !nativeUserInputHasPriority(sessionID) else {return nil}
         // The reservation already owns the exact parsed answer for this request.
         // Unrelated publications must not repeat its label/permission analysis.
         if let pending = automaticQuestionReplies[question.id], pending.sessionID == sessionID,
            pending.question.isSameRequest(as: question) { return pending.answer }
+        // Recording a decision does not send input. The timer waits for the
+        // target's keyboard before dispatch even if no new frame is published.
         return confirmations.confirmation(sessionID: sessionID, question: question)?.answer
     }
 
@@ -9597,7 +9598,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let delay = confirmationDelay, deadline = Date().addingTimeInterval(confirmationDelay)
             let task = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                guard let self, self.automaticQuestionReplies[id]?.token == token else { return }
+                guard let self else { return }
+                while await self.nativeUserInputHasPriority(candidate.sessionID, backgroundOnly: self.sessions[candidate.sessionID]?.terminal == .terminal) {
+                    guard !Task.isCancelled, self.automaticQuestionReplies[id]?.token == token else { return }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                }
+                guard !Task.isCancelled, self.automaticQuestionReplies[id]?.token == token else { return }
                 self.automaticQuestionReplies[id]?.sending = true
                 defer {
                     if self.automaticQuestionReplies[id]?.token == token {
@@ -9634,7 +9640,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             if let token = automaticToken {
                 guard !snapshot.paused, current.automatic, automaticQuestionReplies[question.id]?.token == token,
-                      !nativeUserInputHasPriority(session.id),questionAutomationOverrides[question.id] == nil else { throw CancellationError() }
+                      !(await nativeUserInputHasPriority(session.id, backgroundOnly: session.terminal == .terminal)),
+                      !Task.isCancelled, questionAutomationOverrides[question.id] == nil else { throw CancellationError() }
             }
             do { return try await questionTransport.prepare(session, question) }
             catch {
@@ -9676,7 +9683,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             if let automaticToken {
                 guard !Task.isCancelled, !snapshot.paused, !codexAccountContinuationHeld(sessionID), current.automatic, current.canApprove,
-                      !nativeUserInputHasPriority(sessionID),
+                      !(await nativeUserInputHasPriority(sessionID, backgroundOnly: session.terminal == .terminal)), !Task.isCancelled,
                       automaticQuestionReplies[questionID]?.token == automaticToken else {
                     throw AppError.message("자동 응답이 취소되었습니다. 필요하면 직접 답변을 보내주세요.")
                 }
@@ -9696,9 +9703,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 reply = QuestionReply(phase: .queued, answer: answer,
                     message: "답변을 Codex 대기열에 등록했습니다. Codex가 받을 차례가 되면 전달됩니다.", queueID: queueID)
             } else {
-                let frame = try await remoteTerminal(sessionID: sessionID, realtime: true)
+                let background = session.terminal == .terminal && screenAdapters[.terminal]?.backgroundInput != nil &&
+                    (automaticToken != nil || screenAdapters[.terminal]?.terminalIsInBackground() == true)
+                let frame = try await remoteTerminal(sessionID: sessionID, realtime: true, textOnly: background)
                 launched = true
-                _ = try await sendOriginalTerminalMessage(session, object: ["text": message, "revision": frame.revision], preflight: { _ in
+                _ = try await sendOriginalTerminalMessage(session, object: ["text": message, "revision": frame.revision],
+                    textOnly: background, backgroundOnly: background, preflight: { _ in
                     let verified = try await self.prepareQuestionReply(session, question: question, automaticToken: automaticToken)
                     guard verified.threadID == question.threadID,
                           self.sessions[sessionID]?.questions.contains(where: { $0.isSameRequest(as: question) }) == true else {
@@ -9706,7 +9716,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     if let automaticToken {
                         guard !Task.isCancelled, !self.snapshot.paused, self.sessions[sessionID]?.automatic == true,
-                              !self.nativeUserInputHasPriority(sessionID),
+                              !(await self.nativeUserInputHasPriority(sessionID, backgroundOnly: session.terminal == .terminal)), !Task.isCancelled,
                               self.automaticQuestionReplies[questionID]?.token == automaticToken,
                               verified.automaticReplyUnavailableReason == nil else {
                             throw RemoteHTTPError(409, "자동 응답이 취소되었습니다. 필요하면 직접 답변해주세요.")
@@ -10181,6 +10191,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return nil
     }
 
+    private func markMonitorReadDelayed(_ id: String, host: ScreenHost, now: TimeInterval) {
+        guard sessions[id]?.channel == host.channel else { return }
+        let firstMiss = automationNeedsFreshScreen.insert(id).inserted && screenReadSucceeded.contains(id)
+        let recent = screenReadSucceeded.contains(id) && lastConfirmedScreenRead[id].map { now - $0 < 20 } == true
+        if !firstMiss && !recent {
+            sessions[id]?.channel = .none
+            screenReadSucceeded.remove(id)
+        }
+        clearScreen(id, preserveSummary: true)
+    }
+
     private func performScreenRead(_ host: ScreenHost, connection: ScreenConnection, adapter: ScreenHostAdapter,
                                    epoch: UInt64, targets: [AgentSession], hostTargets: [AgentSession]?,
                                    selectedOnly: Bool, reportConnecting: Bool, monitoring: Bool) async -> Bool? {
@@ -10198,7 +10219,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let title = host.title
         if !targets.isEmpty { nativeKeyboardActivity.prepare(host.kind) }
         do {
-            let reader = adapter.screens
             let readStartedAt = Date()
             let readStartedUptime = ProcessInfo.processInfo.systemUptime
             var sharedScreens: [String: TerminalScreen] = [:]
@@ -10245,7 +10265,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let analysisTargets = targets.map { (id: $0.id, tty: $0.tty, agent: $0.agent) }
             let waitForSlot = !monitoring || connection.admissionMisses >= 2
             let worker = Task.detached(priority: .utility) {
-                let result = requests.isEmpty ? TerminalSnapshot() : try await adapter.isolatedRead(host,waitForSlot:waitForSlot) { try reader(requests) }
+                let (result, deferred) = requests.isEmpty ? (TerminalSnapshot(), Set<String>()) :
+                    try await adapter.readMonitor(requests, host: host, waitForSlot: waitForSlot)
                 var screensByTTY = reusedScreens
                 screensByTTY.reserveCapacity(result.screens.count)
                 for screen in result.screens where screensByTTY[screen.tty] == nil {
@@ -10282,9 +10303,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         }
                     }
                 }
-                return (result.failures, screensByTTY, analyses, changedIDs, unchangedObservedAt)
+                return (result.failures, screensByTTY, analyses, changedIDs, unchangedObservedAt, deferred)
             }
-            let (failures, screensByTTY, analyses, changedIDs, unchangedObservedAt) = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            let (failures, screensByTTY, analyses, changedIDs, unchangedObservedAt, deferred) = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch, screenConnections[host]?.enabled == true,
                   screenConnections[host]?.connectID == connection.connectID else { return nil }
             let hadTargets = !targets.isEmpty
@@ -10308,7 +10329,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if hadTargets && targets.isEmpty { return nil }
             screenConnections[host]?.admissionMisses = 0
             if hostTargets != nil, adapter.usesHostIPC {
-                screenConnections[host]?.batchSize.completed(count: requests.count, elapsed: ProcessInfo.processInfo.systemUptime - readStartedUptime)
+                if deferred.isEmpty {
+                    screenConnections[host]?.batchSize.completed(count: requests.count, elapsed: ProcessInfo.processInfo.systemUptime - readStartedUptime)
+                } else {
+                    screenConnections[host]?.batchSize.timedOut(count: requests.count)
+                }
             }
             let unchanged = !targets.isEmpty && targets.allSatisfy { screensByTTY[$0.tty] != nil && !changedIDs.contains($0.id) }
             let hasLiveViewer = targets.contains { remoteTerminalChanges[$0.id]?.hasObservers == true }
@@ -10320,7 +10345,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if read {
                     screenReadSucceeded.insert(target.id)
                     lastConfirmedScreenRead[target.id] = readStartedUptime
-                } else {
+                } else if !deferred.contains(target.tty) {
                     screenReadSucceeded.remove(target.id)
                     lastConfirmedScreenRead.removeValue(forKey:target.id)
                 }
@@ -10345,6 +10370,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             withScreenPublicationBatch {
                 var sessionProjectionChanged = false
                 for target in targets {
+                    if deferred.contains(target.tty) {
+                        markMonitorReadDelayed(target.id, host: host, now: ProcessInfo.processInfo.systemUptime)
+                        sessionProjectionChanged = true
+                        continue
+                    }
                     guard let screen = screensByTTY[target.tty] else {
                         if sessions[target.id]?.channel != .hook {
                             let detail = "이 세션의 \(title) 탭을 읽지 못했습니다. " + (failures.first(where: { $0.tty == target.tty })?.message ?? "탭이 열려 있는지 확인해주세요.")
@@ -10431,15 +10461,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 for target in relevant {
                     screenReadAt[target.id] = now
-                    guard sessions[target.id]?.channel == host.channel else { continue }
-                    automationNeedsFreshScreen.insert(target.id)
-                    if !firstMiss.contains(target.id), !recentlyConfirmed(target.id) {
-                        sessions[target.id]?.channel = .none
-                        screenReadSucceeded.remove(target.id)
-                    }
-                    clearScreen(target.id, preserveSummary:true)
+                    markMonitorReadDelayed(target.id, host: host, now: now)
                 }
-                if !relevant.isEmpty { requestScreenRefresh(host, ids:Set(relevant.map(\.id))) }
+                // The monitor already retries on its own cadence. Repeatedly
+                // marking a slow tab urgent can starve other due tabs.
+                if !monitoring, !relevant.isEmpty { requestScreenRefresh(host, ids:Set(relevant.map(\.id))) }
                 publish()
                 return false
             }
@@ -16137,7 +16163,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let job = live?.first { $0.pid == session.pid && $0.started == session.started }.map { agent in
                     (live ?? []).filter { $0.tty == agent.tty && $0.processGroup == agent.processGroup }.map(\.pid)
                 } ?? []
-                let approve = adapter.approve, raw = current.raw, kind = session.agent
+                let raw = current.raw, kind = session.agent
                 let childDialog = kind == .codex && CodexChildApprovalNavigation.requiresNavigation(raw)
                 let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: job,
                     sourcePID: session.pid, sourceStarted: session.started,
@@ -16159,7 +16185,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         if self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
                     } else {
                         delivery = try await Task.detached {
-                            try adapter.dispatchInput(host,budget:10) { try approve(target, raw, kind) }
+                            try adapter.dispatchApproval(host, target: target, screen: raw, agent: kind)
                         }.value
                     }
                     if Task.isCancelled || self.automationRuntime.epoch(id) != epoch {

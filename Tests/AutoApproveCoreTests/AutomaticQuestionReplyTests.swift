@@ -35,9 +35,10 @@ private let replyDelay: TimeInterval = 1
     var session: AgentSession
     var question: QueuedQuestion
     var paths: AppPaths
-    init(root: URL, name: String, transport: CodexReplyTransport, enabled: Bool = true, restored: Bool = false) throws {
+    init(root: URL, name: String, transport: CodexReplyTransport, enabled: Bool = true, restored: Bool = false,
+         keyboard: NativeKeyboardActivity = .inactive) throws {
         paths = AppPaths(directory: root.appendingPathComponent(name))
-        engine = try ApprovalEngine(paths: paths, questionTransport: transport,nativeKeyboardActivity:.inactive)
+        engine = try ApprovalEngine(paths: paths, questionTransport: transport,nativeKeyboardActivity:keyboard)
         engine.automaticConfirmationDelay = replyDelay
         session = AgentSession(id: "process:\(name):first", agent: .codex, pid: 42, started: name,
             tty: "/dev/fixture-\(name)", cwd: "/tmp/reply", terminal: .terminal)
@@ -114,6 +115,33 @@ extension ApprovalTests {
         try expectEqual(await probe.deliveries.first?.message, "> 어떤 모델을 사용할까요?\n\n기존 모델 유지")
         fixture.observe(); try await Task.sleep(for: .milliseconds(100))
         try expectEqual(await probe.count, 1)
+    }
+
+    func testReservedQuestionResumesWhenUserLeavesTerminal() async throws {
+        final class Focus: @unchecked Sendable {
+            let lock = NSLock()
+            var terminal = false
+            func change(_ value: Bool) { lock.withLock { terminal = value } }
+            func bundle() -> String { lock.withLock { terminal ? ScreenHost.terminal.bundleID : "com.apple.finder" } }
+        }
+        let focus = Focus(), probe = AutomaticReplyProbe()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let transport = CodexReplyTransport(prepare: { _, q in await probe.prepare(q) }, send: { await probe.send($0, $1) })
+        let fixture = try AutomaticReplyFixture(root: root, name: "focus", transport: transport,
+            keyboard: .init(idleSeconds: { 0 }, frontmostBundle: { focus.bundle() }, inputTargetTTY: { _ in "/dev/fixture-focus" }))
+        defer { fixture.engine.stop(); try? FileManager.default.removeItem(at: root) }
+        let deadline = fixture.automation?.deadline
+        try expectNotNil(deadline)
+        focus.change(true)
+        fixture.engine.refreshNotices()
+        try await Task.sleep(for: .seconds(replyDelay + 0.15))
+        try expectEqual(await probe.count, 0)
+        try expectEqual(fixture.automation?.deadline, deadline)
+        focus.change(false)
+        try await waitForAutomaticReply(timeout: 4) { await probe.count == 1 }
+        try expectEqual(fixture.reply?.phase, .queued)
+        try expectFalse(fixture.engine.snapshot.paused)
+        try expect(fixture.engine.snapshot.sessions.first?.automatic == true)
     }
 
     func testAutomaticQuestionReplyWaitsFiveSecondsPerQuestion() async throws {

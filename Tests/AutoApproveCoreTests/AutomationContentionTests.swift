@@ -300,4 +300,17 @@ extension ApprovalTests {
         try expect(provider.sample() == nil)
         clock.lock.withLock { clock.time += 10 }
     }
+
+    func testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming() throws {
+        let finder = KeyboardActivitySampler.Sample(idle: .nan, flags: [.maskCommand], bundle: "com.apple.finder")
+        let hidden = KeyboardActivitySampler.Sample(idle: .infinity, flags: [], bundle: nil,
+            hiddenBundles: [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID])
+        let uncertain = KeyboardActivitySampler.Sample(idle: .nan, flags: [], bundle: nil)
+        for host in [ScreenHost.terminal, .iterm] {
+            try expectFalse(NativeKeyboardActivity.hasPriority(sample: finder, terminal: host.kind))
+            try expectFalse(NativeKeyboardActivity.hasPriority(sample: hidden, terminal: host.kind))
+            try expect(NativeKeyboardActivity.hasPriority(sample: uncertain, terminal: host.kind))
+            try expect(NativeKeyboardActivity.hasPriority(sample: .init(idle: .nan, flags: [], bundle: host.bundleID), terminal: host.kind))
+        }
+    }
 }

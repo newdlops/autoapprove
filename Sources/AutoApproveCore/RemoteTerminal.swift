@@ -350,6 +350,10 @@ public enum RemoteTerminalAdapter {
     public static func input(host: ScreenHost, target: ScreenTarget, expected: String, agent: AgentKind, input: RemoteTerminalInput) throws -> TerminalDelivery {
         try input.validate()
         if input.kind == .choice, host == .terminal {
+            if agent == .codex, let question = TerminalChoiceQuestion.detect(expected, agent: agent),
+               question.backgroundSelection(for: input.text) != nil {
+                return try TerminalDeviceInput.deliverBackground(target: target, screen: expected, agent: agent, input: input)
+            }
             let latest = try TerminalAdapter.screens(ttys: [target.tty], includeCursor: false, includeTitles: false, purpose: .validation)
             guard latest.screens.first(where: { $0.tty == target.tty })?.contents == expected else { return .screenChanged }
         }

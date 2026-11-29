@@ -7,7 +7,10 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
         let idle: TimeInterval
         let flags: CGEventFlags
         let bundle: String?
-        package init(idle:TimeInterval,flags:CGEventFlags,bundle:String?) { self.idle=idle; self.flags=flags; self.bundle=bundle }
+        let hiddenBundles: Set<String>
+        package init(idle: TimeInterval, flags: CGEventFlags, bundle: String?, hiddenBundles: Set<String> = []) {
+            self.idle = idle; self.flags = flags; self.bundle = bundle; self.hiddenBundles = hiddenBundles
+        }
     }
     private let lock = NSLock()
     private let clock: @Sendable () -> TimeInterval
@@ -34,7 +37,7 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
                     let value = autoreleasepool(invoking:query)
                     let keep = lock.withLock {
                         if clock()-lastDemand > 2 { active = false; latest = nil; return false }
-                        latest = value.idle.isFinite && value.idle >= 0 && value.bundle != nil ? (value,began) : nil
+                        latest = value.bundle != nil || !value.hiddenBundles.isEmpty ? (value,began) : nil
                         return true
                     }
                     if !keep { return }
@@ -59,9 +62,22 @@ public struct NativeKeyboardActivity:Sendable {
     public static let inactive = Self(idleSeconds:{.infinity},frontmostBundle:{nil})
     public static let live: Self = {
         let sampler = KeyboardActivitySampler {
+            let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            guard let bundle else {
+                // During a Space or focus transition the frontmost app may be
+                // unknown. AppKit can still confirm that a terminal is hidden.
+                let hidden = [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID].filter { id in
+                    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                    return !apps.isEmpty && apps.allSatisfy { $0.isHidden && !$0.isActive }
+                }
+                return .init(idle: 0, flags: [], bundle: nil, hiddenBundles: Set(hidden))
+            }
+            guard Self.keyboardHost(bundle, matches: .tmux) else {
+                return .init(idle: 0, flags: [], bundle: bundle)
+            }
             let down = CGEventSource.secondsSinceLastEventType(.hidSystemState,eventType:.keyDown)
             let up = CGEventSource.secondsSinceLastEventType(.hidSystemState,eventType:.keyUp)
-            return .init(idle:min(down,up),flags:CGEventSource.flagsState(.hidSystemState),bundle:NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            return .init(idle:min(down,up),flags:CGEventSource.flagsState(.hidSystemState),bundle:bundle)
         }
         var value = Self(idleSeconds:{sampler.sample()?.idle ?? 0},frontmostBundle:{sampler.sample()?.bundle},modifierFlags:{sampler.sample()?.flags ?? []},inputTargetTTY:{ kind in
             guard kind == .terminal else {return nil}
@@ -95,9 +111,21 @@ public struct NativeKeyboardActivity:Sendable {
         if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) { return true }
         let sample = sampler?.sample()
         if sampler != nil && sample == nil { return true }
-        let idle = sample?.idle ?? idleSeconds()
-        let held = !(sample?.flags ?? modifierFlags()).intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand]).isEmpty
-        guard held || (idle.isFinite && idle >= 0 && idle < 1.5),let bundle = sample?.bundle ?? frontmostBundle() else {return false}
+        if let sample { return Self.hasPriority(sample: sample, terminal: terminal) }
+        guard let bundle = frontmostBundle(), Self.keyboardHost(bundle, matches: terminal) else { return false }
+        let idle = idleSeconds()
+        return !modifierFlags().intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand]).isEmpty || (idle.isFinite && idle >= 0 && idle < 1.5)
+    }
+
+    package static func hasPriority(sample: KeyboardActivitySampler.Sample, terminal: TerminalKind) -> Bool {
+        if let id = ScreenHost(kind: terminal)?.bundleID, sample.hiddenBundles.contains(id) { return false }
+        guard let bundle = sample.bundle else { return true }
+        guard keyboardHost(bundle, matches: terminal) else { return false }
+        guard sample.idle.isFinite, sample.idle >= 0 else { return true }
+        return sample.idle < 1.5 || !sample.flags.intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand]).isEmpty
+    }
+
+    private static func keyboardHost(_ bundle: String, matches terminal: TerminalKind) -> Bool {
         switch terminal {
         case .terminal:return bundle == ScreenHost.terminal.bundleID
         case .iterm:return bundle == ScreenHost.iterm.bundleID
