@@ -131,6 +131,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var childApprovalReceipts: [String: CodexChildApprovalNavigation.Receipt] = [:]
     private var automaticPreferenceRevision: [String: UInt64] = [:]
     private var resetApprovalReceipts: [String: ResetApprovalReceipt] = [:]
+    private var guardDecisionCounts: [String: [String: Int]] = [:]
+    private var lastScreenGuard: [String: String] = [:]
     private var systemSafetyStates: [String: SystemSafetyState] = [:]
     private var systemSafetyTasks: [String: UUID] = [:]
     private let osPermissionServices:OSPermissionServices
@@ -10770,6 +10772,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return true
     }
 
+    @discardableResult private func recordGuardDecision(_ risk: SystemCommandRisk, session: AgentSession,
+                                                        identity: String, summary: String, source: String) -> Bool {
+        let outcome = (risk.blocksAutomatically ? "시스템 변경 감지 · 자동 승인 제외 · " : "자동 승인 보류 · ") + risk.rule.rawValue
+        var event = AuditEvent(sessionID: session.id, summary: summary, outcome: outcome, source: source)
+        event.id = "guard:" + PromptDetector.fingerprint(session.id + "\n" + identity)
+        event.guardDecision = risk
+        event = contextualEvent(event, session: session)
+        do {
+            if try store.writeEvent(event, insertOnly: true) {
+                guardDecisionCounts[risk.rule.rawValue, default: [:]][risk.disposition.rawValue, default: 0] += 1
+                rememberAuditEvent(event)
+            }
+            return true
+        } catch { snapshot.health.auditError = error.localizedDescription; return false }
+    }
+
     /// Legacy helpers pass unanswered requests back to Claude. New helpers use the durable bridge below.
     public func handleHook(_ payload: JSONObject, deferApproval: Bool = false) -> JSONObject {
         handleHook(payload, deferApproval: deferApproval, prepared: nil)
@@ -10878,6 +10896,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         var response: JSONObject = [:]
         if let risk {
+            let toolID = (payload["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? requestID
+            recordGuardDecision(risk, session: session, identity: "hook:" + providerID + ":" + toolID, summary: summary, source: "Claude 훅")
             if !risk.blocksAutomatically {
                 session.systemSafety = nil
                 session.setPhase(.approval, detail: risk.detail)
@@ -10886,7 +10906,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 publish()
                 return event == "PreToolUse" ? risk.manualHookResponse : [:]
             }
-            let toolID = payload["tool_use_id"] as? String ?? requestID
             session.systemSafety = SystemSafetyNotice(id: "hook:" + providerID + ":" + toolID, risk: risk, request: summary)
             session.setPhase(.approval, detail: risk.detail); session.pendingSummary = summary; session.pendingInTerminal = true
             if !deferApproval, lineageVerified, effectiveAutomatic(key, fallback: session), !snapshot.paused {
@@ -11730,6 +11749,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessions[id]?.pendingSummary = nil; sessions[id]?.pendingInTerminal = false
         sessions[id]?.pendingRequestID = nil
         sessions[id]?.systemCommandRisk = nil
+        lastScreenGuard.removeValue(forKey: id)
     }
 
     private func removeScreenAnalysis(_ sessionID: String) {
@@ -11934,6 +11954,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         activityTrackers.removeValue(forKey: sessionID)
         let risk = Self.screenApprovalRisk(prompt,agent:session.agent,cwd:session.cwd)
         sessions[sessionID]?.systemCommandRisk = risk
+        if let risk {
+            let identity = "screen:" + generation + ":" + prompt.requestIdentity
+            if lastScreenGuard[sessionID] != identity,
+               recordGuardDecision(risk, session: session, identity: identity, summary: prompt.summary, source: "시스템 변경 보호") {
+                lastScreenGuard[sessionID] = identity
+            }
+        }
         if let risk, risk.blocksAutomatically { observeSystemSafety(sessionID, risk: risk, prompt: prompt, generation: generation, at: now) }
         if let existing = screens[sessionID], existing.isCurrent, existing.generation == generation, existing.prompt.identity == prompt.identity {
             screens[sessionID]?.raw = raw; screens[sessionID]?.prompt = prompt
@@ -12131,8 +12158,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
             generation: generation, promptIdentity: prompt.requestIdentity)
         do {
             try saveSystemSafety(id, state)
-            _ = log(AuditEvent(sessionID: id, summary: prompt.summary, outcome: "시스템 변경 감지 · 자동 승인 제외", source: "시스템 변경 보호",
-                request: prompt.dialog, answer: risk.guidance))
         } catch {
             sessions[id]?.systemSafety = state.notice
             sessions[id]?.activityDetail = "보호 기록을 저장하지 못해 입력하지 않았습니다. " + error.localizedDescription
@@ -14383,6 +14408,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             ["id":"event_posting","label":"키 입력 권한","state":posting ? "ok":"attention","detail":posting ? "키 이벤트 게시가 허용되어 있습니다.":"이 앱의 키 이벤트 게시 허용을 확인해주세요."],
             ["id":"direct_input","label":"Terminal 직접 입력","state":direct ? "ok":"unavailable","detail":direct ? "손쉬운 사용 권한으로 원본 터미널에 입력합니다.":"Mac의 손쉬운 사용에서 AutoApprove를 허용해주세요. 별도 입력 서비스를 설치하지 않습니다."]]
         var report = RemoteDiagnostics.report(nodeID:nodeID ?? store.value("webNodeID") ?? "local",name:name ?? Host.current().localizedName ?? "Mac",sessions:sessionCopy,records:rows,targets:targets,servers:statuses,attachments:journal,transitions:transitions,events:eventCopy,permissions:permissions,errors:failures)
+        report["guardDecisions"] = guardDecisionCounts
         if let delivery = await groupDeliveryCheck() {
             report["checks"] = ((report["checks"] as? [JSONObject]) ?? []) + [delivery]
             if delivery["state"] as? String == "attention", var summary = report["summary"] as? JSONObject, summary["level"] as? String == "ok" {

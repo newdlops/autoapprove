@@ -248,6 +248,7 @@ public struct AuditEvent: Identifiable, Codable, Equatable {
     public var tool: String?
     public var request: String?
     public var answer: String?
+    public var guardDecision: SystemCommandRisk?
     public var result: AuditResult {
         if ["승인 전달", "승인 입력 전달", "질문 응답 전달", "이어서 진행 요청 전달", "웹 입력 전달", "시스템 변경 거절 · 안전한 대안 안내 전달 확인", "안전한 대안 안내 전달 확인", "시스템 변경 거절 입력 전달"].contains(outcome) { return .delivered }
         if outcome == "터미널에서 확인" { return .manual }

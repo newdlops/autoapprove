@@ -242,7 +242,7 @@ extension ApprovalTests {
             let next = ((try engine.handleClaudeHook(permission, at: now))["autoapproveBridge"] as! JSONObject)["response"] as! JSONObject
             try expectEqual(((next["hookSpecificOutput"] as! JSONObject)["decision"] as! JSONObject)["behavior"] as? String, "deny")
         }
-        try expect(engine.snapshot.events.allSatisfy { $0.outcome.hasPrefix("시스템 변경 거절") && $0.answer?.contains("기존 파일") == true })
+        try expect(engine.snapshot.events.filter { $0.guardDecision == nil }.allSatisfy { $0.outcome.hasPrefix("시스템 변경 거절") && $0.answer?.contains("기존 파일") == true })
         engine.stop()
     }
 
@@ -404,6 +404,13 @@ extension ApprovalTests {
         let response = bridge?["response"] as? JSONObject
         let hook = response?["hookSpecificOutput"] as? JSONObject
         try expectEqual((hook?["decision"] as? JSONObject)?["behavior"] as? String, "allow")
+        let held = safetyHook(start, command: "rm \"$TARGET\"")
+        _ = try engine.handleClaudeHook(held, at: start)
+        _ = try engine.handleClaudeHook(held, at: start)
+        let holdEvents = engine.snapshot.events.filter { $0.guardDecision?.rule == .unresolved }
+        try expectEqual(holdEvents.count, 1)
+        try expectEqual(holdEvents.first?.guardDecision?.target, "$TARGET")
+        try expectEqual(holdEvents.first?.guardDecision?.disposition, .hold)
         for command in ["chmod 777 /etc/fixture", "defaults write local.fixture setting 1", "sudo id"] {
             let now = Date()
             for event in ["PreToolUse", "PermissionRequest"] {

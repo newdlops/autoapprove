@@ -162,13 +162,18 @@ public final class AuditStore {
         try execute("COMMIT");committed=true
     }
     public func append(_ event: AuditEvent) throws {
+        _ = try writeEvent(event, insertOnly: false)
+    }
+    @discardableResult func writeEvent(_ event: AuditEvent, insertOnly: Bool) throws -> Bool {
         let data = try JSONEncoder().encode(event)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, "INSERT INTO events VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET json=excluded.json", -1, &statement, nil) == SQLITE_OK else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
+        let conflict = insertOnly ? "DO NOTHING" : "DO UPDATE SET json=excluded.json"
+        guard sqlite3_prepare_v2(db, "INSERT INTO events VALUES (?, ?, ?) ON CONFLICT(id) " + conflict, -1, &statement, nil) == SQLITE_OK else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
         bind(event.id, to: statement, at: 1); sqlite3_bind_double(statement, 2, event.date.timeIntervalSince1970)
         bind(String(decoding: data, as: UTF8.self), to: statement, at: 3)
         guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
+        return sqlite3_changes(db) > 0
     }
     func claudeHook(id: String? = nil, logicalID: String? = nil) throws -> ClaudeHookReceipt? {
         var statement: OpaquePointer?
