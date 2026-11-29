@@ -118,11 +118,14 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         let command = verifiedCommand ?? text
         var operandRisk: Self?
         if inspectOperands {
-            let patch = FileDeletionCommand.patchRisk(command, cwd: cwd)
-            let keepUnresolvedWrites = matches(command, protectedWritePathPattern) && matches(command, writePattern)
-            let shell = FileDeletionCommand.commandRisk(command, cwd: cwd, keepUnresolvedWrites: keepUnresolvedWrites)
-            if let block = [patch, shell].compactMap({ $0 }).first(where: \.blocksAutomatically) { return block }
-            operandRisk = shell?.kind == .fileDeletion ? patch ?? shell : shell ?? patch
+            operandRisk = GuardPaths.current.withRequestIfNeeded(cwd) {
+                let patch = FileDeletionCommand.patchRisk(command, cwd: cwd)
+                let keepUnresolvedWrites = matches(command, protectedWritePathPattern) && matches(command, writePattern)
+                let shell = FileDeletionCommand.commandRisk(command, cwd: cwd, keepUnresolvedWrites: keepUnresolvedWrites)
+                if let block = [patch, shell].compactMap({ $0 }).first(where: \.blocksAutomatically) { return block }
+                return shell?.kind == .fileDeletion ? patch ?? shell : shell ?? patch
+            }
+            if operandRisk?.blocksAutomatically == true { return operandRisk }
         }
         if isReadOnly(command) { return operandRisk }
         if matches(command, #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#) {
@@ -237,6 +240,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
     public static func detect(tool: String, input: JSONObject, summary: String = "", cwd: String = "") -> SystemCommandRisk? {
         if ["Read", "Glob", "Grep", "LS"].contains(tool) { return nil }
         if tool == "AskUserQuestion", AutomaticQuestionDecision.detect(input) == nil { return nil }
+        return GuardPaths.current.withRequestIfNeeded(cwd) { detectToolInContext(tool: tool, input: input, summary: summary, cwd: cwd) }
+    }
+
+    private static func detectToolInContext(tool: String, input: JSONObject, summary: String, cwd: String) -> SystemCommandRisk? {
         let name = tool.lowercased().components(separatedBy: "__").last ?? tool.lowercased()
         let directory = input["workdir"] as? String ?? input["cwd"] as? String ?? cwd
         let deletesPath = name == "delete" && (input["file_path"] is String || input["path"] is String)

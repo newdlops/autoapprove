@@ -1255,6 +1255,97 @@ extension ApprovalTests {
         try expectEqual(try GroupDeletionReview.basis([:], for: GroupWorkerQuestion(terminal: terminal, permission: true), choice: 0), nil)
     }
 
+    @MainActor func testGroupDeletionReviewRoutesTheOriginalHookAndWritesOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source").path
+        let target = (source + "/wt/busy" as NSString).standardizingPath
+        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        func physical(_ path: String) throws -> String {
+            let pointer = try unwrapGroup(realpath(path, nil))
+            defer { free(pointer) }
+            return String(cString: pointer)
+        }
+        let canonical = try physical(target)
+        let cwd = try physical(source)
+        let records = ProcessDiscovery.parse("""
+        100573 1 fixture73 100573 100573 Wed Oct 28 12:00:00 2026 /fixture/claude
+        100574 1 fixture74 100574 100574 Wed Oct 28 12:00:00 2026 /fixture/claude
+        """)
+        let conversations = records.map { _ in UUID().uuidString.lowercased() }
+        let sessions = records.enumerated().map { index, record -> AgentSession in
+            var session = AgentSession(id: record.key, agent: .claude, pid: record.pid, started: record.started,
+                tty: "/dev/" + record.tty, cwd: index == 0 ? canonical : cwd, terminal: .iterm)
+            session.providerID = conversations[index]
+            session.phase = .idle
+            session.channel = .itermScreen
+            return session
+        }
+        let writer = GroupTerminalWriter()
+        let adapter = ScreenHostAdapter(screens: { targets in TerminalSnapshot(screens: targets.map {
+            TerminalScreen(tty: $0.tty, contents: writer.screen($0.tty))
+        }) }, approve: { _, _, _ in .missingTarget }, reveal: { _ in nil }, input: { target, _, _, input in writer.send(target, input) })
+        let registry = Dictionary(uniqueKeysWithValues: zip(records.map(\.key), conversations))
+        let paths = AppPaths(directory: directory)
+        let engine = try ApprovalEngine(paths: paths, claudeRegistryReader: { rows in
+            rows.compactMap { record in registry[record.key].map {
+                .init(processID: record.key, kind: "interactive", activity: .init(providerID: $0, status: "idle", changedAt: Date()))
+            } }
+        }, processReader: { records }, screenAdapters: [.iterm: adapter], isolateByDefault: true)
+        defer { engine.stop() }
+        engine.groupQuestionGrace = 0
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let observed = try await engine.sessionGroupSessions()
+        let leader = try unwrapGroup(observed.first { $0.id == records[0].key })
+        let worker = try unwrapGroup(observed.first { $0.id == records[1].key })
+        let leaderMember = leader.member, workerMember = worker.member
+        let group = SessionGroup(name: "Deletion review", members: [leaderMember, workerMember], leaderMemberID: leaderMember.id)
+        try SessionGroupStore(directory: directory).save([group])
+        func call(_ tool: String, _ args: JSONObject = [:]) async throws -> JSONObject {
+            let params: JSONObject = ["owner": UUID().uuidString, "tool": tool,
+                "sessionID": leader.id, "groupID": group.id.uuidString, "memberID": workerMember.id.uuidString]
+            return try await engine.mcpAction(params.merging(args) { _, new in new })
+        }
+        _ = try await call("assign_group_task", ["task": "Review the removal of the synthetic worktree.", "workScope": cwd])
+        let command = "rm -rf " + canonical
+        let envelope: JSONObject = ["autoapproveProtocol": 1, "requestID": UUID().uuidString,
+            "autoapproveExpiresAt": Date().addingTimeInterval(120).timeIntervalSince1970,
+            "hook_event_name": "PreToolUse", "session_id": conversations[1], "agentPID": NSNumber(value: records[1].pid),
+            "agentStarted": records[1].started, "tty": sessions[1].tty, "cwd": cwd, "tool_name": "Bash",
+            "tool_use_id": UUID().uuidString, "tool_input": ["command": command]]
+        _ = try engine.handleClaudeHook(envelope)
+        try expectEqual(engine.snapshot.sessions.first { $0.id == worker.id }?.systemCommandRisk?.rule, .workdir)
+        let screen = "Bash command\n" + command + "\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again for this command\n  3. No\nEsc to cancel"
+        writer.show(screen, on: sessions[1].tty)
+        let mailbox = try SessionGroupMailbox(directory: directory)
+        let received = try await waitForGroup(15) {
+            await engine.refreshScreens()
+            return (try? mailbox.list(groupID: group.id, memberID: leaderMember.id).contains { $0.text.contains("[삭제 판단 요청]") }) == true
+        }
+        try expect(received)
+        let pending = try await call("get_group_messages", ["unansweredOnly": true, "category": "permissionRequest"])
+        let messages = try unwrapGroup(pending["messages"] as? [JSONObject])
+        try expectEqual(messages.count, 1)
+        let question = try unwrapGroup(messages.first?["questionID"] as? String)
+        let before = writer.writes(to: sessions[1].tty).count
+        func reject(_ object: JSONObject) async throws {
+            do {
+                _ = try await call("answer_group_question", object)
+                throw AppError.message("Accepted deletion without an exact one-time choice and decision basis")
+            } catch is RemoteHTTPError {}
+        }
+        try await reject(["choice": 1, "questionID": question])
+        try await reject(["choice": 2, "questionID": question, "basis": "self"])
+        try await reject(["choice": 1, "questionID": "replaced", "basis": "escalated"])
+        try expectEqual(writer.writes(to: sessions[1].tty).count, before)
+        _ = try await call("answer_group_question", ["choice": 1, "questionID": question, "basis": "escalated"])
+        try await reject(["choice": 1, "questionID": question, "basis": "escalated"])
+        try expectEqual(writer.writes(to: sessions[1].tty).count, before + 1)
+        try expectEqual(engine.snapshot.events.filter { $0.outcome == "그룹장 삭제 판단 · 상위 판단" && $0.guardDecision?.target == canonical }.count, 1)
+        try expect(FileManager.default.fileExists(atPath: canonical))
+    }
+
     @MainActor func testAmbiguousCodexExecutionReportsLocalApprovalRoute() async throws {
         let paths = AppPaths(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: paths.directory) }

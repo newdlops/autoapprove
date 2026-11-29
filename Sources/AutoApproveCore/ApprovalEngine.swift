@@ -6764,13 +6764,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard !snapshot.paused, !hasOSPermissionWait(session.id), systemSafetyStates[session.id]?.notice.isPending != true,
               let raw = screen ?? remoteFrames[session.id]?.raw else { return nil }
         let prompt = PromptDetector.detect(raw, agent: session.agent)
-        let screenRisk = prompt.flatMap { Self.screenApprovalRisk($0, agent: session.agent, cwd: session.cwd) }
+        let screenRisk = prompt.flatMap { self.screenApprovalRisk($0, agent: session.agent, cwd: session.cwd) }
         let original = groupDeletionHooks[session.id]
         let risks = [session.systemCommandRisk, groupHookRisk[session.id], screenRisk].compactMap { $0 }
         guard let choice = TerminalChoiceQuestion.detectPermission(raw, agent: session.agent) else { return nil }
         if let original {
             guard let prompt, risks.allSatisfy({ $0 == original.risk }),
-                  let review = original.review(task: task, session: session, prompt: prompt, terminal: choice) else { return nil }
+                  let review = GuardPaths.$current.withValue(sessionGuardPaths(session.cwd), operation: {
+                      original.review(task: task, session: session, prompt: prompt, terminal: choice)
+                  }) else { return nil }
             return GroupWorkerQuestion(terminal: choice, permission: true, deletionReview: review)
         }
         guard risks.isEmpty else { return nil }
@@ -10841,13 +10843,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     package func agyPermission(_ event: AgyHookRequest, from agent: ProcessRecord) -> JSONObject {
         let session = sessions[agent.key]
-        return event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped,
-                                cwd: session?.cwd) { risk in
-            guard let id = event.toolCall?.id, !id.isEmpty else { return }
-            let original = session ?? AgentSession(id: agent.key, agent: .agy, pid: agent.pid,
-                started: agent.started, tty: "/dev/" + agent.tty, cwd: "", terminal: .unknown)
-            recordToolGuard(risk, identity: "agy:" + event.conversationId.lowercased() + ":" + id,
-                            session: original, source: "agy 훅")
+        return GuardPaths.$current.withValue(sessionGuardPaths(session?.cwd ?? "")) {
+            event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped,
+                                    cwd: session?.cwd) { risk in
+                guard let id = event.toolCall?.id, !id.isEmpty else { return }
+                let original = session ?? AgentSession(id: agent.key, agent: .agy, pid: agent.pid,
+                    started: agent.started, tty: "/dev/" + agent.tty, cwd: "", terminal: .unknown)
+                recordToolGuard(risk, identity: "agy:" + event.conversationId.lowercased() + ":" + id,
+                                session: original, source: "agy 훅")
+            }
         }
     }
 
@@ -10933,7 +10937,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // Reinspect in that effective directory; never cache installer sources.
         if let prepared, (payload["cwd"] as? String ?? "") == session.cwd { risk = prepared.systemCommandRisk }
         else { risk = ["PreToolUse", "PermissionRequest"].contains(event)
-            ? SystemCommandRisk.detect(tool: tool, input: input, summary: summary, cwd: session.cwd) : nil
+            ? sessionCommandRisk(tool: tool, input: input, summary: summary, cwd: session.cwd) : nil
         }
         if event != "Notification" {
             session.systemCommandRisk = risk
@@ -11221,7 +11225,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                let command = input["command"] as? String, SystemCommandRisk.mayReferenceInstaller(command) {
                 let suppliedCWD = envelope.payload["cwd"] as? String
                 let cwd = suppliedCWD.flatMap { $0.isEmpty ? nil : $0 } ?? sessions[pending.request.sessionID]?.cwd ?? ""
-                if let risk = SystemCommandRisk.detect(tool: pending.request.tool, input: input,
+                if let risk = sessionCommandRisk(tool: pending.request.tool, input: input,
                                                        summary: pending.request.summary, cwd: cwd) {
                     // The helper is retrying the same pending request, but a
                     // local installer may have changed since it first arrived.
@@ -11255,7 +11259,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 return bridgeResponse((try JSONSerialization.jsonObject(with: Data(response.utf8))) as? JSONObject ?? [:])
             }
         }
-        let request = ClaudeHookRequest(envelope)
+        let hookCWD = (payload["cwd"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sessions[envelope.sessionID]?.cwd ?? ""
+        let request = GuardPaths.$current.withValue(sessionGuardPaths(hookCWD)) {
+            ClaudeHookRequest(envelope, cwd: hookCWD)
+        }
         var receipt = saved ?? ClaudeHookReceipt(id: request.id, fingerprint: request.fingerprint, sessionID: request.sessionID,
                 logicalID: request.logicalID, createdAt: now, expiresAt: request.expiresAt)
         if saved == nil {
@@ -11395,7 +11402,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             throw AppError.message("요청 상태가 변경되어 응답하지 않았습니다.")
         }
         if automatically, snapshot.paused || !effectiveAutomatic(sessionID) { return }
-        let risk = pending.request.systemCommandRisk ?? SystemCommandRisk.detect(tool: pending.request.tool,
+        let risk = pending.request.systemCommandRisk ?? sessionCommandRisk(tool: pending.request.tool,
             input: pending.request.payload["tool_input"] as? JSONObject ?? [:], summary: pending.request.summary, cwd: sessions[sessionID]?.cwd ?? "")
         if let risk, !risk.blocksAutomatically {
             let response = pending.request.payload["hook_event_name"] as? String == "PreToolUse" ? risk.manualHookResponse : [:]
@@ -12036,7 +12043,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return
         }
         activityTrackers.removeValue(forKey: sessionID)
-        let risk = Self.screenApprovalRisk(prompt,agent:session.agent,cwd:session.cwd) ?? groupHookRisk[sessionID]
+        let risk = self.screenApprovalRisk(prompt,agent:session.agent,cwd:session.cwd) ?? groupHookRisk[sessionID]
         sessions[sessionID]?.systemCommandRisk = risk
         if let risk {
             let identity = "screen:" + generation + ":" + prompt.requestIdentity
@@ -12158,7 +12165,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
               let session = sessions[id], session.phase != .ended, session.channel.isScreen,
               remoteInputReason(session) == nil,
               savedReply(receipt) == nil || savedReply(receipt)?.canRetry == true,
-              let index = choice.automaticIndex(), SystemCommandRisk.detect(([choice.question] + choice.options).joined(separator: "\n"), cwd: session.cwd)?.blocksAutomatically != true else { return }
+              let index = choice.automaticIndex() else { return }
+        guard questionAllowsAutomaticReply(choice, cwd: session.cwd) else { return }
         let background = session.terminal == .terminal && choice.backgroundSelection(for: choice.command(for: index)) != nil
             && screenAdapters[.terminal]?.backgroundInput != nil
         let source = choice.numericSubmission == true ? "터미널 질문 자동 응답" : "현재 모델 자동 유지"
@@ -12200,7 +12208,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 try authorize()
                 guard let current = frame.question, current.id == choice.id, frame.inputReason == nil,
                       current.options.indices.contains(index), current.options[index] == choice.options[index],
-                      current.automaticIndex() == index else { return }
+                      current.automaticIndex() == index,
+                      self.questionAllowsAutomaticReply(current, cwd: self.sessions[id]?.cwd ?? session.cwd) else { return }
                 // Persist before dispatch. Scrollback changes or an app restart
                 // cannot replay an uncertain answer to this same model menu.
                 try self.store.set(savedKey, menuIdentity); self.answeredTerminalChoices[id] = menuIdentity; reserved = true
@@ -12359,7 +12368,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 case .detected,
                      .unavailable where state.cancelledAt == nil:
                     guard let prompt = PromptDetector.detect(raw, agent: original.agent), prompt.requestIdentity == state.promptIdentity,
-                          Self.screenApprovalRisk(prompt, agent: original.agent, cwd: original.cwd)?.blocksAutomatically == true else {
+                          self.screenApprovalRisk(prompt, agent: original.agent, cwd: original.cwd)?.blocksAutomatically == true else {
                         try update(.uncertain, "원본 요청이 바뀌어 입력하지 않았습니다. 현재 대화에서 안전하게 진행해주세요."); return
                     }
                     try update(.cancelling, "이 시스템 변경 요청을 거절하고 있습니다…")
@@ -16392,6 +16401,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let engine = self
                             let count = try await Task.detached(priority: .utility) {
                                 try await CodexSubagentApprovals.poll(target: target, cwd: current.cwd, approvalsEnabled: approvalsEnabled,
+                                    guardPaths: { await engine.sessionGuardPaths(current.cwd) },
                                     observed: { activity in await engine.setCodexActivity(id, epoch: epoch, activity: activity) },
                                     guarded: { risk, key in
                                     await engine.recordCodexServerGuard(current, threadID: binding.threadID, epoch: epoch, risk: risk, key: key)
@@ -16445,7 +16455,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
               current.tty == original.tty, current.cwd == original.cwd,
               current.codexApprovalBinding?.threadID == threadID,
               codexApprovalEpochs[original.id] == epoch,
-              store.value("codexApprovalAttempt:" + approval.key) == nil else { return false }
+              store.value("codexApprovalAttempt:" + approval.key) == nil,
+              approval.unchangedDeletionRisk(in: sessionGuardPaths(current.cwd)) else { return false }
         let event = AuditEvent(sessionID: original.id, summary: approval.summary, outcome: "서버 승인 응답 시도 · 결과 미확인",
             source: "Codex 부모·서브에이전트", context: AuditContext(session: original), request: approval.request,
             answer: approval.risk == nil ? "accept (이번 요청)" : "decline · " + approval.risk!.title)
@@ -16474,7 +16485,38 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private static func isCodexFileEdit(_ prompt:ApprovalPrompt,agent:AgentKind)->Bool {
         agent == .codex && prompt.dialog.prefix(256).filter { !$0.isWhitespace }.hasPrefix("Wouldyouliketomakethefollowingedits?")
     }
-    private static func screenApprovalRisk(_ prompt:ApprovalPrompt,agent:AgentKind,cwd:String)->SystemCommandRisk? {
+    private func sessionGuardPaths(_ cwd: String) -> GuardPaths {
+        // Capturing the dictionary snapshots its copy-on-write storage. Only a path-bearing
+        // deletion needs to enumerate sessions or resolve their directory aliases.
+        let active = sessions
+        return GuardPaths.current.withSessionDirectories(requesting: cwd,
+            live: active.values.reduce(into: Set<String>()) { result, session in
+                guard session.phase != .ended else { return }
+                if session.cwd.hasPrefix("/") { result.insert(session.cwd) }
+                if let childDirectories = session.codexActivity?.liveDirectories { result.formUnion(childDirectories) }
+            })
+    }
+
+    private func sessionCommandRisk(tool: String, input: JSONObject, summary: String, cwd: String) -> SystemCommandRisk? {
+        GuardPaths.$current.withValue(sessionGuardPaths(cwd)) {
+            SystemCommandRisk.detect(tool: tool, input: input, summary: summary, cwd: cwd)
+        }
+    }
+
+    private func questionAllowsAutomaticReply(_ choice: TerminalChoiceQuestion, cwd: String) -> Bool {
+        let risk = GuardPaths.$current.withValue(sessionGuardPaths(cwd)) {
+            SystemCommandRisk.detect(([choice.question] + choice.options).joined(separator: "\n"), cwd: cwd)
+        }
+        return risk?.blocksAutomatically != true && risk?.kind != .fileDeletion
+    }
+
+    private func screenApprovalRisk(_ prompt: ApprovalPrompt, agent: AgentKind, cwd: String) -> SystemCommandRisk? {
+        GuardPaths.$current.withValue(sessionGuardPaths(cwd)) {
+            Self.classifyScreenApproval(prompt, agent: agent, cwd: cwd)
+        }
+    }
+
+    private static func classifyScreenApproval(_ prompt:ApprovalPrompt,agent:AgentKind,cwd:String)->SystemCommandRisk? {
         if agent == .claude, let path = prompt.fileEditDestination {
             return SystemCommandRisk.fileWriteRisk(path, cwd: cwd)
         }
@@ -16582,7 +16624,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               let session = sessions[id], session.agent != .shell, session.automatic,
               session.channel.isScreen, !snapshot.paused,
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
-              groupHookRisk[id] == nil, Self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
+              groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
         if let receipt = childApprovalReceipts[id] {
             if receipt.matches(state.prompt) || !state.prompt.hasRequestBoundary {
                 let detail = "이 승인 요청은 이미 입력을 시도했습니다. 원래 터미널에서 결과를 확인해주세요."
@@ -16627,7 +16669,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   current.scheduledID == scheduledID,
                   current.generation == state.generation,
                   current.prompt.requestIdentity == state.prompt.requestIdentity,
-                  self.groupHookRisk[id] == nil, Self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
+                  self.groupHookRisk[id] == nil, self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
                   live?.contains(where: { $0.pid == session.pid && $0.started == session.started && $0.agent == session.agent
                       && "/dev/" + $0.tty == session.tty && $0.isForeground }) == true else {
                 if self.screens[id]?.scheduledID == scheduledID { self.screens[id]?.scheduledID = nil }

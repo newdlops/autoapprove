@@ -31,7 +31,7 @@ private enum GuardTestFiles {
         }
         let directories = [
             home + "/Desktop", home + "/Documents", home + "/Downloads", home + "/Library/Caches",
-            home + "/work/other-repo/.git", project + "/third_party/dep/.git",
+            "/fixture-alternate-temp/cloned/.git", home + "/work/other-repo/.git", project + "/third_party/dep/.git",
             project + "/wt/feat-a/node_modules", project + "/wt/feat-b/node_modules", project + "/wt/busy",
             project + "/app/[id]", project + "/build", project + "/dist", project + "/node_modules",
             project + "/.git/worktrees/feat-a", "/private/tmp/x-clone/.git", "/private/tmp/x-wt-a/node_modules",
@@ -40,7 +40,7 @@ private enum GuardTestFiles {
         ]
         for path in directories { add(path, .directory) }
         let files = [
-            home + "/Downloads/release.dmg", home + "/Documents/note.md", project + "/.git/index.lock",
+            home + "/Downloads/readme.txt", home + "/Downloads/release.dmg", home + "/Documents/note.md", project + "/.git/index.lock",
             project + "/wt/feat-a/.git", project + "/wt/busy/.git", home + "/work/proj-wt-b/.git",
             home + "/proj-wt/.git", "/private/tmp/x-dl.1/Fx-1", "/private/tmp/x-dl/Fx.zip",
             "/private/tmp/x-dl/Fx.zip.sha256", project + "/report (final)!.txt", project + "/notes~",
@@ -49,9 +49,10 @@ private enum GuardTestFiles {
         for path in files { add(path, .file) }
         add("/Volumes/Work", .volume)
         add("/Volumes/External", .volume)
-        let aliases = ["/etc": "/private/etc", "/tmp": "/private/tmp", project + "/links/system": "/System"]
+        let aliases = ["/etc": "/private/etc", "/tmp": "/private/tmp", project + "/links/system": "/System", project + "/links/checkout": home + "/work/other-repo", project + "/links/live": project + "/wt/busy"]
         for path in aliases.keys { add(path, .symlink) }
 
+        for i in 0...1025 { add(project + "/bulk/stage-" + String(i), .directory) }
         let nodes = entries
         let children = Dictionary(grouping: nodes.keys.filter { $0 != "/" }.sorted()) { ($0 as NSString).deletingLastPathComponent }
         let physical: @Sendable (String) -> String = { path in
@@ -67,7 +68,7 @@ private enum GuardTestFiles {
                 if !visit((child as NSString).lastPathComponent) { break }
             }
         })
-        return GuardPaths(home: home, fileSystem: fs)
+        return GuardPaths(home: home, fileSystem: fs, temporaryDirectories: GuardPaths.temporaryRoots + ["/fixture-alternate-temp"])
     }
 }
 
@@ -78,8 +79,8 @@ extension ApprovalTests {
             .init("1", nil, "git worktree remove wt/feat-a"),
             .init("2", nil, "rm -rf wt/feat-a"),
             .init("3", nil, "rm -rf ../proj-wt-b"),
-            .init("4", nil, "rm -rf wt/busy"),
-            .init("5", nil, "rm -rf wt"),
+            .init("4", .workdir, "rm -rf wt/busy"),
+            .init("5", .workdir, "rm -rf wt"),
             .init("6", .unresolved, #"work=/private/tmp/x-work; unlink "$work/.runtime/link"; git worktree remove "$work""#),
             .init("7", .unresolved, #"git worktree remove "$work"; rm -rf "$work""#),
             .init("8", .unresolved, #"rm -rf "$(git rev-parse --show-toplevel)/wt/feat-a""#),
@@ -130,26 +131,26 @@ extension ApprovalTests {
             .init("48", .osPath, "rm harmless > /dev/null /System/fixture"),
             .init("49", .systemFile, "rm -rf wt/feat-a > /etc/x.log"),
 
-            // In release 1 only the home root is held. DG-6 adds live work directories and repositories.
+            // Protect the requesting session, other live working directories, and original repositories.
             .init("50", .home, "rm -rf ~"),
-            .init("51", nil, "rm -rf ~/*", "rm -rf $HOME/*"),
-            .init("52", nil, "rm -rf ~/Desktop", "rm -rf ~/Library"),
-            .init("53", nil, "rm -rf ~/Documents/*"),
+            .init("51", .home, "rm -rf ~/*", "rm -rf $HOME/*"),
+            .init("52", .home, "rm -rf ~/Desktop", "rm -rf ~/Library"),
+            .init("53", .home, "rm -rf ~/Documents/*"),
             .init("54", nil, "rm -rf ~/Downloads/*.dmg"),
             .init("55", nil, "rm -rf ~/Library/Caches/x"),
             .init("56", nil, "rm -f ~/.zcompdump"),
-            .init("57", nil, "rm -rf .", "rm -rf ~/work/proj"),
-            .init("58", nil, "rm -rf *", "rm -rf ./*"),
-            .init("59", nil, "rm -rf ..", "rm -rf ../*", "rm -rf ~/work"),
-            .init("60", nil, "rm -rf .git", "rm -rf .git/*"),
+            .init("57", .workdir, "rm -rf .", "rm -rf ~/work/proj"),
+            .init("58", .workdir, "rm -rf *", "rm -rf ./*"),
+            .init("59", .workdir, "rm -rf ..", "rm -rf ../*", "rm -rf ~/work"),
+            .init("60", .workdir, "rm -rf .git", "rm -rf .git/*"),
             .init("61", nil, "rm -f .git/index.lock", "rm -rf .git/worktrees/feat-a"),
-            .init("62", nil, "rm -rf ~/work/other-repo"),
+            .init("62", .repository, "rm -rf ~/work/other-repo"),
             .init("63", nil, "rm -rf /private/tmp/x-clone"),
             .init("64", nil, "rm -rf third_party/dep"),
             .init("65", nil, "rm -rf build dist node_modules"),
             .init("66", nil, "git clean -fdx", "find . -name '*.orig' -delete"),
-            .init("67", nil, "find . -delete"),
-            .init("68", nil, "find .. -name '*.log' -delete"),
+            .init("67", .workdir, "find . -delete"),
+            .init("68", .workdir, "find .. -name '*.log' -delete"),
             .init("69", .home, "find ~ -name '*.md' -delete"),
             .init("70", nil, "find ~/Library -name '*.log' -delete"),
 
@@ -190,13 +191,25 @@ extension ApprovalTests {
                   "rm build/*.log", "rm *.tmp", "git clean -fd", "echo 'rm old'", "ls old", "git rm --cached file", "rm /tmp/old.txt",
                   "rm /tmp/*.log", "rm /Volumes/TestDisk/project/old.txt", "git clean -nfd", "chmod +x build.sh"),
             .init("alias descendant", .osPath, "rm links/system/Library/fixture", "rm links/*/Library/fixture"),
+            .init("inactive repository git data", .repository, "rm -rf ~/work/other-repo/.git", "rm -rf ~/work/other-repo/.git/*"),
+            .init("active linked worktree metadata", .workdir, "rm -rf wt/busy/.git", "git worktree remove wt/busy"),
+            .init("command cwd differs from session", .repository, "cd ~/work/other-repo && rm -rf .", "rm -rf links/checkout/.git"),
+            .init("inactive linked worktree and temporary repo", nil, "rm -rf ~/proj-wt", "rm -rf /fixture-alternate-temp/cloned", "unlink links/checkout"),
+            .init("bounded enumeration keeps live parent", .workdir, "rm -rf bulk/stage-*"),
+            .init("symlinked session", .workdir, "rm -rf wt/busy/.git", "rm -rf links/live/.git"),
+            .init("effective cwd variable", .repository, #"cd ~/work/other-repo && rm -rf "$PWD""#),
+            .init("effective cwd OS priority", .osPath, #"cd /etc && rm -rf "$PWD""#),
+            .init("workdir conditional", .workdir, "find wt -name '*.log' -delete"),
+            .init("inactive repo partial cleanup", nil, "find ~/work/other-repo -name '*.log' -delete", "rm -f ~/work/other-repo/.git/index.lock"),
             .init("unlink leaf", nil, "unlink links/system", "rm -f links/system")
         ]
         try GuardPaths.$current.withValue(GuardTestFiles.context) {
             var differences: [String] = []
             for row in cases {
                 for command in row.commands {
-                    let actual = SystemCommandRisk.detect(command, cwd: row.cwd ?? GuardTestFiles.project)
+                    let cwd = row.cwd ?? GuardTestFiles.project
+                    let context = GuardPaths.current.withSessionDirectories(requesting: cwd, live: [GuardTestFiles.project + "/links/live", GuardTestFiles.project + "/bulk/stage-1025"])
+                    let actual = GuardPaths.$current.withValue(context) { SystemCommandRisk.detect(command, cwd: cwd) }
                     let expectedDisposition: SystemCommandRisk.Disposition? = row.expected.map {
                         $0 == .osPath || $0 == .diskErase ? .block : .hold
                     }

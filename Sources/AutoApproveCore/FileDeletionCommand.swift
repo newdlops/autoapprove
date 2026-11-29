@@ -196,11 +196,7 @@ enum FileDeletionCommand {
     private static func deletionRisk(_ word: Word, cwd: String, scope: GuardPaths.Scope = .item, unlinkLeaf: Bool = false) -> SystemCommandRisk? {
         guard let path = word.resolve(cwd: cwd) else { return SystemCommandRisk(.unresolved, target: word.text, unresolved: true) }
         if path.text.isEmpty { return nil }
-        let risk = pathRisk(path.text, cwd: cwd, unlinkLeaf: unlinkLeaf, literalPath: true, scope: scope, pattern: path.pattern)
-        if word.hasExpansion && (word.text == "$PWD" || word.text == "${PWD}") {
-            return strongest(risk, SystemCommandRisk(.workdir, target: path.text))
-        }
-        return risk
+        return pathRisk(path.text, cwd: cwd, unlinkLeaf: unlinkLeaf, literalPath: true, scope: scope, pattern: path.pattern)
     }
 
     private static func writeRisk(_ word: Word, cwd: String, keepUnresolved: Bool) -> SystemCommandRisk? {

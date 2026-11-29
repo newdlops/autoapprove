@@ -85,6 +85,71 @@ private func safetyHook(_ date: Date, event: String = "PermissionRequest", comma
 }
 
 extension ApprovalTests {
+
+    func testGuardFilesystemWorktreeAliases() throws {
+        let files = FileManager.default
+        let scratch = files.temporaryDirectory.appendingPathComponent("aa-guard-symlinks-" + UUID().uuidString)
+        let owner = scratch.appendingPathComponent("parent"), active = owner.appendingPathComponent("worktrees/busy")
+        let alias = scratch.appendingPathComponent("linked-session-directory")
+        try files.createDirectory(at: active.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: scratch) }
+        try files.createSymbolicLink(at: alias, withDestinationURL: active)
+        let context = GuardPaths.current.withSessionDirectories(requesting: owner.path, live: [alias.path])
+        try GuardPaths.$current.withValue(context) {
+            for target in [active.path, active.deletingLastPathComponent().path, alias.appendingPathComponent(".git").path] {
+                let risk = SystemCommandRisk.detect(tool: "delete_directory", input: ["path": target], cwd: owner.path)
+                try expect(risk?.rule == .workdir, "Live symlink missed at " + target)
+                try expectEqual(risk?.target, GuardPaths.current.fileSystem.physicalPath(target), "Canonical live operand")
+            }
+        }
+    }
+
+    @MainActor func testGuardSessionConsumers() throws {
+        let fixture = AppPaths(directory: FileManager.default.temporaryDirectory.appendingPathComponent("aa-guard-session-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let probe = SafetyProbe()
+        let engine = try ApprovalEngine(paths: fixture, claudeRegistryReader: { _ in [] }, processReader: { probe.processes() }, screenAdapters: [.iterm: probe.adapter])
+        defer { engine.stop() }
+        let source = "/fixture/parent", other = source + "/trees/open"
+        let sessions = [safetyCodex, safetyClaude].map { p in
+            var session = AgentSession(id: p.key, agent: p.agent!, pid: p.pid, started: p.started, tty: "/dev/" + p.tty,
+                                       cwd: p.pid == safetyCodex.pid ? source : other, terminal: .iterm)
+            session.channel = p.pid == safetyCodex.pid ? .itermScreen : .hook
+            return session
+        }
+        engine.updateDiscovery(sessions, records: probe.processes())
+        probe.screen = safetyPrompt("rm -rf trees/open")
+        engine.receiveScreen(sessionID: safetyCodex.key, raw: probe.read(), generation: "fixture-live")
+        try expectEqual(engine.snapshot.sessions.first { $0.id == safetyCodex.key }?.systemCommandRisk?.rule, .workdir,
+                        "Screen locations " + engine.snapshot.sessions.map { $0.cwd + " " + $0.phase.rawValue }.joined(separator: ", "))
+        try expectEqual(probe.counts, [0,0,0,0])
+        for event in ["PreToolUse", "PermissionRequest"] {
+            var request = safetyHook(Date(), event: event, command: "rm -rf " + source)
+            request["cwd"] = other
+            _ = try engine.handleClaudeHook(request)
+            try expectEqual(engine.snapshot.sessions.first { $0.id == safetyClaude.key }?.systemCommandRisk?.rule, .workdir,
+                            event + " locations " + engine.snapshot.sessions.map { $0.cwd + " " + $0.phase.rawValue }.joined(separator: ", "))
+        }
+        let context = GuardPaths.current.withSessionDirectories(requesting: source, live: [other])
+        try GuardPaths.$current.withValue(context) {
+            let job = try JSONDecoder().decode(AgyHookRequest.self, from: JSONSerialization.data(withJSONObject: [
+                "conversationId": UUID().uuidString, "hookEventName": "PreToolUse",
+                "toolCall": ["name": "run_command", "args": ["CommandLine": "rm -rf trees/open"]]
+            ]))
+            let decision = job.permission(automatic: true, cwd: source)
+            try expectEqual(decision["decision"] as? String, "ask")
+            try expect((decision["reason"] as? String)?.contains(other) == true)
+            let alternateDirectory = SystemCommandRisk.detect(tool: "exec_command",
+                input: ["cmd": "rm -rf open", "workdir": source + "/trees"], cwd: source)
+            try expectEqual(alternateDirectory?.target, other)
+            try expectEqual(alternateDirectory?.rule, .workdir, "tool workdir override")
+            let ended = GuardPaths.current.withSessionDirectories(requesting: source, live: [])
+            try GuardPaths.$current.withValue(ended) {
+                try expectNil(SystemCommandRisk.detect("rm -rf trees/open", cwd: source))
+            }
+        }
+    }
+
     func testSystemRiskByteCompactionKeepsControlPathsAndLateCandidates() throws {
         let whitespace: Set<UInt8> = [9, 10, 11, 12, 13, 32]
         // Exercise the real filesystem adapter as well. Foundation's NSString

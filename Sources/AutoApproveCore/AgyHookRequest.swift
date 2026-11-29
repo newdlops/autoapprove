@@ -42,7 +42,7 @@ public struct AgyHookRequest: Decodable {
 
     package func permission(automatic: Bool, cwd: String?, guarded: (SystemCommandRisk) -> Void = { _ in }) -> JSONObject {
         if let call = toolCall, let risk = SystemCommandRisk.detect(tool: call.name,
-            input: call.commandLine.map { ["command": $0] } ?? [:], cwd: cwd ?? "") {
+            input: call.commandLine.map { ["command": $0] } ?? call.targetPath.map { ["file_path": $0] } ?? [:], cwd: cwd ?? "") {
             guarded(risk)
             return ["decision": risk.blocksAutomatically ? "deny" : "ask", "reason": risk.blocksAutomatically ? risk.guidance : risk.detail]
         }

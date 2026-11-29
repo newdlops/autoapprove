@@ -75,9 +75,24 @@ package struct GuardPaths: Sendable {
 
     package let home: String
     package let fileSystem: FileSystem
+    package let temporaryDirectories: [String]
+    private(set) var references: ReferencedDeletionPaths?
 
-    package init(home: String, fileSystem: FileSystem) {
+    /// Bind the identity of the caller separately from the effective cwd of a tool.
+    package func withSessionDirectories(requesting: String, live: @autoclosure @escaping @Sendable () -> Set<String>) -> Self {
+        var result = self
+        result.references = ReferencedDeletionPaths(requestingDirectory: requesting, liveDirectories: live)
+        return result
+    }
+
+    func withRequestIfNeeded<T>(_ cwd: String, _ body: () throws -> T) rethrows -> T {
+        if references != nil { return try body() }
+        return try Self.$current.withValue(withSessionDirectories(requesting: cwd, live: []), operation: body)
+    }
+
+    package init(home: String, fileSystem: FileSystem, temporaryDirectories: [String] = Self.temporaryRoots) {
         self.home = home
+        self.temporaryDirectories = temporaryDirectories
         self.fileSystem = fileSystem
     }
     package static let live = Self(home: NSHomeDirectory(), fileSystem: .disk)
@@ -86,7 +101,7 @@ package struct GuardPaths: Sendable {
     static func join(_ directory: String, _ name: String) -> String {
         directory.hasSuffix("/") ? directory + name : directory + "/" + name
     }
-    private static func lexical(_ path: String) -> String {
+    static func lexical(_ path: String) -> String {
         var parts: [Substring] = []
         for name in path.split(separator: "/") {
             if name == ".." { if !parts.isEmpty { parts.removeLast() } }
@@ -98,7 +113,7 @@ package struct GuardPaths: Sendable {
     private static let roots: Set<String> = ["/", "/private", "/users", "/volumes", "/applications"]
     private static let systemTrees = ["/system", "/library", "/usr", "/bin", "/sbin", "/dev", "/etc", "/private/etc",
                                       "/var", "/private/var", "/cores", "/boot", "/proc", "/sys", "/lib", "/lib64"]
-    static let temporaryRoots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"]
+    package static let temporaryRoots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"]
     private static let writableChildren = ["/usr/local"]
     private static let systemWrites = ["/etc", "/private/etc", "/system", "/library/preferences", "/library/security"]
     private static let startupDirectories = ["launchagents", "launchdaemons", "startupitems", "privilegedhelpertools"]
@@ -125,8 +140,8 @@ package struct GuardPaths: Sendable {
                 Self.systemTrees.contains(where: { Self.within(p, $0) })
         }
         if blocked { return SystemCommandRisk(.osPath, target: path) }
-        if p == Self.systemNamespace(home), scope != .contents { return SystemCommandRisk(.home, target: path) }
-        return nil
+        if p == Self.systemNamespace(home) { return SystemCommandRisk(.home, target: path) }
+        return references?.risk(path, scope: scope, paths: self)
     }
 
     private func writeRule(_ path: String) -> SystemCommandRisk? {
@@ -163,8 +178,14 @@ package struct GuardPaths: Sendable {
                 if resolvedKind == .volume {
                     return SystemCommandRisk(.osPath, target: resolved)
                 }
+                if resolved == lexical { return lexicalRisk }
                 let physicalRisk = protected(resolved, scope: scope)
-                return physicalRisk?.blocksAutomatically == true ? physicalRisk : lexicalRisk ?? physicalRisk
+                // When both spellings identify the same protected rule, store the
+                // canonical operand so the final authorization can compare the actual path.
+                if let physicalRisk, physicalRisk.blocksAutomatically || (!physicalRisk.unresolved && physicalRisk.rule == lexicalRisk?.rule) {
+                    return physicalRisk
+                }
+                return lexicalRisk ?? physicalRisk
             } catch {
                 return SystemCommandRisk(.unresolved, target: absolute, unresolved: true)
             }

@@ -95,7 +95,7 @@ struct ClaudeHookRequest {
         guard let envelope = ClaudeHookEnvelope(payload, at: now) else { return nil }
         self.init(envelope)
     }
-    init(_ envelope: ClaudeHookEnvelope) {
+    init(_ envelope: ClaudeHookEnvelope, cwd: String? = nil) {
         let payload = envelope.payload, id = envelope.id, event = envelope.event, provider = envelope.providerID
         self.payload = payload; self.id = id
         fingerprint = envelope.fingerprint; sessionID = envelope.sessionID; expiresAt = envelope.expiresAt
@@ -106,7 +106,7 @@ struct ClaudeHookRequest {
         questions = parsedQuestions
         summary = QuestionDetector.hookSummary(tool: tool, input: input, message: payload["message"] as? String)
         let risk = ["PreToolUse", "PermissionRequest"].contains(event)
-            ? SystemCommandRisk.detect(tool: tool, input: input, summary: summary, cwd: payload["cwd"] as? String ?? "") : nil
+            ? SystemCommandRisk.detect(tool: tool, input: input, summary: summary, cwd: cwd ?? payload["cwd"] as? String ?? "") : nil
         systemCommandRisk = risk
         let answerValue: String
         let responseValue: JSONObject?

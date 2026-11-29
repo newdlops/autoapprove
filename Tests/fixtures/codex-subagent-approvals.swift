@@ -44,6 +44,7 @@ import Foundation
         try FileManager.default.removeItem(at:mode)
         let readOnly = Counter()
         _ = try await CodexSubagentApprovals.poll(target: target, cwd: "/fixture", approvalsEnabled: false,
+            guardPaths: { fatalError("Status refresh should not snapshot the engine's session table") },
             observed: { activity in
                 precondition(activity.children.count == 1 && activity.children[0].phase == .approval)
                 await readOnly.add()
@@ -57,6 +58,27 @@ import Foundation
         params["command"] = "rm /System/Library/fixture.txt"
         removal["params"] = params
         precondition(CodexServerApproval.parse(removal, threads: [child: rows[1]])?.result["decision"] as? String == "cancel")
+        var childRow = rows[1]
+        childRow["cwd"] = "/fixture/known-active-child"
+        let activity = try CodexSubagentApprovals.activity(root: root, rows: [rows[0], childRow], loaded: [root, child])
+        precondition(activity.liveDirectories.contains("/fixture/known-active-child"))
+        let archived = try JSONEncoder().encode(activity)
+        precondition(!String(decoding: archived, as: UTF8.self).contains("/fixture/known-active-child"))
+        let disconnected = try CodexSubagentApprovals.activity(root: root, rows: [rows[0], childRow], loaded: [root])
+        precondition(!disconnected.liveDirectories.contains("/fixture/known-active-child"))
+        // A command's own cwd cannot hide another thread's live worktree.
+        params["cwd"] = "/fixture/trees"
+        params["command"] = "rm -rf active"
+        removal["params"] = params
+        let peerDirectory = "/fixture/trees/active"
+        var observedGuard: SystemCommandRisk?
+        let blockedPeer = CodexServerApproval.parse(removal, threads: [child: rows[1]], liveDirectories: [peerDirectory]) { risk, _ in
+            observedGuard = risk
+        }
+        precondition(blockedPeer == nil && observedGuard?.rule == .workdir && observedGuard?.target == peerDirectory)
+        let initial = CodexServerApproval.parse(removal, threads: [child: rows[1]])
+        let joined = GuardPaths.current.withSessionDirectories(requesting: "/fixture", live: [peerDirectory])
+        precondition(initial != nil && initial?.unchangedDeletionRisk(in: joined) == false)
         let fileRequest: JSONObject = ["id": "patch", "method": "item/fileChange/requestApproval",
             "params": ["threadId": child, "turnId": "turn", "itemId": "patch"]]
         for (kind, path, expected) in [("delete", "/System/fixture.txt", "decline"), ("delete", "/fixture/file.txt", "accept"), ("update", "/fixture/file.txt", "accept")] {
