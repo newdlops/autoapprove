@@ -8941,6 +8941,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             session.interruption = try? JSONDecoder().decode(SessionInterruption.self, from:Data(saved.utf8))
         }
         restoreNotificationReceipts(&session)
+        lastScreenGuard[session.id] = store.value("screenGuardAudit:" + session.id)
         if let state = restoredSystemSafety(session.id) {
             systemSafetyStates[session.id] = state
             session.systemSafety = state.notice
@@ -10773,19 +10774,52 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     @discardableResult private func recordGuardDecision(_ risk: SystemCommandRisk, session: AgentSession,
-                                                        identity: String, summary: String, source: String) -> Bool {
+                                                        identity: String, summary: String, source: String = "Claude 훅", screen: Bool = false) -> Bool {
         let outcome = (risk.blocksAutomatically ? "시스템 변경 감지 · 자동 승인 제외 · " : "자동 승인 보류 · ") + risk.rule.rawValue
-        var event = AuditEvent(sessionID: session.id, summary: summary, outcome: outcome, source: source)
-        event.id = "guard:" + PromptDetector.fingerprint(session.id + "\n" + identity)
+        var event = AuditEvent(sessionID: session.id, summary: summary, outcome: outcome, source: screen ? "시스템 변경 보호" : source)
+        if !screen {
+            event.id = "guard:" + PromptDetector.fingerprint(session.id + "\n" + identity)
+            if handledHookIDs.contains(event.id) { return true }
+        }
         event.guardDecision = risk
         event = contextualEvent(event, session: session)
         do {
-            if try store.writeEvent(event, insertOnly: true) {
+            let inserted = try screen ? store.recordScreenGuard(event, sessionID: session.id, identity: identity) : store.writeEvent(event, insertOnly: true)
+            if !screen { _ = rememberHook(event.id) }
+            if inserted {
                 guardDecisionCounts[risk.rule.rawValue, default: [:]][risk.disposition.rawValue, default: 0] += 1
                 rememberAuditEvent(event)
             }
             return true
         } catch { snapshot.health.auditError = error.localizedDescription; return false }
+    }
+
+    private func recordToolGuard(_ risk: SystemCommandRisk, identity: String, session: AgentSession, source: String) {
+        // Some rules store a whole command in target. Keep only the classified
+        // operand for these additional audit channels, never the tool payload.
+        let operand = risk.kind == .fileDeletion || risk.rule == .systemFile ? risk.target : ""
+        let metadata = SystemCommandRisk(risk.rule, target: operand, unresolved: risk.unresolved)
+        recordGuardDecision(metadata, session: session, identity: identity, summary: metadata.title, source: source)
+    }
+
+    package func agyPermission(_ event: AgyHookRequest, from agent: ProcessRecord) -> JSONObject {
+        let session = sessions[agent.key]
+        return event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped,
+                                cwd: session?.cwd) { risk in
+            guard let id = event.toolCall?.id, !id.isEmpty else { return }
+            let original = session ?? AgentSession(id: agent.key, agent: .agy, pid: agent.pid,
+                started: agent.started, tty: "/dev/" + agent.tty, cwd: "", terminal: .unknown)
+            recordToolGuard(risk, identity: "agy:" + event.conversationId.lowercased() + ":" + id,
+                            session: original, source: "agy 훅")
+        }
+    }
+
+    private func retireScreenGuard(_ sessionID: String) {
+        guard let current = lastScreenGuard[sessionID] else { return }
+        do {
+            try store.discardSetting("screenGuardAudit:" + sessionID, matching: current)
+            lastScreenGuard.removeValue(forKey: sessionID)
+        } catch { snapshot.health.auditError = error.localizedDescription }
     }
 
     /// Legacy helpers pass unanswered requests back to Claude. New helpers use the durable bridge below.
@@ -10897,7 +10931,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var response: JSONObject = [:]
         if let risk {
             let toolID = (payload["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? requestID
-            recordGuardDecision(risk, session: session, identity: "hook:" + providerID + ":" + toolID, summary: summary, source: "Claude 훅")
+            recordGuardDecision(risk, session: session, identity: "hook:" + providerID + ":" + toolID, summary: summary)
             if !risk.blocksAutomatically {
                 session.systemSafety = nil
                 session.setPhase(.approval, detail: risk.detail)
@@ -11572,9 +11606,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     publish()
                 }
                 if event.hookEventName == .preToolUse {
-                    let session = sessions[agent.key]
-                    result = event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped,
-                                              cwd: session?.cwd)
+                    result = agyPermission(event, from: agent)
                 }
             case "desktopGuard":
                 if let enabled = params["enabled"] as? Bool { try setBackgroundComputerUseGuard(enabled) }
@@ -11749,7 +11781,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessions[id]?.pendingSummary = nil; sessions[id]?.pendingInTerminal = false
         sessions[id]?.pendingRequestID = nil
         sessions[id]?.systemCommandRisk = nil
-        lastScreenGuard.removeValue(forKey: id)
+        if sessions[id] == nil || sessions[id]?.phase == .ended { retireScreenGuard(id) }
     }
 
     private func removeScreenAnalysis(_ sessionID: String) {
@@ -11944,6 +11976,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // A draft, blank repaint or selection is not proof that an already
             // answered permission is a new request. Only real work or a stable
             // empty composer can retire its single-use dispatch reservation.
+            if activity.phase == .working || (activity.phase == .idle && !userInputHasPriority(sessionID)) { retireScreenGuard(sessionID) }
             if dispatched,activity.phase == .idle,!userInputHasPriority(sessionID) {screens.removeValue(forKey:sessionID)}
             if childApprovalReceipts[sessionID] != nil, !automaticInputBusy(sessionID),
                activity.phase == .working || (activity.phase == .idle && !userInputHasPriority(sessionID)) {
@@ -11957,9 +11990,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if let risk {
             let identity = "screen:" + generation + ":" + prompt.requestIdentity
             if lastScreenGuard[sessionID] != identity,
-               recordGuardDecision(risk, session: session, identity: identity, summary: prompt.summary, source: "시스템 변경 보호") {
+               recordGuardDecision(risk, session: session, identity: identity, summary: prompt.summary, screen: true) {
                 lastScreenGuard[sessionID] = identity
             }
+        } else if prompt.hasRequestBoundary {
+            retireScreenGuard(sessionID)
         }
         if let risk, risk.blocksAutomatically { observeSystemSafety(sessionID, risk: risk, prompt: prompt, generation: generation, at: now) }
         if let existing = screens[sessionID], existing.isCurrent, existing.generation == generation, existing.prompt.identity == prompt.identity {
@@ -16306,7 +16341,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let engine = self
                             let count = try await Task.detached(priority: .utility) {
                                 try await CodexSubagentApprovals.poll(target: target, cwd: current.cwd, approvalsEnabled: approvalsEnabled,
-                                    observed: { activity in await engine.setCodexActivity(id, epoch: epoch, activity: activity) }, authorize: { approval in
+                                    observed: { activity in await engine.setCodexActivity(id, epoch: epoch, activity: activity) },
+                                    guarded: { risk, key in
+                                    await engine.recordCodexServerGuard(current, threadID: binding.threadID, epoch: epoch, risk: risk, key: key)
+                                }, authorize: { approval in
                                     guard let records = try? reader(), records.contains(where: { $0.key == current.id && $0.agent == .codex && "/dev/" + $0.tty == current.tty }) else { return false }
                                     return await engine.reserveCodexApproval(current, threadID: binding.threadID, epoch: epoch, approval: approval)
                                 }, completed: { approval, confirmed in
@@ -16340,6 +16378,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard sessions[id]?.codexApprovalBinding?.threadID == threadID,
               sessions[id]?.codexApprovalBinding?.status != message else { return }
         sessions[id]?.codexApprovalBinding?.status = message; publish()
+    }
+    private func recordCodexServerGuard(_ original: AgentSession, threadID: String, epoch: UUID,
+                                       risk: SystemCommandRisk, key: String) {
+        guard codexApprovalEpochs[original.id] == epoch, let session = sessions[original.id], session.phase != .ended,
+              session.codexApprovalBinding?.threadID == threadID else { return }
+        recordToolGuard(risk, identity: "codex-server:" + key, session: session, source: "Codex 부모·서브에이전트")
     }
     private func reserveCodexApproval(_ original: AgentSession, threadID: String, epoch: UUID, approval: CodexServerApproval) async -> Bool {
         let held = await userInputHasPriority(original.id, backgroundOnly: original.terminal == .terminal)
@@ -16445,8 +16489,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             return SystemCommandRisk.detect("write_text " + prompt.summary, cwd: cwd)
         }
-        if agent == .codex, let option = prompt.dialog.range(of: #"(?m)^\s*[›❯»>]\s*1\.\s+"#, options: .regularExpression) {
-            return SystemCommandRisk.detect(String(prompt.dialog[..<option.lowerBound]), cwd: cwd)
+        if agent == .codex {
+            let body = CodexScreenCommand.read(prompt.dialog)
+            switch body {
+            case .incomplete, .command: return body.risk(cwd: cwd)
+            case .other:
+                if let option = prompt.dialog.range(of: #"(?m)^\s*[›❯»>]\s*1\.\s+"#, options: .regularExpression) {
+                    return SystemCommandRisk.detect(String(prompt.dialog[..<option.lowerBound]), cwd: cwd)
+                }
+            }
         }
         return SystemCommandRisk.detect(prompt.summary, cwd: cwd)
     }

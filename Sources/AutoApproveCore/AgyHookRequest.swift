@@ -40,9 +40,10 @@ public struct AgyHookRequest: Decodable {
     public let fullyIdle: Bool?
     public let terminationReason: String?
 
-    package func permission(automatic: Bool, cwd: String?) -> JSONObject {
+    package func permission(automatic: Bool, cwd: String?, guarded: (SystemCommandRisk) -> Void = { _ in }) -> JSONObject {
         if let call = toolCall, let risk = SystemCommandRisk.detect(tool: call.name,
             input: call.commandLine.map { ["command": $0] } ?? [:], cwd: cwd ?? "") {
+            guarded(risk)
             return ["decision": risk.blocksAutomatically ? "deny" : "ask", "reason": risk.detail]
         }
         guard hookEventName == .preToolUse, automatic, let toolCall else { return ["decision": "ask"] }

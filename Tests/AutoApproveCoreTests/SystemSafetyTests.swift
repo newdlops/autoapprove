@@ -87,13 +87,27 @@ private func safetyHook(_ date: Date, event: String = "PermissionRequest", comma
 extension ApprovalTests {
     func testSystemRiskByteCompactionKeepsControlPathsAndLateCandidates() throws {
         let whitespace: Set<UInt8> = [9, 10, 11, 12, 13, 32]
+        // Exercise the real filesystem adapter as well. Foundation's NSString
+        // conversion raises an Objective-C exception for embedded NUL bytes.
+        for path in ["/private/tmp/fixture\u{0}name", "/private/tmp/" + String(repeating: "x", count: 8192)] {
+            try expectNil(GuardPaths.live.fileSystem.physicalPath(path))
+        }
+        let paths = GuardPaths(home: "/Users/fixture", fileSystem: GuardPaths.FileSystem(
+            physicalPath: { $0 }, node: { _ in nil }, enumerate: { directory, visit in
+                if directory == "/Users/fixture/Library" { _ = visit("LaunchAgents") }
+            }))
         for byte in UInt8(0)..<128 {
             let separator = String(decoding: [byte], as: UTF8.self)
             let text = "cp fixture ~/Library/Lau" + separator + "nchAgents/com.fixture.plist"
-            let expected: SystemCommandRisk.Kind? = whitespace.contains(byte) ? .persistence : nil
+            let textRisk: SystemCommandRisk.Kind? = whitespace.contains(byte) ? .persistence : nil
+            // Outside quotes, * matches the fixture directory and the backslash quotes n.
+            let commandRisk: SystemCommandRisk.Kind? = byte == 42 || byte == 92 ? .persistence : textRisk
             for source in [text, NSAppleEventDescriptor(string: text).stringValue!] {
                 let original = Array(source.utf8), storage = source.isContiguousUTF8
-                try expectEqual(SystemCommandRisk.detect(source)?.kind, expected, "Preserve control byte \(byte) in a startup path")
+                try expectEqual(SystemCommandRisk.detect(tool: "fixture_metadata", input: [:], summary: source)?.kind,
+                                textRisk, "Preserve control byte \(byte) in text")
+                let actual = GuardPaths.$current.withValue(paths) { SystemCommandRisk.detect(source)?.kind }
+                try expectEqual(actual, commandRisk, "Inspect shell syntax in startup path at byte \(byte)")
                 try expect(source.utf8.elementsEqual(original) && source.isContiguousUTF8 == storage)
             }
         }
@@ -115,7 +129,7 @@ extension ApprovalTests {
     func testSystemRiskCandidateSearchPreservesCaseFoldingAndUnicodeBarriers() throws {
         for command in ["sudo id", "SUDO id", "ſudo id", "syﬆemctl start fixture", "SyStemCtl start fixture",
             "한글 e\u{301} 👩🏽‍💻\nsudo id", "cp fixture ~/Library/LaunchA\ngents/a.plist",
-            "write_text /Library/Preferences/com.fixture.plist", "tccutil reset Accessibility"] {
+            "cp fixture.plist /Library/Preferences/com.fixture.plist", "tccutil reset Accessibility"] {
             try expectNotNil(SystemCommandRisk.detect(command), command)
         }
         for command in ["npm test", "su👩🏽‍💻do id", "su\u{0378}do id", "l\u{200d}aunchctl bootstrap fixture",
@@ -180,7 +194,7 @@ extension ApprovalTests {
         for command in ["defaults write local.fixture option 1", "defaults write " + cwd + "/system-link/config.plist option 1",
                         "defaults write ./config.plist option 1",
                         "defaults delete ../elsewhere.plist option", "defaults write " + cwd + "/config.plist key 1 && defaults delete local.fixture"] {
-            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .fileDeletion, command)
+            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .settings, command)
         }
     }
 
@@ -355,26 +369,7 @@ extension ApprovalTests {
 extension ApprovalTests {
     @MainActor func testFileDeletionAndOriginalReview() async throws {
         let cwd = "/Users/fixture/project"
-        for command in ["rm /System/Library/fixture", "rm -rf /Volumes/TestDisk", "cd /etc && unlink fixture",
-                        "find /Library -name '*.old' -delete", "git -C /System rm fixture", "rm /Volumes/External/System/fixture",
-                        "rm /dev/null > /dev/null", "rm harmless > /dev/null /System/fixture", "rm harmless 2>&1 /etc/fixture",
-                        "rm harmless &>/dev/null /System/fixture", "rm harmless '>' /dev/null", "rm harmless > '' /dev/null",
-                        "cd -- /etc && rm fixture",
-                        "python3 -c 'import os; os.unlink(\"/etc/fixture\"); print(1)'",
-                        "diskutil eraseVolume APFS Fixture /dev/disk999", "dd if=/dev/zero of=/dev/rdisk999"] {
-            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .fileDeletion, command)
-        }
-        for command in ["rm file", "/bin/rm -rf 'old directory'", "cd project && rm old", "git -C project rm old",
-                        "find . -name '*.old' -delete", "find . -name old -exec rm {} \\;", "sh -c 'unlink old'",
-                        "rm build/cache > /dev/null", "rm build/cache 2>/dev/null", "rm build/cache >>/dev/null 2>&1",
-                        "cd -- '/Users/fixture/Project One' && rm ./build/cache", "rm harmless &> /dev/null",
-                        "rm build/*.log", "rm *.tmp", "git clean -fd", "echo 'rm old'", "ls old", "git rm --cached file",
-                        "rm /tmp/old.txt", "rm /tmp/*.log", "rm /Volumes/TestDisk/project/old.txt", "git clean -nfd", "chmod +x build.sh"] {
-            try expectNil(SystemCommandRisk.detect(command, cwd: cwd), command)
-        }
-        for command in ["rm \"$TARGET\"", "cd project ; rm relative", "xargs rm optional-file"] {
-            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .fileDeletion, command)
-        }
+        try checkDeletionGuardTable()
         try expectEqual(SystemCommandRisk.detect(tool: "apply_patch", input: ["patch": "*** Delete File: filename", "workdir": "/etc"], cwd: cwd)?.kind, .fileDeletion)
         try expectNil(SystemCommandRisk.detect(tool: "apply_patch", input: ["patch": "diff --git a/image b/image\ndeleted file mode 100644\nBinary files differ"], cwd: cwd))
         try expectNil(SystemCommandRisk.detect(tool: "Bash", input: ["command":"git status"], summary:"rm /System/fixture"))

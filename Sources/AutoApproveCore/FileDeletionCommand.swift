@@ -6,78 +6,39 @@ enum FileDeletionCommand {
     static let candidates = ["rm", "unlink", "trash", "delete", "shred", "clean", "remove", "/dev/null", "diskutil", "newfs", "mkfs", "/dev/disk", "/dev/rdisk", "wipefs", "blkdiscard", "gpt", "dd"]
 
     private static func strongest(_ lhs: SystemCommandRisk?, _ rhs: SystemCommandRisk?) -> SystemCommandRisk? {
-        lhs?.blocksAutomatically == true ? lhs : rhs?.blocksAutomatically == true ? rhs : lhs ?? rhs
-    }
-
-    private static func systemPath(_ path: String) -> Bool {
-        var p = path.lowercased()
-        if p.hasPrefix("/system/volumes/data/") { p = String(p.dropFirst("/system/volumes/data".count)) }
-        if p.hasPrefix("/volumes/") {
-            let parts = p.split(separator: "/", maxSplits: 2)
-            guard parts.count == 3 else { return true }
-            p = "/" + parts[2]
+        func priority(_ risk: SystemCommandRisk) -> Int {
+            if risk.blocksAutomatically { return 4 }
+            if risk.kind != .fileDeletion { return 3 }
+            return risk.unresolved ? 2 : 1
         }
-        if ["/", "/private", "/users", "/volumes", "/applications", "/tmp", "/private/tmp", "/private/var/tmp", "/private/var/folders", "/var/tmp", "/var/folders"].contains(p) { return true }
-        if ["/private/var/tmp/", "/private/var/folders/", "/var/tmp/", "/var/folders/", "/usr/local/"].contains(where: { p.hasPrefix($0) }) { return false }
-        return ["/system", "/library", "/usr", "/bin", "/sbin", "/dev", "/etc", "/private/etc", "/var", "/private/var", "/cores", "/boot", "/proc", "/sys", "/lib", "/lib64"].contains { p == $0 || p.hasPrefix($0 + "/") }
+        guard let lhs else { return rhs }
+        guard let rhs else { return lhs }
+        return priority(lhs) >= priority(rhs) ? lhs : rhs
     }
 
-    static func physicalPath(_ path: String) -> String? {
-        var prefix = path as NSString, suffix: [String] = []
-        while !prefix.isEqual(to: "") {
-            if let pointer = realpath(prefix.fileSystemRepresentation, nil) {
-                defer { free(pointer) }
-                return suffix.reversed().reduce(String(cString: pointer)) { ($0 as NSString).appendingPathComponent($1) }
+    static func physicalPath(_ path: String) -> String? { GuardPaths.current.fileSystem.physicalPath(path) }
+
+    static func pathRisk(_ target: String?, cwd: String, unlinkLeaf: Bool = false, literalPath: Bool = false,
+                         scope: GuardPaths.Scope = .item, pattern: String? = nil) -> SystemCommandRisk? {
+        guard var target, !target.isEmpty, !target.contains("…"), !target.contains("\n") else {
+            return SystemCommandRisk(target?.contains("…") == true ? .screenIncomplete : .unresolved, target: target ?? "", unresolved: true)
+        }
+        let paths = GuardPaths.current
+        var glob = pattern
+        if !literalPath {
+            for (prefix, value) in [("~", paths.home), ("$HOME", paths.home), ("${HOME}", paths.home), ("$PWD", cwd), ("${PWD}", cwd)] {
+                if target == prefix || target.hasPrefix(prefix + "/") {
+                    guard value.hasPrefix("/") else { return SystemCommandRisk(.unresolved, target: target, unresolved: true) }
+                    target = value + target.dropFirst(prefix.count)
+                    break
+                }
             }
-            guard errno == ENOENT || errno == ENOTDIR else { return nil }
-            suffix.append(prefix.lastPathComponent)
-            let parent = prefix.deletingLastPathComponent
-            guard parent != prefix as String else { return nil }
-            prefix = parent as NSString
-        }
-        return nil
-    }
-
-    static func pathRisk(_ target: String?, cwd: String, unlinkLeaf: Bool = false, literalPath: Bool = false) -> SystemCommandRisk? {
-        guard var target, !target.isEmpty, !target.contains("…"), !target.contains("\n") else { return SystemCommandRisk(target?.contains("…") == true ? .screenIncomplete : .unresolved, target: target ?? "", unresolved: true) }
-        let review = SystemCommandRisk(.unresolved, target: target, unresolved: true)
-        for prefix in ["~", "$HOME", "${HOME}"] where target == prefix || target.hasPrefix(prefix + "/") {
-            target = NSHomeDirectory() + target.dropFirst(prefix.count)
-            break
-        }
-        let literal = literalPath ? target[...] : target.prefix { !"$*?[]{}`~<>!\\".contains($0) }
-        guard !literal.isEmpty || target.first == "*" || target.first == "?" else { return review }
-        let dynamic = literal.count != target.count
-        let base = dynamic ? (literal.hasSuffix("/") ? String(literal) : (String(literal) as NSString).deletingLastPathComponent) : target
-        guard base.hasPrefix("/") || cwd.hasPrefix("/") else { return review }
-        let absolute = base.hasPrefix("/") ? base : (base.isEmpty ? cwd : (cwd as NSString).appendingPathComponent(base))
-        let leafPattern = (target as NSString).lastPathComponent
-        let fixedDirectory = (target as NSString).deletingLastPathComponent.rangeOfCharacter(from: CharacterSet(charactersIn: "*?$[]{}`~<>!\\")) == nil
-        let simpleGlob = dynamic && fixedDirectory && leafPattern.range(of: #"^[\p{L}\p{N} _.*?-]+$"#, options: .regularExpression) != nil
-        func locationRisk(_ path: String) -> SystemCommandRisk? {
-            if simpleGlob {
-                let removableChildren = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", NSHomeDirectory()]
-                if removableChildren.contains(path) { return nil }
+            if target.contains("$") || target.contains("`") || target.hasPrefix("~") {
+                return SystemCommandRisk(.unresolved, target: target, unresolved: true)
             }
-            if systemPath(path) { return SystemCommandRisk(.osPath, target: path) }
-            return path == NSHomeDirectory() ? SystemCommandRisk(.home, target: path) : nil
+            if glob == nil, target.contains(where: { "*?[{".contains($0) }) { glob = target }
         }
-        let lexical = URL(fileURLWithPath: absolute).standardizedFileURL.path
-        if let verdict = locationRisk(lexical) { return verdict }
-        var info = stat()
-        let deletingLink = unlinkLeaf && !dynamic && !target.hasSuffix("/") && lstat(absolute, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
-        let physical: String?
-        if deletingLink {
-            let link = absolute as NSString
-            physical = physicalPath(link.deletingLastPathComponent).map { ($0 as NSString).appendingPathComponent(link.lastPathComponent) }
-        } else { physical = physicalPath(absolute) }
-        guard let physical else { return review }
-        if let verdict = locationRisk(physical) { return verdict }
-        if !deletingLink {
-            let properties = try? URL(fileURLWithPath: physical).resourceValues(forKeys: [.isVolumeKey])
-            if properties?.isVolume == true { return SystemCommandRisk(.osPath, target: physical) }
-        }
-        return dynamic && !simpleGlob ? review : nil
+        return paths.deleteRisk(target, cwd: cwd, unlinkLeaf: unlinkLeaf, scope: scope, pattern: glob)
     }
 
     static func patchRisk(_ patch: String, cwd: String) -> SystemCommandRisk? {
@@ -103,174 +64,418 @@ enum FileDeletionCommand {
         return deleted ? strongest(result, pathRisk(oldPath, cwd: cwd, literalPath: true)) : result
     }
 
-    private static let commands = try! NSRegularExpression(pattern: #"(?i)\b(rm|rmdir|unlink|trash|shred|find|git|python\w*|node|ruby|perl|diskutil|newfs\w*|mkfs|dd|wipefs|blkdiscard|gpt)\b"#)
+    private typealias Word = GuardShellWord
+    private static let removalTools = ["rm", "rmdir", "unlink", "trash", "shred"]
+    static let writeTools = ["cp", "mv", "install", "ln", "tee", "touch", "mkdir", "chmod", "chown", "truncate", "sed", "perl", ">"]
 
-    // Consume only complete, literal shell output redirects. Other targets stay visible
-    // to the classifier. Quoted or escaped operators never enter this path.
-    private static func afterOutputRedirect(operatorTail input: Substring) -> Substring? {
-        var rest = input
-        if rest.first == ">" { rest.removeFirst() }
-        if rest.first == "&" {
-            rest.removeFirst()
-            let descriptor = rest.prefix { $0.isASCII && $0.isNumber }
-            guard !descriptor.isEmpty else { return nil }
-            rest = rest.dropFirst(descriptor.count)
-        } else {
-            rest = rest.drop { $0 == " " || $0 == "\t" }
-            guard rest.hasPrefix("/dev/null") else { return nil }
-            rest = rest.dropFirst("/dev/null".count)
-        }
-        guard rest.first.map({ " \t\n;|&<>".contains($0) }) ?? true else { return nil }
-        return rest
+    static func endsInOpenQuote(_ text: String) -> Bool { GuardShell.commands(text).last?.openQuote == true }
+    static func endsWithOperandlessDeletion(_ text: String) -> Bool {
+        guard let command = GuardShell.commands(text).last, !command.incomplete, let first = command.words.first,
+              removalTools.contains((first.text as NSString).lastPathComponent) else { return false }
+        return operands(command.words.dropFirst()).isEmpty
     }
 
-    static func commandRisk(_ source: String, cwd: String, depth: Int = 0) -> SystemCommandRisk? {
-        guard depth <= 5 else { return review }
-        guard commands.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)) != nil else { return nil }
-        var words: [String] = [], word = "", quote: Character?, escaped = false, comment = false
-        var directory = cwd, result: SystemCommandRisk?
-        var plainWord = true
-        func finishWord() {
-            if !word.isEmpty { words.append(word); word = "" }
-            plainWord = true
+    /// A delegated review needs exactly one known deletion and nothing else in the command.
+    static func singleLiteralRemoval(_ source: String, cwd: String) -> String? {
+        let commands = GuardShell.commands(source.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard commands.count == 1, let command = commands.first, !command.incomplete, !command.hadRedirect,
+              command.substitutions.isEmpty, let first = command.words.first,
+              ["rm","/bin/rm","rmdir","/bin/rmdir","unlink","/usr/bin/unlink"].contains(first.text) else { return nil }
+        var result: String?, options = true
+        for word in command.words.dropFirst() {
+            guard !word.hasExpansion, !word.hasPattern else { return nil }
+            if options, word.text == "--" { options = false; continue }
+            if options, word.text.hasPrefix("-"), word.text != "-" {
+                guard word.text.dropFirst().allSatisfy({ "rRfiIvP".contains($0) }) else { return nil }
+                continue
+            }
+            guard result == nil, let path = word.resolve(cwd: cwd)?.text, !path.isEmpty else { return nil }
+            result = path
         }
-        func finishCommand(continuesOnSuccess: Bool = false) {
-            finishWord()
-            result = strongest(result, classify(words, cwd: directory, depth: depth))
-            if let first = words.first, ["cd", "pushd", "popd"].contains(first) {
-                let operands = words.dropFirst(words.dropFirst().first == "--" ? 2 : 1)
-                let path = operands.count == 1 && first != "popd" ? (operands.first ?? "") : ""
-                if !continuesOnSuccess || path.rangeOfCharacter(from: CharacterSet(charactersIn: "$*?[]{}`~")) != nil { directory = "" }
-                else if path.hasPrefix("/") { directory = path }
-                else if !path.isEmpty, directory.hasPrefix("/"), !path.hasPrefix("-"), !path.contains("$"), !path.contains("~") {
-                    directory = (directory as NSString).appendingPathComponent(path)
-                } else { directory = "" }
-            }
-            words.removeAll(keepingCapacity: true)
-        }
-        var remaining = source[...]
-        while let ch = remaining.popFirst() {
-            if comment {
-                if ch != "\n" { continue }
-                comment = false
-            }
-            if escaped { if ch != "\n" { word.append(ch) }; escaped = false; continue }
-            if ch == "\\", quote != "'" { plainWord = false; escaped = true; continue }
-            if let open = quote {
-                if ch == open { quote = nil } else { word.append(ch) }
-            } else if ch == "'" || ch == "\"" { plainWord = false; quote = ch }
-            else if (ch == ">" || (ch == "&" && remaining.first == ">")),
-                    let tail = afterOutputRedirect(operatorTail: ch == "&" ? remaining.dropFirst() : remaining) {
-                if ch == ">", plainWord, !word.isEmpty, word.allSatisfy({ $0.isASCII && $0.isNumber }) { word = "" }
-                finishWord()
-                remaining = tail
-            }
-            else if ch == "#", word.isEmpty { comment = true }
-            else if ";|&\n()`".contains(ch) {
-                let and = ch == "&" && remaining.first == "&"
-                finishCommand(continuesOnSuccess: and)
-                if and { remaining.removeFirst() }
-                else if directory != cwd { directory = "" }
-            }
-            else if ch.isWhitespace { finishWord() }
-            else { word.append(ch) }
-        }
-        finishCommand()
         return result
     }
 
-    private static func classify(_ words: [String], cwd: String, depth: Int) -> SystemCommandRisk? {
-        guard depth <= 5 else { return review }
-        var args = words[...], directory = cwd
-        func targets(_ paths: [String], unlinkLeaf: Bool = false) -> SystemCommandRisk? {
-            paths.reduce(nil as SystemCommandRisk?) { strongest($0, pathRisk($1, cwd: directory, unlinkLeaf: unlinkLeaf)) }
+    private static func operands(_ args: ArraySlice<Word>) -> [Word] {
+        var afterEnd = false
+        return args.filter {
+            if afterEnd { return true }
+            if $0.text == "--" { afterEnd = true; return false }
+            return !$0.text.hasPrefix("-") || $0.text == "-"
+        }
+    }
+
+    private struct Directories: Hashable {
+        var current: String
+        var stack: [String] = []
+
+        func after(_ command: [Word]) -> Self {
+            guard let name = command.first?.text else { return self }
+            var result = self
+            let args = command.dropFirst().drop(while: { $0.text == "--" })
+            if name == "popd" { result.current = result.stack.popLast() ?? ""; return result }
+            if name == "pushd" { result.stack.append(current) }
+            if args.isEmpty, name == "cd" { result.current = GuardPaths.current.home; return result }
+            guard args.count == 1, let operand = args.first?.resolve(cwd: current), operand.pattern == nil,
+                  !operand.text.isEmpty, !operand.text.hasPrefix("-") else { result.current = ""; return result }
+            result.current = absolute(operand.text, cwd: current) ?? ""
+            return result
+        }
+    }
+
+    private static func absolute(_ path: String, cwd: String) -> String? {
+        if path.hasPrefix("/") { return path }
+        guard cwd.hasPrefix("/") else { return nil }
+        return (cwd as NSString).appendingPathComponent(path)
+    }
+
+    static func commandRisk(_ source: String, cwd: String, depth: Int = 0, keepUnresolvedWrites: Bool = false) -> SystemCommandRisk? {
+        guard depth <= 8 else { return review }
+        let commands = GuardShell.commands(source)
+        // Session HOME and the tracked working directory are usable only while shell
+        // code has not explicitly rebound the corresponding variable.
+        var rebound = GuardShellWord.rebound
+        for command in commands {
+            var options = false
+            for word in command.words {
+                let token = word.text
+                if ["export", "unset", "env", "typeset", "declare", "readonly"].contains(token) { options = true; continue }
+                if options && token.hasPrefix("-") { continue }
+                let name = String(token.prefix { $0 != "=" })
+                if token.contains("=") || options {
+                    if name == "HOME" || name == "PWD" { rebound.insert(name) }
+                } else { break }
+            }
+        }
+        return GuardShellWord.$rebound.withValue(rebound) {
+            commandRisk(commands, cwd: cwd, depth: depth, keepUnresolvedWrites: keepUnresolvedWrites)
+        }
+    }
+
+    private static func commandRisk(_ commands: [GuardShell.Command], cwd: String, depth: Int, keepUnresolvedWrites: Bool) -> SystemCommandRisk? {
+        var active: Set<Directories> = [Directories(current: cwd)]
+        var skippedSuccess = Set<Directories>(), skippedFailure = Set<Directories>()
+        var groupStack: [Set<Directories>] = []
+        var result: SystemCommandRisk?
+        // Switching directories can succeed or fail. Bound branch growth without losing
+        // the guard on relative operands in commands with many alternatives.
+        func bounded(_ states: Set<Directories>) -> Set<Directories> {
+            states.count > 16 ? [Directories(current: "")] : states
+        }
+        for command in commands {
+            var success = active
+            for directory in active {
+                let cwd = directory.current
+                for word in command.outputs { result = strongest(result, writeRisk(word, cwd: cwd, keepUnresolved: keepUnresolvedWrites)) }
+                for script in command.substitutions { result = strongest(result, commandRisk(script, cwd: cwd, depth: depth + 1, keepUnresolvedWrites: keepUnresolvedWrites)) }
+                if command.incomplete, command.words.contains(where: { removalTools.contains(($0.text as NSString).lastPathComponent) }) { result = strongest(result, SystemCommandRisk(.screenIncomplete, target: command.words.last?.text ?? "", unresolved: true)) }
+                result = strongest(result, classify(command.words[...], cwd: cwd, depth: depth,
+                                                    keepUnresolvedWrites: keepUnresolvedWrites, documents: command.documents))
+                if command.end == .pipe {
+                    for document in command.documents {
+                        result = strongest(result, commandRisk(document, cwd: cwd, depth: depth + 1, keepUnresolvedWrites: keepUnresolvedWrites))
+                    }
+                }
+            }
+            if let name = command.words.first?.text, ["cd", "pushd", "popd"].contains(name) {
+                success = bounded(Set(active.map { $0.after(command.words) }))
+            }
+            let succeeded = bounded(success.union(skippedSuccess))
+            let failed = bounded(active.union(skippedFailure))
+            switch command.end {
+            case .and: active = succeeded; skippedSuccess = []; skippedFailure = failed
+            case .or: active = failed; skippedSuccess = succeeded; skippedFailure = []
+            case .sequence, .background, .pipe, .openGroup, .closeGroup:
+                active = bounded(succeeded.union(failed)); skippedSuccess = []; skippedFailure = []
+                if command.end == .openGroup { groupStack.append(active) }
+                if command.end == .closeGroup, let outer = groupStack.popLast() { active = outer }
+            }
+        }
+        return result
+    }
+
+    private static func deletionRisk(_ word: Word, cwd: String, scope: GuardPaths.Scope = .item, unlinkLeaf: Bool = false) -> SystemCommandRisk? {
+        guard let path = word.resolve(cwd: cwd) else { return SystemCommandRisk(.unresolved, target: word.text, unresolved: true) }
+        if path.text.isEmpty { return nil }
+        let risk = pathRisk(path.text, cwd: cwd, unlinkLeaf: unlinkLeaf, literalPath: true, scope: scope, pattern: path.pattern)
+        if word.hasExpansion && (word.text == "$PWD" || word.text == "${PWD}") {
+            return strongest(risk, SystemCommandRisk(.workdir, target: path.text))
+        }
+        return risk
+    }
+
+    private static func writeRisk(_ word: Word, cwd: String, keepUnresolved: Bool) -> SystemCommandRisk? {
+        let unresolved = keepUnresolved ? SystemCommandRisk(.systemFile, target: word.text, unresolved: true) : nil
+        guard !word.unterminatedQuote, let path = word.resolve(cwd: cwd) else { return unresolved }
+        if path.text.isEmpty { return nil }
+        guard absolute(path.text, cwd: cwd) != nil else { return unresolved }
+        let risk = GuardPaths.current.writeRisk(path.text, cwd: cwd, pattern: path.pattern)
+        return risk?.unresolved == true ? unresolved : risk
+    }
+
+    private static func classify(_ words: ArraySlice<Word>, cwd: String, depth: Int, keepUnresolvedWrites: Bool, documents: [String] = []) -> SystemCommandRisk? {
+        var args = words, directory = cwd
+        func targets(_ paths: [Word], scope: GuardPaths.Scope = .item, unlinkLeaf: Bool = false) -> SystemCommandRisk? {
+            paths.reduce(nil as SystemCommandRisk?) { strongest($0, deletionRisk($1, cwd: directory, scope: scope, unlinkLeaf: unlinkLeaf)) }
         }
         while let first = args.first {
-            let name = (first as NSString).lastPathComponent.lowercased()
+            let name = (first.text as NSString).lastPathComponent.lowercased()
             args = args.dropFirst()
             switch name {
             case "rm", "rmdir", "unlink", "trash", "shred":
-                let optionsBeforeEnd = args.prefix { $0 != "--" }
-                guard !optionsBeforeEnd.contains("--help"), !optionsBeforeEnd.contains("--version") else { return nil }
-                var options = true, paths: [String] = []
-                for arg in args {
-                    if options && arg == "--" { options = false }
-                    else if !options || !arg.hasPrefix("-") { paths.append(arg) }
-                }
-                return paths.isEmpty ? review : targets(paths, unlinkLeaf: ["rm", "unlink"].contains(name))
+                let options = args.prefix { $0.text != "--" }
+                guard !options.contains(where: { $0.text == "--help" || $0.text == "--version" }) else { return nil }
+                return targets(operands(args), unlinkLeaf: name == "rm" || name == "unlink")
             case "diskutil":
                 let destructive = ["erasedisk","erasevolume","erasedata","partitiondisk","secureerase","zerodisk","randomdisk","resetfusion","deletecontainer","deletevolume","deletevolumegroup","erase","delete","destroy"]
-                return args.contains(where: { destructive.contains($0.lowercased()) }) ? SystemCommandRisk(.diskErase, target: args.last ?? name) : nil
+                return args.contains(where: { destructive.contains($0.text.lowercased()) }) ? SystemCommandRisk(.diskErase, target: args.last?.text ?? name) : nil
             case "dd":
-                guard let out = args.first(where: { $0.hasPrefix("of=") }) else { return nil }
-                let target = String(out.dropFirst(3))
-                if target == "/dev/null" { return nil }
-                if target.hasPrefix("/dev/disk") || target.hasPrefix("/dev/rdisk") { return SystemCommandRisk(.diskErase, target: target) }
-                return pathRisk(target, cwd: directory)
+                guard let output = args.first(where: { $0.text.hasPrefix("of=") }) else { return nil }
+                guard let value = output.resolve(cwd: directory), value.pattern == nil else { return SystemCommandRisk(.unresolved, target: output.text, unresolved: true) }
+                let path = String(value.text.dropFirst(3))
+                if path == "/dev/null" { return nil }
+                if path.hasPrefix("/dev/disk") || path.hasPrefix("/dev/rdisk") { return SystemCommandRisk(.diskErase, target: path) }
+                return pathRisk(path, cwd: directory, literalPath: true)
             case "wipefs", "blkdiscard", "gpt":
-                return args.contains(where: { $0.hasPrefix("/dev/") }) && (name != "gpt" || args.contains("destroy") || args.contains("remove")) ? SystemCommandRisk(.diskErase, target: args.last ?? name) : nil
+                guard name != "gpt" || args.contains(where: { ["destroy","remove"].contains($0.text) }) else { return nil }
+                if let target = args.first(where: { $0.text.hasPrefix("/dev/") }) { return SystemCommandRisk(.diskErase, target: target.text) }
+                return args.contains(where: \.hasExpansion) ? SystemCommandRisk(.unresolved, target: args.last?.text ?? name, unresolved: true) : nil
             case "git":
-                while let option = args.first, option.hasPrefix("-") {
+                while let option = args.first, option.text.hasPrefix("-") {
                     args = args.dropFirst()
-                    if ["-C", "-c", "--git-dir", "--work-tree"].contains(option), let value = args.first {
-                        if option == "-C" || option == "--work-tree" {
-                            directory = value.hasPrefix("/") ? value : directory.hasPrefix("/") ? (directory as NSString).appendingPathComponent(value) : ""
+                    if ["-C","-c","--git-dir","--work-tree"].contains(option.text), let value = args.first {
+                        if option.text == "-C" || option.text == "--work-tree" {
+                            directory = value.resolve(cwd: directory).flatMap { $0.pattern == nil ? absolute($0.text, cwd: directory) : nil } ?? ""
                         }
                         args = args.dropFirst()
-                    } else if option.hasPrefix("--work-tree=") { directory = String(option.dropFirst(12)) }
+                    } else if option.text.hasPrefix("--work-tree=") {
+                        directory = option.resolve(cwd: directory).flatMap { $0.pattern == nil ? absolute(String($0.text.dropFirst(12)), cwd: directory) : nil } ?? ""
+                    }
                 }
-                guard let command = args.first, ["rm","clean"].contains(command) else { return nil }
+                guard let operation = args.first?.text else { return nil }
                 args = args.dropFirst()
-                guard !args.contains("--cached"), !args.contains("--dry-run"), !args.contains(where: { $0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("n") }) else { return nil }
-                let paths = args.filter { !$0.hasPrefix("-") }
-                return targets(paths.isEmpty ? ["."] : Array(paths))
+                if operation == "worktree", args.first?.text == "remove" { return targets(operands(args.dropFirst())) }
+                guard operation == "rm" || operation == "clean" else { return nil }
+                let options = args.prefix { $0.text != "--" }.map(\.text)
+                if options.contains("--cached") || options.contains("--dry-run") || options.contains(where: { $0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("n") }) { return nil }
+                let paths = operands(args)
+                return targets(paths.isEmpty ? [Word(literal: ".")] : paths, scope: operation == "clean" ? .conditional : .item)
             case "find":
-                guard args.contains("-delete") || args.contains(where: { ["-exec", "-execdir"].contains($0) }) else { return nil }
-                let roots = Array(args.prefix { !$0.hasPrefix("-") && $0 != "(" && $0 != "!" })
-                let scope = targets(roots.isEmpty ? ["."] : roots)
-                if args.contains("-delete") { return scope }
-                guard let exec = args.firstIndex(where: { ["-exec","-execdir"].contains($0) }) else { return nil }
-                let action = Array(args.suffix(from: exec + 1).prefix { $0 != ";" && $0 != "+" })
-                guard action.contains("{}") else { return classify(action, cwd: directory, depth: depth+1) }
-                let substituted = action.map { $0 == "{}" ? (roots.first ?? ".") : $0 }
-                let commandRisk = classify(substituted, cwd: directory, depth: depth+1)
-                return ["rm","unlink","rmdir","trash"].contains((action.first as NSString?)?.lastPathComponent ?? "") ? strongest(scope, commandRisk) : commandRisk
+                // Include all actions; one expression may contain several -exec actions or both -exec and -delete.
+                // find accepts traversal options before its starting paths.
+                var selected: [Word] = []
+                while let option = args.first {
+                    if ["-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"].contains(option.text) { args = args.dropFirst() }
+                    else if option.text == "-f", args.count > 1 { selected.append(args[args.startIndex + 1]); args = args.dropFirst(2) }
+                    else { break }
+                }
+                let roots = args.prefix { !$0.text.hasPrefix("-") && $0.text != "(" && $0.text != "!" }
+                selected.append(contentsOf: roots)
+                if selected.isEmpty { selected = [Word(literal: ".")] }
+                let expression = args.dropFirst(roots.count)
+                func matchingRoots(before action: Int) -> SystemCommandRisk? {
+                    let predicateWords = Array(expression.prefix(upTo: action))
+                    let predicates = predicateWords.map(\.text)
+                    let filtered = predicates.contains { !["-depth", "-print", "-print0"].contains($0) }
+                    var result = targets(selected, scope: filtered ? .conditional : .contents)
+                    // An unknown predicate may select the starting path too. Only a simple
+                    // conjunction with a proven exclusion permits skipping the item check.
+                    let conjunctive = !predicates.contains { ["-o", "-or", "!", "-not", "(", ")", ","].contains($0) }
+                    for root in selected {
+                        let path = root.resolve(cwd: directory)
+                        let excluded = conjunctive && predicates.indices.dropLast().contains { index in
+                            guard let operand = predicateWords[index + 1].resolve(cwd: directory), operand.pattern == nil else { return false }
+                            let value = operand.text
+                            if predicates[index] == "-mindepth" { return (Int(value) ?? 0) > 0 }
+                            if predicates[index] == "-name", let path, path.pattern == nil {
+                                return fnmatch(value, (path.text as NSString).lastPathComponent, 0) == FNM_NOMATCH
+                            }
+                            return false
+                        }
+                        if !excluded { result = strongest(result, targets([root])) }
+                    }
+                    return result
+                }
+                var result: SystemCommandRisk?
+                for deletion in expression.indices where expression[deletion].text == "-delete" {
+                    result = strongest(result, matchingRoots(before: deletion))
+                }
+                for exec in expression.indices where ["-exec","-execdir"].contains(expression[exec].text) {
+                    let action = expression.suffix(from: exec + 1).prefix { $0.text != ";" && $0.text != "+" }
+                    if action.contains(where: { $0.text == "{}" }) {
+                        let directRemoval = removalTools.contains((action.first?.text as NSString?)?.lastPathComponent ?? "")
+                        if directRemoval { result = strongest(result, matchingRoots(before: exec)) }
+                        for root in selected {
+                            let base = root.resolve(cwd: directory).flatMap { $0.pattern == nil ? absolute($0.text, cwd: directory) : nil } ?? ""
+                            // Direct removals of matched files are covered by the root's conditional scope.
+                            // Other arguments and other actions still need their own operand checks.
+                            let expanded = directRemoval ? action.filter { $0.text != "{}" } : action.map { $0.text == "{}" ? root : $0 }
+                            result = strongest(result, classify(expanded[...], cwd: expression[exec].text == "-execdir" ? base : directory, depth: depth+1, keepUnresolvedWrites: keepUnresolvedWrites))
+                        }
+                    } else {
+                        let dir = expression[exec].text == "-execdir" ? "" : directory
+                        result = strongest(result, classify(action, cwd: dir, depth: depth+1, keepUnresolvedWrites: keepUnresolvedWrites))
+                    }
+                }
+                return result
             case "sh", "bash", "zsh", "dash":
-                guard let i = args.firstIndex(where: { $0.hasPrefix("-") && $0.contains("c") }), i+1 < args.endIndex else { return nil }
-                return commandRisk(args[i+1], cwd: directory, depth: depth+1)
+                guard let i = args.firstIndex(where: { $0.text.hasPrefix("-") && $0.text.contains("c") }), i+1 < args.endIndex else {
+                    return documents.reduce(nil as SystemCommandRisk?) { strongest($0, commandRisk($1, cwd: directory, depth: depth + 1, keepUnresolvedWrites: keepUnresolvedWrites)) }
+                }
+                let script = args[i+1]
+                let risk = commandRisk(script.text, cwd: directory, depth: depth+1, keepUnresolvedWrites: keepUnresolvedWrites)
+                if script.hasExpansion, script.text.range(of: #"(?:^|[\s;/|&])(?:rm|rmdir|unlink|trash|shred|git\s+(?:rm|clean)|find\s+)"#, options: .regularExpression) != nil {
+                    return strongest(risk, review)
+                }
+                return risk
             case "xargs":
-                let command = args.drop { !["rm", "rmdir", "unlink", "trash", "shred"].contains(($0 as NSString).lastPathComponent) }
-                return command.isEmpty ? nil : strongest(SystemCommandRisk(.stdinTargets, target: name, unresolved: true), classify(Array(command), cwd: directory, depth: depth + 1))
-            case "sudo", "env", "command", "exec", "then", "else", "do", "if", "!":
-                while let option = args.first, option.hasPrefix("-") {
+                let command = args.drop { !removalTools.contains(($0.text as NSString).lastPathComponent) }
+                return command.isEmpty ? nil : strongest(SystemCommandRisk(.stdinTargets, target: name, unresolved: true), classify(command, cwd: directory, depth: depth+1, keepUnresolvedWrites: keepUnresolvedWrites))
+            case "sudo", "env", "command", "exec", "then", "elif", "else", "do", "if", "while", "until", "!", "{":
+                while let option = args.first, option.text.hasPrefix("-") {
                     args = args.dropFirst()
-                    if ["-u","-g","-C","-n","-I","-P"].contains(option), name != "sudo" || option != "-n" {
-                        if option == "-C" { directory = args.first ?? "" }
+                    if ["-u","-g","-C","-n","-I","-P"].contains(option.text), name != "sudo" || option.text != "-n" {
+                        if option.text == "-C" { directory = args.first?.resolve(cwd: directory).flatMap { $0.pattern == nil ? absolute($0.text, cwd: directory) : nil } ?? "" }
                         args = args.dropFirst()
                     }
                 }
             default:
-                if name == "mkfs" || name.hasPrefix("mkfs.") || name == "newfs" || name.hasPrefix("newfs_") { return SystemCommandRisk(.diskErase, target: args.last ?? name) }
-                if first.contains("="), first.first != "=" { continue }
+                if name == "mkfs" || name.hasPrefix("mkfs.") || name == "newfs" || name.hasPrefix("newfs_") { return SystemCommandRisk(.diskErase, target: args.last?.text ?? name) }
+                if first.text.contains("="), first.text.first != "=" { continue }
+                let writes = writeTargets(name, args: args, cwd: directory).reduce(nil as SystemCommandRisk?) { strongest($0, writeRisk($1, cwd: directory, keepUnresolved: keepUnresolvedWrites)) }
                 let flag = name.hasPrefix("python") ? "-c" : ["node","ruby","perl"].contains(name) ? "-e" : nil
-                guard let flag, let i = args.firstIndex(of: flag), i+1 < args.endIndex else { return nil }
-                let script = args[i+1]
-                let pattern = #"(?i)(?:\b(?:os|fs(?:\.promises)?|File|shutil)\.(?:remove|unlink(?:Sync)?|rm(?:Sync)?|rmdir(?:Sync)?|rmtree|delete)|\.unlink)\s*\("#
-                let methods = try! NSRegularExpression(pattern: pattern)
-                var result: SystemCommandRisk?
-                for match in methods.matches(in: script, range: NSRange(script.startIndex..., in: script)) {
-                    guard let method = Range(match.range, in: script) else { return review }
-                    let argument = script[method.upperBound...].trimmingCharacters(in: .whitespaces)
-                    guard let delimiter = argument.first, delimiter == "'" || delimiter == "\"",
-                          let end = argument.dropFirst().firstIndex(of: delimiter),
-                          let next = argument[end...].dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).first,
-                          next == ")" || next == "," else { result = strongest(result, review); continue }
-                    let path = String(argument[argument.index(after: argument.startIndex)..<end])
-                    result = strongest(result, path.contains("\\") ? review : pathRisk(path, cwd: directory))
+                guard let flag else { return writes }
+                if let i = args.firstIndex(where: { $0.text == flag }), i+1 < args.endIndex {
+                    let script = args[i+1]
+                    return strongest(writes, strongest(interpreterDeletion(script, cwd: directory),
+                                                       interpreterWrite(script, cwd: directory, keepUnresolved: keepUnresolvedWrites)))
                 }
-                return result
+                return documents.reduce(writes) { result, document in
+                    strongest(result, interpreterWrite(Word(literal: document), cwd: directory, keepUnresolved: keepUnresolvedWrites))
+                }
             }
         }
         return nil
+    }
+
+    /// Common literal interpreter writes still undergo destination checks. When an
+    /// operation is opaque, the previous review boundary applies to that script.
+    private static let interpreterWriters: [NSRegularExpression] = [
+        #"\b(?:Path|pathlib\.Path)\(\s*(['"])([^'"\\]+)\1\s*\)\.(?:write_text|write_bytes|touch|mkdir)\s*\("#,
+        #"\b(?:fs(?:\.promises)?\.)?(?:writeFile(?:Sync)?|appendFile(?:Sync)?)\(\s*(['"])([^'"\\]+)\1\s*,"#,
+        #"\b(?:shutil\.(?:copy|copy2|copyfile)|(?:fs\.)?copyFile(?:Sync)?)\(\s*(?:'[^'\\]*'|"[^"\\]*")\s*,\s*(['"])([^'"\\]+)\1\s*[,)]"#,
+        #"\bopen\(\s*(['"])([^'"\\]+)\1\s*,\s*['"][^'"]*[wax+][^'"]*['"]"#
+    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let mutatingAPI = try! NSRegularExpression(pattern:
+        #"\.(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|copyFile(?:Sync)?|rename|replace)\s*\(|\bshutil\.(?:copy|copy2|copyfile)\s*\("#)
+
+    private static func interpreterWrite(_ script: Word, cwd: String, keepUnresolved: Bool) -> SystemCommandRisk? {
+        let value = script.text
+        let range = NSRange(value.startIndex..., in: value)
+        var result: SystemCommandRisk?, known: [NSRange] = []
+        if !script.hasExpansion {
+            for operation in interpreterWriters {
+                for match in operation.matches(in: value, range: range) {
+                    guard let path = Range(match.range(at: 2), in: value) else { continue }
+                    known.append(match.range)
+                    result = strongest(result, writeRisk(Word(literal: String(value[path])), cwd: cwd, keepUnresolved: keepUnresolved))
+                }
+            }
+        }
+        if keepUnresolved, mutatingAPI.matches(in: value, range: range).contains(where: { method in
+            !known.contains { NSIntersectionRange($0, method.range).length > 0 }
+        }) {
+            result = strongest(result, SystemCommandRisk(.systemFile, target: value, unresolved: true))
+        }
+        return result
+    }
+
+    private static let deletionMethods = try! NSRegularExpression(pattern: #"(?i)(?:\b(?:os|fs(?:\.promises)?|File|shutil)\.(?:remove|unlink(?:Sync)?|rm(?:Sync)?|rmdir(?:Sync)?|rmtree|delete)|\.unlink)\s*\("#)
+    private static func interpreterDeletion(_ word: Word, cwd: String) -> SystemCommandRisk? {
+        let script = word.text
+        var result: SystemCommandRisk?
+        for match in deletionMethods.matches(in: script, range: NSRange(script.startIndex..., in: script)) {
+            guard let method = Range(match.range, in: script) else { return review }
+            let argument = script[method.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard !word.hasExpansion, let delimiter = argument.first, delimiter == "'" || delimiter == "\"",
+                  let end = argument.dropFirst().firstIndex(of: delimiter),
+                  let next = argument[end...].dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).first,
+                  next == ")" || next == "," else { result = strongest(result, SystemCommandRisk(.unresolved, target: String(argument.prefix(200)), unresolved: true)); continue }
+            let path = String(argument[argument.index(after: argument.startIndex)..<end])
+            result = strongest(result, path.contains("\\") ? SystemCommandRisk(.unresolved, target: path, unresolved: true) : pathRisk(path, cwd: cwd, literalPath: true))
+        }
+        return result
+    }
+
+    private static func writeTargets(_ name: String, args: ArraySlice<Word>, cwd: String) -> [Word] {
+        guard writeTools.contains(name), name != ">" else { return [] }
+        var rest = args, paths: [Word] = [], targetDirectory: Word?
+        var options = true, inPlace = false, explicitScript = false, symbolicMode = false
+        while let first = rest.popFirst() {
+            let option = first.text
+            if options && option == "--" { options = false; continue }
+            guard options, option.hasPrefix("-"), option != "-" else { paths.append(first); continue }
+            if ["--help","--version"].contains(option) { return [] }
+            if ["cp","mv","install","ln"].contains(name) {
+                if option == "-t" || option == "--target-directory" { targetDirectory = rest.popFirst(); continue }
+                let prefix = option.hasPrefix("--target-directory=") ? "--target-directory=" : option.hasPrefix("-t") && option.count > 2 ? "-t" : nil
+                if let prefix {
+                    targetDirectory = first.removingOptionPrefix(prefix)
+                    continue
+                }
+                if name == "install", ["-m","-o","-g","-S","-B","-G","-M","-N","-U"].contains(option) { _ = rest.popFirst() }
+                if name == "cp" || name == "mv", ["-S","--suffix"].contains(option) { _ = rest.popFirst() }
+            } else if name == "sed" || name == "perl" {
+                if name == "sed", option == "-i" || option == "-I" {
+                    inPlace = true
+                    if rest.first?.text.isEmpty == true { _ = rest.popFirst() }
+                } else if option.hasPrefix("-i") || name == "perl" && option.dropFirst().prefix(while: { $0.isLetter }).contains("i") { inPlace = true }
+                if option == "-e" || option == "-f" || name == "perl" && option.hasSuffix("e") {
+                    explicitScript = true; _ = rest.popFirst()
+                } else if option.hasPrefix("-e") || option.hasPrefix("-f") { explicitScript = true }
+            } else {
+                let consumesValue: [String]
+                switch name {
+                case "touch": consumesValue = ["-r", "--reference", "-d", "--date", "-t", "-A"]
+                case "mkdir": consumesValue = ["-m", "--mode"]
+                case "truncate": consumesValue = ["-r", "--reference", "-s", "--size"]
+                case "chown": consumesValue = ["--reference", "--from"]
+                case "chmod":
+                    consumesValue = ["--reference"]
+                    if paths.isEmpty, option.dropFirst().allSatisfy({ "rwxXstugo,".contains($0) }) { symbolicMode = true }
+                default: consumesValue = []
+                }
+                if consumesValue.contains(option) { _ = rest.popFirst() }
+            }
+        }
+        switch name {
+        case "sed","perl":
+            guard inPlace else { return [] }
+            return explicitScript ? paths : Array(paths.dropFirst())
+        case "cp","ln","install","mv":
+            if name == "install", args.contains(where: { $0.text == "-d" || $0.text == "--directory" }) { return paths }
+            let implicitDirectory = name == "ln" && paths.count == 1
+            guard let destination = targetDirectory ?? (implicitDirectory ? Word(literal: ".") : paths.last) else { return [] }
+            let sources = targetDirectory != nil || implicitDirectory ? paths : Array(paths.dropLast())
+            var writes = name == "mv" ? sources + [destination] : [destination]
+            // Copying into a directory opens a child named for each source. Its leaf may
+            // be a symlink into a protected tree even when the directory itself is ordinary.
+            if !destination.unterminatedQuote, let path = destination.resolve(cwd: cwd),
+               path.pattern == nil, let target = absolute(path.text, cwd: cwd) {
+                let fs = GuardPaths.current.fileSystem
+                let node = fs.physicalPath(target).flatMap { try? fs.node($0) }
+                if targetDirectory != nil || path.text.hasSuffix("/") || node == .directory || node == .volume {
+                    for source in sources {
+                        if let value = source.resolve(cwd: cwd), value.pattern == nil {
+                            let name = (value.text as NSString).lastPathComponent
+                            if !name.isEmpty { writes.append(Word(literal: GuardPaths.join(target, name))) }
+                        }
+                    }
+                }
+            }
+            return writes
+        case "chmod","chown":
+            return symbolicMode || args.contains(where: { $0.text.hasPrefix("--reference") }) ? paths : Array(paths.dropFirst())
+        default: return paths
+        }
     }
 }

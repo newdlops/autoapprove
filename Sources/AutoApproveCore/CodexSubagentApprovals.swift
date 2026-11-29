@@ -62,7 +62,8 @@ struct CodexServerApproval {
 
     /// Only supported approval RPCs are eligible. Never interpret an ordinary
     /// question, tool invocation or mandatory human review as an approval.
-    static func parse(_ object: JSONObject, threads: [String: JSONObject], fileItem: JSONObject? = nil) -> Self? {
+    static func parse(_ object: JSONObject, threads: [String: JSONObject], fileItem: JSONObject? = nil,
+                      guarded: (SystemCommandRisk, String) -> Void = { _, _ in }) -> Self? {
         guard let id = object["id"], let rpcKey = CodexQueueConnection.requestKey(id),
               let method = object["method"] as? String, let p = object["params"] as? JSONObject,
               let thread = p["threadId"] as? String, let metadata = threads[thread],
@@ -76,9 +77,7 @@ struct CodexServerApproval {
             guard !turn.isEmpty, !item.isEmpty,
                   p["kind"] == nil || p["kind"] as? String == "command" || p["kind"] as? String == "writeStdin",
                   let command = p["command"] as? String, !command.isEmpty,
-                  let commandCWD = p["cwd"] as? String, commandCWD.hasPrefix("/"),
-                  p["availableDecisions"] == nil || p["availableDecisions"] is NSNull ||
-                    (p["availableDecisions"] as? [Any])?.contains(where: { $0 as? String == "accept" }) == true else { return nil }
+                  let commandCWD = p["cwd"] as? String, commandCWD.hasPrefix("/") else { return nil }
             risk = SystemCommandRisk.detect(command, cwd: commandCWD)
             text = command + "\n" + String(decoding: (try? JSONSerialization.data(withJSONObject: p, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
         case "item/fileChange/requestApproval":
@@ -112,7 +111,19 @@ struct CodexServerApproval {
             risk = SystemCommandRisk.detect(text, cwd: cwd)
         default: return nil
         }
-        if let risk, !risk.blocksAutomatically { return nil }
+        if let risk {
+            // RPC ids can change when a subscriber reconnects. Command requests
+            // carry a durable turn/item and can have several approval ids per item.
+            let localID = p["approvalId"] as? String ?? (item.isEmpty ? rpcKey : "")
+            let keys = [method, thread, turn, item, localID]
+            if let data = try? JSONEncoder().encode(keys) {
+                guarded(risk, PromptDetector.fingerprint(String(decoding: data, as: UTF8.self)))
+            }
+            if !risk.blocksAutomatically { return nil }
+        }
+        if method == "item/commandExecution/requestApproval",
+           let decisions = p["availableDecisions"], !(decisions is NSNull),
+           (decisions as? [Any])?.contains(where: { $0 as? String == "accept" }) != true { return nil }
         var denial = "decline"
         if risk != nil, let decisions = p["availableDecisions"] as? [Any], !decisions.contains(where: { $0 as? String == denial }) {
             guard decisions.contains(where: { $0 as? String == "cancel" }) else { return nil }
@@ -282,6 +293,7 @@ enum CodexSubagentApprovals {
     /// new turn, policy override, model change or terminal navigation is sent.
     static func poll(target: CodexReplyTarget, cwd: String, approvalsEnabled: Bool = true,
                      observed: @escaping @Sendable (CodexActivitySnapshot) async -> Void = { _ in },
+                     guarded: @escaping @Sendable (SystemCommandRisk, String) async -> Void = { _, _ in },
                      authorize: @escaping @Sendable (CodexServerApproval) async -> Bool,
                      completed: @escaping @Sendable (CodexServerApproval, Bool) async -> Void) async throws -> (responded: Int, review: Int) {
         // Retain unsolicited requests without replying, including during a
@@ -321,7 +333,10 @@ enum CodexSubagentApprovals {
             // File edits are decided by the visible, validated terminal dialog.
             // Never race that single input against a server-side approval.
             if object["method"] as? String == "item/fileChange/requestApproval" { review += 1; continue }
-            guard let approval = CodexServerApproval.parse(object, threads: attached),
+            var observedRisk: (SystemCommandRisk, String)?
+            let parsed = CodexServerApproval.parse(object, threads: attached) { observedRisk = ($0, $1) }
+            if let (risk, key) = observedRisk { await guarded(risk, key) }
+            guard let approval = parsed,
                   !connection.resolvedRequests.contains(rpcKey), await authorize(approval) else { review += 1; continue }
             do {
                 try connection.respond(id: id, result: approval.result)

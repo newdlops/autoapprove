@@ -164,6 +164,25 @@ public final class AuditStore {
     public func append(_ event: AuditEvent) throws {
         _ = try writeEvent(event, insertOnly: false)
     }
+    /// Save the audit row and its active screen identity together. Identical
+    /// commands can recur after a confirmed return to work or an idle composer.
+    func recordScreenGuard(_ event: AuditEvent, sessionID: String, identity: String) throws -> Bool {
+        try execute("BEGIN IMMEDIATE")
+        var committed = false
+        defer { if !committed { try? execute("ROLLBACK") } }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw AppError.message("승인창 판정을 저장하지 못했습니다.") }
+        bind("screenGuardAudit:" + sessionID, to: statement, at: 1)
+        bind(identity, to: statement, at: 2)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("승인창 판정을 저장하지 못했습니다.") }
+        let changed = sqlite3_changes(db) > 0
+        if changed { try append(event) }
+        try execute("COMMIT")
+        committed = true
+        return changed
+    }
     @discardableResult func writeEvent(_ event: AuditEvent, insertOnly: Bool) throws -> Bool {
         let data = try JSONEncoder().encode(event)
         var statement: OpaquePointer?

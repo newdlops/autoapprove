@@ -85,7 +85,7 @@ import Foundation
                 await confirmed.add()
             })
         }.value
-        precondition(count.responded == 2 && count.review == 3)
+        precondition(count.responded == 2 && count.review == 5)
         let a = await authorized.value, c = await confirmed.value
         precondition(a == 2 && c == 2)
         }
@@ -148,6 +148,10 @@ import Foundation
         try await Task.sleep(for: .seconds(4))
         let attempts = engine.snapshot.events.filter { $0.outcome == "서버 승인 응답 시도 · 결과 미확인" }.count
         precondition(attempts == 2)
+        let guardEvents = engine.snapshot.events.filter { $0.guardDecision != nil }
+        precondition(guardEvents.count == 2 && guardEvents.allSatisfy { $0.guardDecision?.rule == .privileged })
+        let encodedGuards = try JSONEncoder().encode(guardEvents)
+        precondition(!String(decoding: encodedGuards, as: UTF8.self).contains("private-audit-fixture"))
         if uncertain { precondition(engine.snapshot.events.contains { $0.outcome == "서버 응답 결과 미확인 · 중복 전송하지 않음" }) }
         if !uncertain {
             let raw="Would you like to make the following edits?\n\nDestination: /fixture/source.swift\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\nPress enter to confirm or esc to cancel"

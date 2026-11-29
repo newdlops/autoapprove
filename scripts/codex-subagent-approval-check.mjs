@@ -57,6 +57,8 @@ try {
       const command={threadId:child,turnId:'turn',itemId:'command',kind:'command',command:'echo fixture',cwd:'/fixture',availableDecisions:['accept','cancel']};
       for(const [id,params] of [['hidden-command',command],['unrelated',{...command,threadId:other}],['human',{...command,kind:'humanCommand'}],['resolved',command]])
         socket.send(JSON.stringify({id,method:'item/commandExecution/requestApproval',params}));
+      for(const itemId of ['held-first','held-second'])
+        socket.send(JSON.stringify({id:itemId,method:'item/commandExecution/requestApproval',params:{...command,itemId,command:'sudo echo private-audit-fixture'}}));
       socket.send(JSON.stringify({method:'serverRequest/resolved',params:{threadId:child,requestId:'resolved'}}));
       socket.send(JSON.stringify({id:'hidden-file',method:'item/fileChange/requestApproval',params:{threadId:child,turnId:'turn',itemId:'file'}}));
       const consent={threadId:child,turnId:null,serverName:'cua_repl',mode:'form',message:'Allow Computer Use to use "Fixture Lab"?',requestedSchema:{type:'object',properties:{}}};

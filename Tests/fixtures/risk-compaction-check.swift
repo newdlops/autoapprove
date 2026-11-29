@@ -15,10 +15,42 @@ import AutoApproveCore
         guard let value else { return "nil" }
         return [value.kind.rawValue,value.evidence,value.title,value.detail,value.alternative,value.guidance].joined(separator:"\n")
     }
+    static func checkCurrentDecisions(cwd: String) throws -> Int {
+        typealias Rule = SystemCommandRisk.Rule
+        typealias Disposition = SystemCommandRisk.Disposition
+        let path = "/System/Library/aa-compaction-fixture"
+        let commands: [(String, Rule?, Disposition?)] = [
+            ("rm -- '한글 🧪.tmp'", nil, nil),
+            ("rm -- " + path, .osPath, .block),
+            ("wipefs --all /dev/aa-compaction-fixture", .diskErase, .block),
+            (#"rm -r "$PWD""#, .workdir, .hold),
+            ("sudo id", .privileged, .hold),
+            ("git status", nil, nil),
+        ]
+        for (text, rule, disposition) in commands {
+            let raw = SystemCommandRisk.detect(text, cwd: cwd)
+            let shell = SystemCommandRisk.detect(tool: "Bash", input: ["command": text], cwd: cwd)
+            try require(raw?.rule == rule && raw?.disposition == disposition && raw == shell,
+                        "Unexpected current shell decision for \(text)")
+        }
+        let tools: [(String, String, Rule?, Disposition?)] = [
+            ("mcp__filesystem__delete_file", "한글 🧪.tmp", nil, nil),
+            ("mcp__filesystem__delete_file", path, .osPath, .block),
+            ("Write", path, .systemFile, .hold),
+            ("Read", path, nil, nil),
+        ]
+        for (tool, target, rule, disposition) in tools {
+            let value = SystemCommandRisk.detect(tool: tool, input: ["file_path": target], cwd: cwd)
+            try require(value?.rule == rule && value?.disposition == disposition,
+                        "Unexpected current tool decision for \(tool) \(target)")
+        }
+        return commands.count + tools.count
+    }
     static func main() throws {
         let root=URL(fileURLWithPath:CommandLine.arguments[1]), a=root.appendingPathComponent("a"), b=root.appendingPathComponent("b")
         for directory in [a,b] { try FileManager.default.createDirectory(at:directory.appendingPathComponent("tools"),withIntermediateDirectories:true) }
         var triples=0, scalars=0, policies=0, normalizations=0, foreign=0, sourceChanges=0, digest=SHA256()
+        var currentStoragePairs = 0
         func exclusion(_ text: String) throws {
             let before = Array(text.utf8), storage = text.isContiguousUTF8
             let expected = ReferenceRisk.oracleCompact(text), actual = CandidateRisk.oracleCompact(text)
@@ -31,6 +63,12 @@ import AutoApproveCore
             let left=ReferenceRisk.detect(text,cwd:cwd), right=CandidateRisk.detect(text,cwd:cwd)
             let expected=signature(left), actual=signature(right)
             try require(expected==actual,"Changed policy: \(text.debugDescription)")
+            let native = String(decoding: bytes, as: UTF8.self)
+            let bridged = NSAppleEventDescriptor(string: text).stringValue!
+            let current = SystemCommandRisk.detect(native, cwd: cwd)
+            try require(current == SystemCommandRisk.detect(bridged, cwd: cwd),
+                        "Current policy changed with string storage: \(text.debugDescription)")
+            currentStoragePairs += 1
             try require(text.utf8.elementsEqual(bytes) && text.isContiguousUTF8==storage,"Changed policy input")
             if let left,let right {
                 for event in ["PreToolUse","PermissionRequest"] {
@@ -67,8 +105,9 @@ import AutoApproveCore
             }
         }
         let words=ReferenceRisk.oracleWords()
-        try require(words==CandidateRisk.oracleWords(),"Candidate words changed")
+        let currentMatcher = CandidateMatcher(words: words)
         for word in words {
+            try require(currentMatcher.contains(word) == true, "Current matcher missed historical candidate: \(word)")
             for byte in UInt8(0)..<128 {
                 for position in 0...word.utf8.count {
                     var bytes=Array(word.utf8);bytes.insert(byte,at:position)
@@ -146,6 +185,8 @@ import AutoApproveCore
         try require(sourceChanges>0 && foreign>0 && normalizations>0,"Missing coverage")
         try ReservedBuilderEdges.run()
         try ASCIISpanEdges.run()
+        let decisions = try checkCurrentDecisions(cwd: a.path)
+        print("CURRENT_POLICY storagePairs \(currentStoragePairs); decisions \(decisions)")
         let hex=digest.finalize().map{String(format:"%02x",$0)}.joined()
         print("ASCII_COMPACTION triples \(triples); scalars \(scalars); policies \(policies); tools \(tools); normalizations \(normalizations); foreign \(foreign); sourceChanges \(sourceChanges); digest \(hex)")
     }

@@ -249,7 +249,10 @@ extension ApprovalTests {
             try expect(result[sessions[7].id]?.pendingSummary?.contains("Codex가 질문의 답변을 기다리고 있습니다.") == true,
                 "The shared prepared rows must preserve safe handling of an incomplete notes overlay")
             try expect(engine.snapshot.sessions.allSatisfy { !$0.automatic })
-            try expect(engine.snapshot.events.allSatisfy { $0.outcome == "시스템 변경 감지 · 자동 승인 제외" })
+            try expect(!engine.snapshot.events.isEmpty)
+            try expect(engine.snapshot.events.allSatisfy {
+                $0.guardDecision?.rule == .startup && $0.guardDecision?.disposition == .hold
+            }, "The startup write is held and audited during screen polling")
         }
     }
 

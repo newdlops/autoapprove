@@ -55,6 +55,13 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         self.unresolved = unresolved
         evidence = rule.reason(self.target)
     }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(try values.decode(Rule.self, forKey: .rule),
+                  target: try values.decode(String.self, forKey: .target),
+                  unresolved: try values.decode(Bool.self, forKey: .unresolved))
+    }
     public var title: String {
         switch kind {
         case .fileDeletion: return "파일 삭제"
@@ -85,6 +92,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
     }
 
     public static func detect(_ text: String, cwd: String = "") -> SystemCommandRisk? {
+        detect(text, cwd: cwd, inspectOperands: true)
+    }
+
+    static func detect(_ text: String, cwd: String, inspectOperands: Bool, verifiedCommand: String? = nil) -> SystemCommandRisk? {
         let text = text.precomposedStringWithCanonicalMapping
         var compactValue: String?
         func compact() -> String {
@@ -96,11 +107,16 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         let candidate = compact()
         guard riskCandidates.contains(candidate) != false,
               matches(candidate, riskCandidatePattern) else { return nil }
-        let command = commandText(text)
-        let patch = FileDeletionCommand.patchRisk(command, cwd: cwd)
-        let deletion = FileDeletionCommand.commandRisk(command, cwd: cwd)
-        if let risk = [patch, deletion].compactMap({ $0 }).max(by: { !$0.blocksAutomatically && $1.blocksAutomatically }) { return risk }
-        if isReadOnly(command) { return nil }
+        let command = verifiedCommand ?? text
+        var operandRisk: Self?
+        if inspectOperands {
+            let patch = FileDeletionCommand.patchRisk(command, cwd: cwd)
+            let keepUnresolvedWrites = matches(command, protectedWritePathPattern) && matches(command, writePattern)
+            let shell = FileDeletionCommand.commandRisk(command, cwd: cwd, keepUnresolvedWrites: keepUnresolvedWrites)
+            if let block = [patch, shell].compactMap({ $0 }).first(where: \.blocksAutomatically) { return block }
+            operandRisk = shell?.kind == .fileDeletion ? patch ?? shell : shell ?? patch
+        }
+        if isReadOnly(command) { return operandRisk }
         if matches(command, #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#) {
             return Self(.service, target: command)
         }
@@ -131,9 +147,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         if matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#) {
             return Self(.privileged, target: command)
         }
-        if (matches(command, #"(?i)\bdefaults\s+(?:write|delete)\b"#) && !writesProjectPlist(command, cwd: cwd)) ||
-            matches(command, #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#) ||
-            (matches(text, #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#) && matches(command, writePattern)) {
+        if matches(command, #"(?i)\bdefaults\s+(?:write|delete)\b"#), !writesProjectPlist(command, cwd: cwd) {
+            return Self(.preferences, target: command)
+        }
+        if matches(command, #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#) {
             return Self(.configuration, target: command)
         }
         if matches(command, #"(?i)--(?:install|register)|\binstall_[^\s]+\.py\b"#),
@@ -142,7 +159,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
            matches(script, writePattern) {
             return Self(.installer, target: command)
         }
-        return nil
+        return operandRisk
     }
 
     /// An explicit plist path can belong to a project. Named defaults domains are user preferences.
@@ -173,32 +190,13 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
 
     /// A path supplied by a file-edit tool is data. Only the destination is being written.
     static func fileWriteRisk(_ target: String, cwd: String) -> SystemCommandRisk? {
-        let homePrefixes = ["$HOME/", "${HOME}/"]
-        let expanded = homePrefixes.first(where: target.hasPrefix).map { NSHomeDirectory() + "/" + target.dropFirst($0.count) } ?? target
-        let path = (expanded as NSString).expandingTildeInPath
-        let absolute = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
-        guard absolute.hasPrefix("/") else { return nil }
-        func classify(_ path: String) -> SystemCommandRisk? {
-            let p = path.lowercased()
-            let parts = p.split(separator: "/")
-            let user = parts.count >= 2 && parts[0] == "users" ? "/users/" + parts[1] : ""
-            let data = "/system/volumes/data"
-            if p.hasPrefix(data + "/") { return classify(String(path.dropFirst(data.count))) }
-            let library = user + "/library/"
-            if ["launchagents", "launchdaemons", "startupitems", "privilegedhelpertools"].contains(where: { p.hasPrefix(library + $0 + "/") }) ||
-                p.hasPrefix(NSHomeDirectory().lowercased() + "/.config/autostart/") ||
-                p.hasPrefix("/etc/cron") || p.hasPrefix("/etc/systemd/") || p.hasPrefix("/private/etc/cron") || p.hasPrefix("/private/etc/systemd/") {
-                return Self(.startup, target: path)
-            }
-            if ["/etc/", "/private/etc/", "/system/", "/library/preferences/", "/library/security/"].contains(where: p.hasPrefix) {
-                return Self(.systemFile, target: path)
-            }
-            return nil
+        let paths = GuardPaths.current
+        for prefix in ["~", "$HOME", "${HOME}"] where target == prefix || target.hasPrefix(prefix + "/") {
+            return paths.writeRisk(paths.home + target.dropFirst(prefix.count), cwd: cwd)
         }
-        let lexical = URL(fileURLWithPath: absolute).standardizedFileURL.path
-        if let risk = classify(lexical) { return risk }
-        if let physical = FileDeletionCommand.physicalPath(absolute), physical != lexical { return classify(physical) }
-        return nil
+        guard target.hasPrefix("/") || cwd.hasPrefix("/") else { return nil }
+        let risk = paths.writeRisk(target, cwd: cwd)
+        return risk?.unresolved == true ? nil : risk
     }
 
     /// In an apply_patch document only unprefixed operation headers name destinations.
@@ -254,7 +252,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         let encoded = (try? JSONSerialization.data(withJSONObject: input, options: [.withoutEscapingSlashes]))
             .map { String(decoding: $0, as: UTF8.self) } ?? ""
         let operation = ["Write", "Edit", "MultiEdit"].contains(tool) ? "write_text " : ""
-        let risk = detect(operation + encoded + "\n" + summary, cwd: cwd)
+        let risk = detect(operation + encoded + "\n" + summary, cwd: cwd, inspectOperands: tool == "AskUserQuestion")
         return (risk?.kind == .fileDeletion) && tool != "AskUserQuestion" ? nil : risk
     }
 
@@ -315,19 +313,22 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
     }
 
     private static let protectedStartupPattern = #"(?i)(?:(?:~|\$(?:HOME|\{HOME\}))[/\\]+Library[/\\]+(?:LaunchAgents|LaunchDaemons|StartupItems|PrivilegedHelperTools)|(?:^|[\s\"'=])(?:/Users/[^/\r\n]+)?/Library/(?:LaunchAgents|LaunchDaemons|StartupItems|PrivilegedHelperTools)|(?:^|[\s\"'=])/etc/(?:cron|systemd)|(?:~|\$(?:HOME|\{HOME\}))[/\\]+\.config[/\\]+autostart)"#
+    // Unconfirmed write destinations retain the earlier review boundary. Resolved shell
+    // operands are checked individually, including writes through relative symlinks.
+    private static let protectedWritePathPattern = #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#
     private static let writePattern = #"(?i)\b(?:cp|mv|rm|install|tee|touch|mkdir|chmod|chown|ln|write_bytes|write_text|writeFile|copyFile|copyfile|copy2|copy|replace|rename|unlink|remove)\b|>>?|--install|--register|등록|설치|생성|수정|삭제"#
     private static let riskCandidateWords = [
         "launchctl", "crontab", "systemctl", "service", "launchagents", "launchdaemons", "startupitems",
         "privilegedhelpertools", "cron", "systemd", "autostart", "spctl", "csrutil", "tccutil", "security", "dscl",
         "chmod", "sudo", "defaults", "pmset", "networksetup", "systemsetup", "administratorprivileges",
         "etc/", "system/", "library/preferences/", "library/security/", "--install", "--register", "install_"
-    ] + FileDeletionCommand.candidates
+    ] + FileDeletionCommand.candidates + FileDeletionCommand.writeTools
     private static let riskCandidatePattern = "(?i)(?:" + riskCandidateWords.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|") + ")"
     private static let riskCandidates = RiskCandidateMatcher(words: riskCandidateWords)
     private static let compiledPatterns: [String: NSRegularExpression] = {
         let patterns = [
             #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#,
-            Self.protectedStartupPattern, Self.writePattern, riskCandidatePattern,
+            Self.protectedStartupPattern, Self.protectedWritePathPattern, Self.writePattern, riskCandidatePattern,
             #"(?i)(?:python[\w/.-]*|node|ruby|osascript)\s+(?:-[ce]|--eval)\b"#,
             #"Path\.home\(|NSHomeDirectory\(|expanduser\(|(?:HOME|home_dir|homeDirectory)"#,
             #"LaunchAgents|LaunchDaemons|PrivilegedHelperTools"#,
@@ -336,7 +337,6 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#,
             #"(?i)\bdefaults\s+(?:write|delete)\b"#,
             #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#,
-            #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#,
             #"(?i)--(?:install|register)|\binstall_[^\s]+\.py\b"#,
             #"LaunchAgents|LaunchDaemons|PrivilegedHelperTools|\.config/autostart"#,
             #"[;&|`\n\r]|\$\(|[<>]"#,
@@ -355,13 +355,6 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             return text.range(of: pattern, options: .regularExpression) != nil
         }
         return expression.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
-    }
-    private static func commandText(_ text: String) -> String {
-        let rows = text.components(separatedBy: .newlines)
-        if let first = rows.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("$ ") }) {
-            return rows[first...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines).dropFirst(2).description
-        }
-        return text
     }
     private static func isReadOnly(_ text: String) -> Bool {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
