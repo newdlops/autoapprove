@@ -763,6 +763,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Approval recovery: next permission resumes after input completion without another frame", tests.testNextPermissionResumesWhenPreviousInputCompletes),
             ("Approval recovery: consecutive Claude panels tolerate history and reflow", tests.testClaudeConsecutivePanelsAndHistoryReflow),
             ("Approval recovery: confirmed non-write retries without another output event", tests.testConfirmedNonWriteRecoversWithoutAnotherOutputEvent),
+            ("Background Codex: only the original Terminal tab is queried",tests.testCodexApprovalFindsOnlyTheOriginalBackgroundTab),
+            ("Background Codex: slow title metadata preserves observed permission",tests.testMonitorKeepsContentsWhenOptionalTerminalTitleTimesOut),
             ("Approval recovery: exact Terminal tab works without frontmost app or focus", tests.testApprovalTargetsTabWithoutFrontmostAppOrKeyboardFocus),
             ("Approval recovery: typing in a sibling Terminal tab holds only its own approval", tests.testBackgroundApprovalWhileTypingInAnotherTerminalTab),
             ("Approval recovery: uncertain input is not retried after reflow or resume", tests.testUncertainApprovalDoesNotRetryAfterReflow),

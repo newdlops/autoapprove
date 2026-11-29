@@ -462,10 +462,14 @@ public enum TerminalAdapter {
     private static func literal(_ object: Any) throws -> String { try AutomationScript.literal(object) }
     public static func screens(ttys: [String], includeCursor: Bool = true, includeTitles: Bool = true,
                                purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false) throws -> TerminalSnapshot {
+        // A background monitor needs the terminal contents. Looking up an optional
+        // window title can occupy the same Apple-event channel until its deadline.
+        let deferTitles = purpose == .monitor && !freshTitles &&
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID
         if let snapshot = try TerminalAppleEvents.screens(ttys: ttys, includeTitles: includeTitles,
-            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles) { return snapshot }
+            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles, deferTitles: deferTitles) { return snapshot }
         guard try TerminalAppleEvents.readPermission() else { throw TerminalAdapterError.permissionDenied }
-        return try scriptScreens(ttys: ttys, includeCursor: includeCursor, includeTitles: includeTitles)
+        return try scriptScreens(ttys: ttys, includeCursor: includeCursor, includeTitles: includeTitles && !deferTitles)
     }
     /// The engine has just checked Automation, including before cached frames.
     /// Each native send still enforces current OS permission without prompting.
@@ -669,7 +673,7 @@ public enum TerminalAdapter {
         }
         function skipClosed(read) {
           try { return read(); } catch (error) {
-            if (Number(error.errorNumber || error.number) === -1743 || String(error).includes('-1743')) throw error;
+            if ([-1743, -1744].includes(Number(error.errorNumber || error.number)) || String(error).includes('-1743')) throw error;
             return null;
           }
         }
@@ -682,8 +686,13 @@ public enum TerminalAdapter {
           return 'sent';
         }
         if (!app.running()) return 'missingTarget';
-        if (target.childOverlay && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
-          const groups = skipClosed(() => app.windows.tabs.whose({tty:target.tty})());
+        if (target.agent === 'codex' && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
+          let groups;
+          try { groups = app.windows.tabs.whose({tty:target.tty})(); } catch (error) {
+            const code = Number(error.errorNumber || error.number);
+            if (code === -1728) return 'missingTarget';
+            if (code !== -1700 && code !== -1708) throw error;
+          }
           if (Array.isArray(groups) && groups.every(Array.isArray)) {
             const candidates = [].concat(...groups);
             return candidates.length === 1 ? approveTab(candidates[0]) : 'missingTarget';

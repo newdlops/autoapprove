@@ -695,6 +695,65 @@ extension ApprovalTests {
         try expectEqual(engine.snapshot.events.filter { $0.outcome == "승인 입력 전달" }.count, 1)
     }
 
+    func testCodexApprovalFindsOnlyTheOriginalBackgroundTab() throws {
+        let raw = recoveryPrompt("pwd")
+        let context = JSContext()!
+        context.setObject(raw, forKeyedSubscript: "frame" as NSString)
+        context.evaluateScript("""
+        let writes = 0, scans = 0, lookups = 0, scenario = 'original';
+        const original = {tty: () => '/dev/fixture', processes: () => ['codex'], contents: () => scenario === 'changed' ? 'Working' : frame};
+        const windows = () => { scans++; throw Error('Unrelated windows must stay untouched'); };
+        windows.tabs = {whose: query => () => {
+          lookups++;
+          if (query.tty !== '/dev/fixture') throw Error('Unexpected tab');
+          if (scenario === 'denied') throw {errorNumber:-1743};
+          if (scenario === 'ambiguous') return [[original], [original]];
+          if (scenario === 'gone') return [[]];
+          return [[], [original]];
+        }};
+        function Application() { return {windows, running: () => true, frontmost: () => false,
+          doScript: (value, options) => {if (value !== '1' || options.in !== original) throw Error('Wrong input'); writes++;}}; }
+        """)
+        let script = try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: raw, agent: .codex)
+        for (scenario, response) in [("original", "sent"), ("changed", "screenChanged"), ("ambiguous", "missingTarget"), ("gone", "missingTarget")] {
+            context.evaluateScript("scenario = '\(scenario)'")
+            try expectEqual(context.evaluateScript(script)?.toString(), response)
+            try expectNil(context.exception)
+        }
+        context.evaluateScript("scenario = 'denied'")
+        context.evaluateScript(script)
+        try expectNotNil(context.exception)
+        context.exception = nil
+        try expectEqual(context.evaluateScript("lookups")?.toInt32(), 5)
+        try expectEqual(context.evaluateScript("writes")?.toInt32(), 1)
+        try expectEqual(context.evaluateScript("scans")?.toInt32(), 0)
+    }
+
+    func testMonitorKeepsContentsWhenOptionalTerminalTitleTimesOut() throws {
+        let raw = recoveryPrompt("pwd")
+        for failAt in [2, 3] {
+            var calls = 0
+            let reader = TerminalAppleEventReader(purpose: .monitor) { _, _ in
+                calls += 1
+                if calls == failAt { throw NSError(domain: NSOSStatusErrorDomain, code: -1712) }
+                return NSAppleEventDescriptor(string: calls == 1 ? raw : "")
+            }
+            let frame = try reader.screens(ttys: ["/dev/fixture"])
+            try expectEqual(frame.screens.count, 1)
+            try expectEqual(frame.screens.first?.contents, raw)
+            try expectNotNil(PromptDetector.detect(frame.screens[0].contents, agent: .codex))
+            try expectNil(frame.screens[0].title)
+            try expectEqual(calls, failAt)
+        }
+        var calls = 0
+        let denied = TerminalAppleEventReader(purpose: .monitor) { _, _ in
+            calls += 1
+            if calls > 1 { throw TerminalAdapterError.permissionDenied }
+            return NSAppleEventDescriptor(string: raw)
+        }
+        try expectThrows(try denied.screens(ttys: ["/dev/fixture"]))
+    }
+
     func testApprovalTargetsTabWithoutFrontmostAppOrKeyboardFocus() throws {
         let context = JSContext()!, dialog = recoveryPrompt("echo focus-fixture")
         context.setObject(dialog, forKeyedSubscript: "dialog" as NSString)

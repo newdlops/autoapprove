@@ -369,11 +369,15 @@ public struct TerminalAppleEventReader {
                         // A title may disappear after the screen was read. The
                         // contents still came from this exact TTY, not a neighbour.
                         // Optional metadata failure never invalidates that fresh read.
-                        if error is AutomationIPC.Failure || error is TerminalAdapterError || error is CancellationError { throw error }
-                        if error is TerminalReadEventError { titleReadTimedOut = true }
-                        let status = (error as NSError).code
-                        if status == -1712 { titleReadTimedOut = true }
-                        if !(error is TerminalReadEventError), ![-1728, -1712].contains(status) { throw error }
+                        if purpose == .monitor, TerminalAppleEvents.isTransientReadFailure(error) {
+                            titleReadTimedOut = true
+                        } else {
+                            if error is AutomationIPC.Failure || error is TerminalAdapterError || error is CancellationError { throw error }
+                            if error is TerminalReadEventError { titleReadTimedOut = true }
+                            let status = (error as NSError).code
+                            if status == -1712 { titleReadTimedOut = true }
+                            if !(error is TerminalReadEventError), ![-1728, -1712].contains(status) { throw error }
+                        }
                     } }
                     var output = TerminalScreen(tty: tty, contents: screen, title: title?.isEmpty == false ? title : nil)
                     if let presentation {
@@ -406,7 +410,7 @@ public struct TerminalAppleEventReader {
                     result.failures.append(TerminalReadFailure(tty: tty, message: "원본 Terminal 탭을 읽지 못했습니다. (\(status))"))
                 }
             }
-            if includeTitles, result.screens.contains(where: { titleTargets.contains($0.tty) && $0.title == nil }) {
+            if includeTitles, !(purpose == .monitor && titleReadTimedOut), result.screens.contains(where: { titleTargets.contains($0.tty) && $0.title == nil }) {
                 do {
                     let before = try getValue(property("ID  ", of: windows),.windowBefore)
                     let selected = try get(property("ttty", of: property("tcnt", of: windows)),.windowSelection)
@@ -425,8 +429,9 @@ public struct TerminalAppleEventReader {
                         }
                     }
                 } catch {
+                    if purpose == .monitor, TerminalAppleEvents.isTransientReadFailure(error) { return result }
                     let status = (error as NSError).code
-                    if status == -1743 { throw TerminalAdapterError.permissionDenied }
+                    if [-1743, -1744].contains(status) { throw TerminalAdapterError.permissionDenied }
                     if [-1700, -1708].contains(status) { throw TerminalReadEventError.incompatible }
                     if status == -1712 { throw TerminalReadEventError.timedOut }
                     if error is AutomationIPC.Failure || error is TerminalAdapterError || error is CancellationError || error is TerminalReadEventError { throw error }
@@ -538,7 +543,8 @@ enum TerminalAppleEvents {
     }
 
     static func screens(ttys: [String], includeTitles: Bool = true, includeCursor: Bool = false,
-                        purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false) throws -> TerminalSnapshot? {
+                        purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
+                        deferTitles: Bool = false) throws -> TerminalSnapshot? {
         guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else {
             throw AppError.message("Terminal 앱을 먼저 실행해주세요.")
         }
@@ -559,7 +565,7 @@ enum TerminalAppleEvents {
         let batchTitles = incompatibleTitlesPID != pid && purpose != .monitor && !freshTitles
         let slowContentsFallback = slowContentsBatchPID == pid && now < slowContentsBatchUntil
         let slowTitlesFallback = slowTitlesBatchPID == pid && now < slowTitlesBatchUntil
-        let suppressTitleReads = !freshTitles && (slowContentsFallback || slowTitlesFallback)
+        let suppressTitleReads = !freshTitles && (deferTitles || slowContentsFallback || slowTitlesFallback)
         let batchContents = incompatibleContentsPID != pid && !slowContentsFallback
         let uniqueTTYS = Set(ttys)
         let titleTargets = includeTitles ? uniqueTTYS.filter {
