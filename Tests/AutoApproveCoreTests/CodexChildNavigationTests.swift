@@ -158,7 +158,7 @@ extension ApprovalTests {
         let target = ScreenTarget(tty: "/dev/fixture", jobPIDs: [42])
         for host in [ScreenHost.terminal, .iterm] {
             let probe = ApprovalRecoveryProbeForOverlay()
-            var adapter = ScreenHostAdapter.live(host)
+            var adapter = ScreenHostAdapter.live(host, terminalReader: { _ in .init() })
             adapter.terminalIsInBackground = { false }
             adapter.input = { _, _, _, _ in probe.record("navigation"); return .screenChanged }
             adapter.approve = { _, raw, _ in
@@ -193,6 +193,46 @@ extension ApprovalTests {
             try expectEqual(js.evaluateScript(script)?.toString(), "screenChanged")
             try expectEqual(js.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]")
         }
+    }
+    func testBackgroundChildOverlayRetriesOnlyBeforeInput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let paths = AppPaths(directory: directory)
+        let records = ProcessDiscovery.parse("82001 1 ttys891 82001 82001 Wed Oct 28 22:00:00 2026 /fixture/codex")
+        let process = records[0]
+        var session = AgentSession(id: process.key, agent: .codex, pid: process.pid, started: process.started,
+            tty: "/dev/ttys891", cwd: directory.path, terminal: .terminal)
+        session.channel = .terminalScreen
+        let named = navigationOverlay.replacingOccurrences(of: navigationLabel, with: "Robie [explorer]")
+        let sibling = named.replacingOccurrences(of: "Robie", with: "Alba")
+        let probe = ApprovalRecoveryProbeForOverlay()
+        var adapter = ScreenHostAdapter.live(.terminal, terminalReader: { _ in .init() })
+        adapter.terminalIsInBackground = { true }
+        adapter.approve = { _,_,_ in throw AppError.message("Child request skipped guarded dispatch") }
+        adapter.input = { _,_,_,_ in throw AppError.message("Unexpected navigation") }
+        adapter.guardedApproval = { target, raw, _, _ in
+            guard target.tty == "/dev/ttys891", raw == named || raw == sibling else { return .screenChanged }
+            if probe.calls.isEmpty {
+                probe.record("timeout before input")
+                throw AutomationIPC.Failure.timeout
+            }
+            probe.record(raw == named ? "Robie" : "Alba")
+            return .sent
+        }
+        let engine = try ApprovalEngine(paths: paths, processReader: { records }, screenAdapters: [.terminal: adapter],
+            nativeKeyboardActivity: .init(idleSeconds: { 0 }, frontmostBundle: { "com.apple.finder" }))
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        engine.updateDiscovery([session], records: records)
+        try engine.setAutomatic(session.id, enabled: true)
+        for (raw, count) in [(named, 1), (sibling, 2)] {
+            engine.receiveScreen(sessionID: session.id, raw: raw, generation: "fixture")
+            let deadline = ContinuousClock.now + .seconds(4)
+            while engine.snapshot.events.filter({ $0.outcome == "승인 입력 전달" }).count < count, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try expectEqual(engine.snapshot.events.filter { $0.outcome == "승인 입력 전달" }.count, count)
+            engine.receiveScreen(sessionID: session.id, raw: raw, generation: "fixture")
+        }
+        try expectEqual(probe.calls, ["timeout before input", "Robie", "Alba"])
     }
 
     func testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus() async throws {

@@ -10,13 +10,16 @@ public struct TerminalProfileTabLayout: Codable, Equatable, Sendable {
     public var settingsName:String?
     public var customTitle:String?
     public var bounds:TerminalWindowBounds?
+    public var sourceWindowID: UInt32?
+    public var sourceTTY: String?
     public init(window:UUID,windowOrder:Int,tabOrder:Int,selected:Bool=false,settingsName:String?=nil,customTitle:String?=nil,bounds:TerminalWindowBounds?=nil) {
         self.window=window;self.windowOrder=windowOrder;self.tabOrder=tabOrder;self.selected=selected;self.settingsName=settingsName;self.customTitle=customTitle;self.bounds=bounds
     }
     public func validated() throws -> Self {
         guard bounds.map({ $0.profileRect != nil }) ?? true, (0..<512).contains(windowOrder),(0..<4096).contains(tabOrder),
               [settingsName,customTitle].allSatisfy({value in value.map {$0.count<=256 && !$0.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)} ?? true}),
-              settingsName.map({!$0.isEmpty}) ?? true else {throw AppError.message("Terminal의 창·탭 순서와 설정 프로필을 확인해주세요.")}
+              settingsName.map({!$0.isEmpty}) ?? true,
+              (sourceWindowID == nil && sourceTTY == nil) || ((sourceWindowID ?? 0) > 0 && sourceTTY.map(TerminalProfileLauncher.validTTY) == true) else {throw AppError.message("Terminal의 창·탭 순서와 설정 프로필을 확인해주세요.")}
         return self
     }
     public var label:String {"창 \(windowOrder+1) · 탭 \(tabOrder+1)"+(selected ? " · 선택 탭":"")}
@@ -298,6 +301,13 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
         var terminal:TerminalProcessIdentity?
     }
     private var dispatched:[String:Receipt]=[:]
+    private struct RetryLocation {
+        let layout: TerminalProfileTabLayout
+        let anchor: String?
+        let terminal: TerminalProcessIdentity?
+        let batch: CodexProfileLaunchBatch
+    }
+    private var retryLocations: [UUID: RetryLocation] = [:]
     private let terminalProcess: @Sendable () async -> TerminalProcessIdentity?
     public init(terminalProcess: @escaping @Sendable () async -> TerminalProcessIdentity? = {
         await Task.detached(priority:.userInitiated) { try? TerminalProcessLookup.running() }.value
@@ -392,8 +402,13 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
             } else {
                 dispatched[entry.key]=Receipt(tty:nil)
                 do {
-                    let anchor = key.flatMap {anchors[$0]}
-                    let tty=try await CodexProfileLaunchBatch.$current.withValue(batch) { try await launch(entry,anchor) }
+                    let previous = retryLocations[entry.id]
+                    let retry = previous?.layout == entry.terminalTab && previous?.terminal == terminal ? previous : nil
+                    let anchor = retry?.anchor ?? key.flatMap {anchors[$0]}
+                    let locations = retry?.batch ?? batch
+                    if let layout = entry.terminalTab { retryLocations[entry.id] = .init(layout: layout, anchor: anchor, terminal: terminal, batch: locations) }
+                    let tty=try await CodexProfileLaunchBatch.$current.withValue(locations) { try await launch(entry,anchor) }
+                    retryLocations.removeValue(forKey: entry.id)
                     if entry.host == .terminal, terminal == nil {terminal = await terminalProcess()}
                     dispatched[entry.key]=Receipt(tty:tty,terminal:entry.host == .terminal ? terminal:nil)
                     knownTTYs[entry.key]=tty
@@ -433,7 +448,8 @@ public enum TerminalProfileLauncher {
     public static func script(_ entry: TerminalProfileEntry,targetTTY:String?=nil,nativeRuntimeRoot:String?=nil) throws -> String {
         try script(entry,targetTTY:targetTTY,command:entry.resumeCommand(nativeRuntimeRoot:nativeRuntimeRoot))
     }
-    static func script(_ entry:TerminalProfileEntry,targetTTY:String?,command rawCommand:String,commandFile:TerminalProfileCommandFile? = nil) throws ->String {
+    static func script(_ entry:TerminalProfileEntry,targetTTY:String?,command rawCommand:String,commandFile:TerminalProfileCommandFile? = nil,
+                       existingWindowID: UInt32? = nil) throws ->String {
         let command=try AutomationScript.literal(rawCommand)
         if entry.host == .iterm {
             return """
@@ -455,7 +471,7 @@ public enum TerminalProfileLauncher {
               ObjC.import('Foundation');
               const app=Application('com.apple.Terminal'),target=\(target),settings=\(settings),title=\(title);
               \(AutomationScript.terminalSelectionGuard)
-              let commandAttempted=false,created=false;
+              let commandAttempted=false,created=false,createdTTY=null,createdWindow=null;
               try {
                 const profile=settings===null ? null:app.settingsSets.byName(settings);
                 if(profile!==null&&!profile.exists())throw Error('저장한 Terminal 설정 프로필이 없습니다.');
@@ -468,8 +484,10 @@ public enum TerminalProfileLauncher {
                   tty=app.doScript('').tty();
                   if(!tty||before.has(tty))throw Error('새 Terminal 창의 탭을 확인하지 못했습니다.');
                 }
-                const row=inventory().find(row=>row.tty===tty);
+                const existingWindow=\(existingWindowID.map(String.init) ?? "null");
+                const row=existingWindow===null ? inventory().find(row=>row.tty===tty) : {tty,windowID:existingWindow};
                 if(!row)throw Error('복원할 Terminal 탭이 닫혔습니다.');
+                if(created){createdTTY=tty;createdWindow=row.windowID;}
                 const {tab}=exactTab(row),deadline=Date.now()+8000;
                 let shell;
                 do {
@@ -480,14 +498,20 @@ public enum TerminalProfileLauncher {
                   $.NSThread.sleepForTimeInterval(0.05);
                 }while(Date.now()<deadline);
                 if(!shell)throw Error('복원할 탭의 빈 셸을 확인하지 못했습니다.');
+                function emptyPrompt(){
+                  const line=String(tab.contents()).trimEnd().split(/\\r?\\n/).pop().trim();
+                  const prompt=/(?:^|\\s|[~/:\\w-])[%$#❯➜](?:\\s|$)/.exec(line);
+                  return prompt!==null && line.slice(prompt.index+prompt[0].length).trim()==='';
+                }
                 if(profile!==null && tab.currentSettings().name()!==settings)tab.currentSettings=profile;
                 if(title!==null && tab.customTitle()!==title)tab.customTitle=title;
                 if(tab.tty()!==tty||tab.busy())throw Error('복원할 탭이 바뀌었습니다.');
                 if(!preservesSelection(tty))throw Error('다른 Terminal 탭을 사용 중입니다. 대상 탭의 명령 전송을 보류했습니다.');
+                if(existingWindow!==null && !emptyPrompt())throw Error('저장한 탭에 입력 중인 내용이 있습니다.');
                 commandAttempted=true;
                 app.doScript((['fish','tcsh','csh'].includes(shell)?'/bin/sh ':'. ')+\(path),{in:tab});
                 return JSON.stringify({tty});
-              }catch(error){return JSON.stringify({error:String(error.message||error),commandAttempted,created});}
+              }catch(error){return JSON.stringify({error:String(error.message||error),commandAttempted,created,createdTTY,createdWindow});}
             })();
             """
         }
@@ -523,7 +547,7 @@ public enum TerminalProfileLauncher {
         """
     }
     public static func launch(_ entry: TerminalProfileEntry,anchorTTY:String?=nil,
-                              openTab:@escaping @Sendable (String,String?) throws -> String = {try TerminalProfileTabOpener.openForProfile(anchorTTY:$0,settingsName:$1)},
+                              openTab:(@Sendable (String,String?) throws -> String)? = nil,
                               execute:(@Sendable (String,TerminalProfileEntry.Host) throws -> String)? = nil) async throws -> String {
         let entry=try entry.validated()
         let batch = CodexProfileLaunchBatch.current
@@ -538,6 +562,14 @@ public enum TerminalProfileLauncher {
                 let cli = try CodexOfficialExecutable.context(candidate)
                 return try await CodexProfileLaunchRuntime.resolveInstalled(entry: entry, cli: cli, server: .local(executable: cli.executable))
             }
+            let destination: (tty: String?, anchor: String?, windowID: UInt32?)
+            do {
+                if let opened = batch?.openedTabs.withLock({ $0[entry.id] }) {
+                    destination = (opened.tty, anchorTTY, opened.windowID)
+                } else if entry.host == .terminal, let layout = entry.terminalTab, let batch {
+                    destination = try await batch.terminalSlots().destination(layout, anchor: anchorTTY)
+                } else { destination = (nil, anchorTTY, nil) }
+            } catch { throw RemoteHTTPError(409, error.localizedDescription, diagnostics: ["delivery":"not_started"]) }
             let launchRuntime:CodexProfileLaunchRuntime?
             do {
                 if entry.agent != "codex" { launchRuntime = nil }
@@ -554,11 +586,19 @@ public enum TerminalProfileLauncher {
             } catch { throw RemoteHTTPError(409,error.localizedDescription,diagnostics:["command_delivery":"not_started"]) }
             defer { file?.withdraw() }
             @Sendable func deliver() throws -> String {
-                var targetTTY:String?
-                if entry.host == .terminal,let anchorTTY {
-                    targetTTY=try openTab(anchorTTY,entry.terminalTab?.settingsName)
+                var targetTTY = destination.tty
+                if targetTTY == nil, entry.host == .terminal, let anchor = destination.anchor {
+                    if let openTab { targetTTY = try openTab(anchor, entry.terminalTab?.settingsName) }
+                    else {
+                        targetTTY = try TerminalProfileTabOpener.openForProfile(anchorTTY: anchor, settingsName: entry.terminalTab?.settingsName,
+                            expectedWindowID: destination.windowID, pending: batch?.pendingTabs.withLock { $0[entry.id] },
+                            remember: { pending in batch?.pendingTabs.withLock { $0[entry.id] = pending } }) { tty, id in
+                                batch?.openedTabs.withLock { $0[entry.id] = (tty, id) }
+                                _ = batch?.pendingTabs.withLock { $0.removeValue(forKey: entry.id) }
+                            }
+                    }
                 }
-                let body=try script(entry,targetTTY:targetTTY,command:file == nil ? command:"",commandFile:file)
+                let body=try script(entry,targetTTY:targetTTY,command:file == nil ? command:"",commandFile:file, existingWindowID:destination.tty == nil ? nil : destination.windowID)
                 do {
                     try launchRuntime?.verifyUnchanged()
                     let text:String
@@ -571,6 +611,10 @@ public enum TerminalProfileLauncher {
                     }
                     guard let object=try JSONSerialization.jsonObject(with:Data(text.utf8)) as? JSONObject else {throw AppError.message("복원한 터미널을 확인하지 못했습니다.")}
                     if let failure=object["error"] as? String {
+                        if object["created"] as? Bool == true, let tty = object["createdTTY"] as? String,
+                           validTTY(tty), let id = object["createdWindow"] as? UInt32, id > 0 {
+                            batch?.openedTabs.withLock { $0[entry.id] = (tty, id) }
+                        }
                         var diagnostics:[String:String]=[:]
                         if object["commandAttempted"] as? Bool == false {diagnostics["command_delivery"]="not_started"}
                         if object["created"] as? Bool == true {diagnostics["tab_creation"]="unknown"}

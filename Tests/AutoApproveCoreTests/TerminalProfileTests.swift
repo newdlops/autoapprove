@@ -317,6 +317,33 @@ extension ApprovalTests {
         }
     }
 
+    func testRestoreSavedSlotInOriginalWindow() throws {
+        let data = Data(#"{"windows":[{"id":14,"ttys":["/dev/ttys010"]},{"id":32,"ttys":["/dev/ttys020","/dev/ttys021"]}]}"#.utf8)
+        let slots = try JSONDecoder().decode(TerminalProfileSlots.self, from: data)
+        var layout = TerminalProfileTabLayout(window: UUID(), windowOrder: 1, tabOrder: 1)
+        let existing = slots.destination(layout, anchor: nil)
+        try expectEqual(existing.tty, "/dev/ttys021")
+        try expectEqual(existing.windowID, 32)
+        layout.windowOrder = 0
+        layout.sourceWindowID = 32
+        layout.sourceTTY = "/dev/ttys021"
+        try expectEqual(slots.destination(layout, anchor: nil).tty, "/dev/ttys021")
+        try expectEqual(slots.destination(layout, anchor: "/dev/ttys010").tty, "/dev/ttys021", "Native sibling tabs can each have their own window ID")
+        layout.sourceTTY = nil
+        layout.tabOrder = 2
+        let missing = slots.destination(layout, anchor: "/dev/ttys020")
+        try expectNil(missing.tty)
+        try expectEqual(missing.anchor, "/dev/ttys020")
+        try expectEqual(missing.windowID, 32)
+        let lost = slots.destination(layout, anchor: "/dev/ttys099")
+        try expectNil(lost.tty)
+        try expectEqual(lost.anchor, "/dev/ttys099")
+        try expect(TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [14,36]))
+        try expect(!TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [14,32,36]))
+        try expect(!TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [32,36]))
+        try expect(TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [36,45]), "An unrelated window can close or open during restore")
+    }
+
     func testTerminalProfileUncertainWindowDoesNotSplitSiblings() async throws {
         let restorer=TerminalProfileRestorer(),recorder=FreshProfileLaunchRecorder()
         let windows=[UUID(),UUID()]

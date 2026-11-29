@@ -234,6 +234,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private let questionTransport: CodexReplyTransport
     private let codexQueue: CodexQueueTransport
     private var codexApprovalTasks:[String:Task<Void,Never>]=[:]
+    private var childParentLookup: [String: Date] = [:]
     private var codexApprovalEpochs:[String:UUID]=[:]
     private let codexConversation:CodexConversationTransport
     private let codexGoals:CodexGoalTransport
@@ -1037,6 +1038,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessionRestartTasks.values.forEach { $0.cancel() }; sessionRestartTasks.removeAll()
         exitLaunchReads.values.forEach { $0.cancel() }; exitLaunchReads.removeAll()
         for task in codexApprovalTasks.values { task.cancel() };codexApprovalTasks.removeAll();codexApprovalEpochs.removeAll()
+        childParentLookup.removeAll()
         codexAccountTransitionEpoch = UUID()
         for entry in codexAccountInspectionTasks.values {entry.task.cancel()};codexAccountInspectionTasks.removeAll()
         codexAccountInspectionEpochs.removeAll()
@@ -11533,6 +11535,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private func receiveScreen(sessionID: String, raw: String, generation: String, source: ApprovalChannel? = nil, at now: Date = Date(), appearance: TerminalAppearance? = nil, cursor: TerminalCursor? = nil, display: TerminalTextSnapshot? = nil, precomputed: ScreenAnalysis?, screenContentsUnchanged: Bool) {
         guard let session = sessions[sessionID], session.agent != .shell, session.phase != .ended else { return }
         automationNeedsFreshScreen.remove(sessionID)
+        if session.agent == .codex, session.automatic, session.codexApprovalBinding == nil, !snapshot.paused,
+           (childParentLookup[sessionID] ?? .distantPast) <= now,
+           raw.contains("• Started `/root/") || raw.contains("• Started /root/") {
+            observeNewCodexChild(session)
+        }
         let previousFrame = remoteObservedScreens[sessionID]
         if session.agent == .codex,
            profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
@@ -15874,7 +15881,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return activity.children.map { CodexSubagentRow(id: $0.id, title: $0.title, status: $0.phase.title) }
     }
 
+    private func observeNewCodexChild(_ session: AgentSession) {
+        // The parent TUI can report a spawn without ever drawing the child's
+        // permission. The text wakes discovery; only the bound root owns replies.
+        let id = session.id
+        guard !remoteInputStopped, store.value("codexApprovalBinding:" + id) == nil else { return }
+        childParentLookup[id] = .distantFuture
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.childParentLookup[id] = Date().addingTimeInterval(15) }
+            do {
+                let thread: String
+                if let known = self.questionThreadBySession[id], UUID(uuidString: known) != nil { thread = known }
+                else { thread = try await self.questionTransport.prepareMessage(session).threadID }
+                try await self.connectCodexApprovals(sessionID: id, threadID: thread, discovered: true)
+            } catch { /* The next observation can retry once the parent is identifiable. */ }
+        }
+    }
+
     public func connectCodexApprovals(sessionID: String, threadID: String?) async throws {
+        try await connectCodexApprovals(sessionID: sessionID, threadID: threadID, discovered: false)
+    }
+
+    private func connectCodexApprovals(sessionID: String, threadID: String?, discovered: Bool) async throws {
         guard let session = sessions[sessionID], session.agent == .codex, session.phase != .ended,
               !automaticInputBusy(sessionID) else { throw AppError.message("세션의 입력 처리가 끝난 뒤 다시 연결해주세요.") }
         var binding: CodexApprovalBinding?
@@ -15892,6 +15921,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
               sessions[sessionID]?.cwd == session.cwd, sessions[sessionID]?.phase != .ended,
               threadID == nil || !sessions.values.contains(where: { $0.id != sessionID && $0.phase != .ended && $0.codexApprovalBinding?.threadID == threadID }),
               !automaticInputBusy(sessionID) else { throw AppError.message("원본 세션이 바뀌었습니다.") }
+        if discovered {
+            guard !remoteInputStopped, !snapshot.paused, sessions[sessionID]?.automatic == true,
+                  sessions[sessionID]?.codexApprovalBinding == nil, store.value("codexApprovalBinding:" + sessionID) == nil,
+                  questionThreadBySession[sessionID].map({ $0 == threadID }) ?? true else { return }
+        }
         try store.set("codexApprovalBinding:" + sessionID, binding.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "")
         codexApprovalTasks.removeValue(forKey: sessionID)?.cancel()
         codexApprovalEpochs.removeValue(forKey: sessionID)
@@ -15958,9 +15992,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
               sessions[id]?.codexApprovalBinding?.status != message else { return }
         sessions[id]?.codexApprovalBinding?.status = message; publish()
     }
-    private func reserveCodexApproval(_ original: AgentSession, threadID: String, epoch: UUID, approval: CodexServerApproval) -> Bool {
-        guard !remoteInputStopped, !snapshot.paused, let current = sessions[original.id], current.automatic,
-              !userInputHasPriority(original.id), !automaticInputBusy(original.id),
+    private func reserveCodexApproval(_ original: AgentSession, threadID: String, epoch: UUID, approval: CodexServerApproval) async -> Bool {
+        let held = await userInputHasPriority(original.id, backgroundOnly: original.terminal == .terminal)
+        guard !Task.isCancelled, !remoteInputStopped, !snapshot.paused, let current = sessions[original.id], current.automatic,
+              !held, !automaticInputBusy(original.id),
               codexApprovalHoldReason(sessionID: original.id) == nil,
               current.phase != .ended, current.pid == original.pid, current.started == original.started,
               current.tty == original.tty, current.cwd == original.cwd,

@@ -35,8 +35,11 @@ package enum CodexChildApprovalNavigation {
               lines.filter({ $0.hasPrefix("Thread: ") }).count == 1,
               index > 0,let end=lines[(index+1)...].firstIndex(of:""),end-index<=8 else { return nil }
         let label = String(lines[index].dropFirst(8))+lines[(index+1)..<end].joined()
-        let isChild = label.hasPrefix("/root/") && !label.contains("…") && !label.contains("[") && !label.contains(where: \.isWhitespace)
-        guard isChild || label == "Main [default]",
+        guard !label.contains("…"), !label.contains("...") else { return nil }
+        let isPath = label.hasPrefix("/root/") && !label.contains("[") && !label.contains(where: \.isWhitespace)
+        // Codex also renders the requesting thread as a nickname followed by its role.
+        let isNamed = label.range(of: #"^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._'’-]*\s*\[[\p{L}\p{N}_.-]+\]$"#, options: .regularExpression) != nil
+        guard isPath || isNamed,
               let content = content(prompt, removing: index..<end) else { return nil }
         return Request(label: label, content: content)
     }
@@ -150,7 +153,7 @@ package enum CodexChildApprovalNavigation {
             // Terminal's tab-scoped approval validates the original dialog again and
             // submits its selected first option without selecting or opening the tab.
             let result = try await work {
-                try adapter.dispatchInput(host, budget: 10) { try adapter.approve(target, initial, .codex) }
+                try adapter.dispatchApproval(host, target: target, screen: initial, agent: .codex)
             }
             return Outcome(delivery: result, approved: result == .sent, confirmedFromOverlay: result == .sent)
         }

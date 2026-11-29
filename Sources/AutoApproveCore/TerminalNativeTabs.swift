@@ -147,13 +147,6 @@ public final class TerminalNativeTabReader:@unchecked Sendable {
         return try group(window, deadline: deadline)
     }
 
-    private func barWindow(_ state: TerminalNativeTabGroup, deadline: TimeInterval) throws -> AXUIElement? {
-        guard state.id > 0, state.id <= elements.count,
-              let value = try attribute(elements[state.id - 1], kAXWindowAttribute, deadline: deadline),
-              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
-    }
-
     struct LayoutWindows {
         var standalone = Set<UInt32>()
         var groups: [UInt32: TerminalNativeTabGroup] = [:]
@@ -207,36 +200,64 @@ public final class TerminalNativeTabReader:@unchecked Sendable {
         return labels
     }
 
-    func pressNewTab(in state: TerminalNativeTabGroup, windowID: UInt32, posting: () -> Void) throws {
+    // AppKit may give a native tab its own window number. When that happens
+    // the new number replaces the anchor among the displayed windows.
+    func displayedWindows() throws -> [UInt32: AXUIElement] {
         try check()
-        let deadline = ProcessInfo.processInfo.systemUptime + 1
-        guard let window = try barWindow(state, deadline: deadline), number(of: window) == windowID,
-              try group(window, deadline: deadline) == state,
-              let items = try attribute(elements[state.id - 1], kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] else {
-            throw AppError.message("탭을 추가할 Terminal 창이 바뀌었습니다.")
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        guard let windows = try attribute(application, kAXWindowsAttribute, deadline: deadline) as? [AXUIElement] else {
+            throw AppError.message("Terminal 창 목록을 읽지 못했습니다.")
         }
-        let buttons = try items.filter { try attribute($0, kAXRoleAttribute, deadline: deadline) as? String == kAXButtonRole }
-        guard buttons.count == 1, (try attribute(buttons[0], kAXEnabledAttribute, deadline: deadline) as? NSNumber)?.boolValue == true,
-              let current = try barWindow(state, deadline: deadline), number(of: current) == windowID else {
-            throw AppError.message("원래 창의 새 탭 버튼을 확인하지 못했습니다.")
+        var result: [UInt32: AXUIElement] = [:]
+        for window in windows {
+            if let id = number(of: window) { result[id] = window }
         }
-        try Task.checkCancellation()
-        guard !services.foreground(ownerPID) else {
-            throw AppError.message("Terminal에서 작업 중입니다. 다른 앱으로 이동한 뒤 이 탭의 복원을 다시 시도해주세요.")
-        }
-        posting()
-        guard services.action(buttons[0], kAXPressAction) == .success else { throw AppError.message("새 탭 버튼의 응답을 확인하지 못했습니다.") }
+        return result
     }
 
-    func addedWindow(in original: TerminalNativeTabGroup) throws -> UInt32? {
+    func newTab(in windowID: UInt32, windows: [UInt32: AXUIElement], posting: () -> Void) throws {
+        guard let window = windows[windowID] else { throw AppError.message("탭을 추가할 원래 창을 찾지 못했습니다.") }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        func newTabItem(_ element: AXUIElement, depth: Int) throws -> AXUIElement? {
+            if try attribute(element, kAXIdentifierAttribute, deadline: deadline) as? String == "newTab:" { return element }
+            guard depth < 5 else { return nil }
+            for child in try attribute(element, kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] ?? [] {
+                if let item = try newTabItem(child, depth: depth + 1) { return item }
+            }
+            return nil
+        }
+        func isMainWindow() throws -> Bool {
+            guard let value = try attribute(application, kAXMainWindowAttribute, deadline: deadline),
+                  CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+            return number(of: value as! AXUIElement) == windowID
+        }
+        var action: AXUIElement?
+        // A window-local add button works even when Terminal has no key window.
+        // A background application menu can instead create a separate window.
+        for group in try attribute(window, kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] ?? [] {
+            guard try attribute(group, kAXRoleAttribute, deadline: deadline) as? String == kAXTabGroupRole else { continue }
+            let children = try attribute(group, kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] ?? []
+            let buttons = try children.filter { try attribute($0, kAXRoleAttribute, deadline: deadline) as? String == kAXButtonRole }
+            if buttons.count == 1 { action = buttons[0]; break }
+        }
+        let usesMenu = action == nil
+        if usesMenu, services.foreground(ownerPID), try isMainWindow(),
+           let bar = try attribute(application, kAXMenuBarAttribute, deadline: deadline),
+           CFGetTypeID(bar) == AXUIElementGetTypeID(),
+           let menus = try attribute(bar as! AXUIElement, kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] {
+            // Look first in the standard Shell menu. The identifier is language independent.
+            for menu in Array(menus.dropFirst(2)) + menus.prefix(2) {
+                action = try newTabItem(menu, depth: 0)
+                if action != nil { break }
+            }
+        }
+        guard let action, try (services.foreground(ownerPID) ? isMainWindow() : !usesMenu) else {
+            throw AppError.message("원래 Terminal 창에서 새 탭을 열 수 있을 때 다시 시도합니다.")
+        }
         try check()
-        let deadline = ProcessInfo.processInfo.systemUptime + 1
-        guard let window = try barWindow(original, deadline: deadline),
-              let state = try group(window, deadline: deadline), state.id == original.id,
-              state.addingOneTab(to: original),
-              let oldIndex = original.tabs.firstIndex(of: original.selected),
-              state.tabs.firstIndex(of: state.selected) == oldIndex + 1 else { return nil }
-        return number(of: window)
+        try Task.checkCancellation()
+        posting()
+        guard services.action(action, kAXPressAction) == .success else { throw AppError.message("Terminal 새 탭 요청의 결과를 확인하지 못했습니다.") }
     }
 
     public func groups() throws -> [TerminalNativeTabGroup] {
@@ -382,6 +403,7 @@ public enum TerminalProfileNativeCapture {
             for (order,row) in ordered.enumerated() {
                 guard let index=result.firstIndex(where:{$0.tty==row.tty}) else {continue}
                 result[index].bounds=bounds
+                result[index].sourceWindowID=row.windowID
                 result[index].windowID=representative.windowID;result[index].windowOrder=representative.windowOrder
                 result[index].tabOrder=order;result[index].selected=row.selected && states[row.tty]!.selected==baseline.selected
             }

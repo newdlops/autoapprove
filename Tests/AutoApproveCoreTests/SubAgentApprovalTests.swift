@@ -53,7 +53,7 @@ extension ApprovalTests {
         let delivery = context.evaluateScript(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: subAgentApproval, agent: .codex))
         try expectNil(context.exception)
         try expectEqual(delivery?.toString(), "sent")
-        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "1")
+        try expectEqual(context.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]")
 
         // A long request is clipped with a `ctrl+g view all` marker; the choices and hint remain visible.
         try expectEqual(PromptDetector.detect(clippedApproval, agent: .codex)?.answer, "1")
