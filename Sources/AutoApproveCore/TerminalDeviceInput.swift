@@ -55,8 +55,10 @@ public enum TerminalDeviceInput {
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
           if (!app.running()) return 'missingTarget';
           function skipClosed(read) {try {return read();} catch(error) {if ([-1743,-1744].includes(Number(error.errorNumber || error.number))) throw error;return null;}}
+          \(AutomationScript.indexedTerminalTabs)
+          const indexed = indexedTerminalTabs(target.tty);
           let groups;
-          if (app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
+          if (indexed === null && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
             try { groups = app.windows.tabs.whose({tty:target.tty})(); } catch (error) {
               const code = Number(error.errorNumber || error.number);
               if (code === -1728) return 'missingTarget';
@@ -64,7 +66,8 @@ public enum TerminalDeviceInput {
             }
           }
           let matches;
-          if (Array.isArray(groups) && groups.every(Array.isArray)) {
+          if (indexed !== null) { matches = indexed; }
+          else if (Array.isArray(groups) && groups.every(Array.isArray)) {
             matches = [].concat(...groups);
           } else {
             matches = [];

@@ -9,6 +9,8 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
     public var selected: Int
     public var reply: QuestionReply?
     public var numericSubmission: Bool? = nil
+    var nativeConfirmationIndex: Int? = nil
+    private enum CodingKeys: String, CodingKey { case id, question, options, selected, reply, numericSubmission }
 
     private static func codexHeader(_ lines: [String]) -> Int? {
         lines.lastIndex { $0.range(of: #"^Question\s+[1-9][0-9]?/[1-9][0-9]?\s+\([0-9]{1,2}\s+unanswered\)$"#, options: .regularExpression) != nil }
@@ -51,6 +53,13 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
               let index = targetIndex(command: command), options.indices.contains(index),
               self.command(for: index) == command else { return nil }
         return String(repeating: index < selected ? "\u{1b}[A" : "\u{1b}[B", count: abs(index - selected))
+    }
+
+    /// A blocking Codex question is not necessarily recorded as an asynchronous queue item.
+    /// Only a complete single-question menu has a single Return that submits this answer.
+    package func automaticIndex() -> Int? {
+        if let model = AutomaticQuestionDecision.currentModelIndex(question: question, options: options) { return model }
+        return nativeConfirmationIndex
     }
 
     public static func detect(_ screen: String, agent: AgentKind) -> Self? {
@@ -97,6 +106,7 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
         guard !prepared.hasOpenCodeFence(beforeSuffixRow: start, in: suffix),
               !lines[start...].contains(where: { $0.contains("```") }) else { return nil }
         var options: [String] = [], selected: Int?
+        var labels: [String] = [], descriptions: [String] = []
         let indents = raw.map { $0.prefix(while: \.isWhitespace).count }
         let optionRows = Set(PromptDetector.optionRows(Array(lines[..<footer]), indents: Array(indents[..<footer]), from: first))
         for index in first..<footer {
@@ -108,10 +118,18 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
                 if "›❯»>".contains(line.first ?? " ") {
                     guard selected == nil else { return nil }; selected = options.count
                 }
-                options.append(String(line[prefix.upperBound...]))
+                let value = String(line[prefix.upperBound...])
+                options.append(value)
+                if numericSubmission {
+                    // The TUI may wrap the description below its label or put it in a second column.
+                    let gap = value.range(of: #"\s{2,}"#, options: .regularExpression)
+                    labels.append(gap.map { String(value[..<$0.lowerBound]) } ?? value)
+                    descriptions.append(gap.map { String(value[$0.upperBound...]) } ?? "")
+                }
             } else {
                 guard !options.isEmpty else { return nil }
                 options[options.count - 1] += " " + line
+                if numericSubmission { descriptions[descriptions.count - 1] += " " + line }
             }
         }
         let question = lines[start..<first].filter { !$0.isEmpty }.joined(separator: "\n")
@@ -134,6 +152,14 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
         let footerIdentity = lines[footer...].joined().lowercased().filter { !$0.isWhitespace && $0 != "|" }
         var result = Self(id: PromptDetector.fingerprint(agent.rawValue + context + footerIdentity), question: question, options: options, selected: selected)
         result.numericSubmission = numericSubmission ? true : nil
+        if numericSubmission, let header, lines[header] == "Question 1/1 (1 unanswered)" {
+            if labels.last == "None of the above",
+               descriptions.last?.trimmingCharacters(in: .whitespaces) == "Optionally, add details in notes (tab)" {
+                labels.removeLast(); descriptions.removeLast()
+            }
+            if let decision = AutomaticQuestionDecision.detect(question: question, labels: labels, descriptions: descriptions),
+               decision.kind == .confirmation { result.nativeConfirmationIndex = labels.firstIndex(of: decision.answer) }
+        }
         return result
     }
 }

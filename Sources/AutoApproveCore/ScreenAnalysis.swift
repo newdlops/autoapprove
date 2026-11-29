@@ -10,7 +10,7 @@ struct ScreenAnalysis: Sendable {
     let prompt: ApprovalPrompt?
     let request: PendingScreenRequest?
     let claudeFeedback: String?
-    let modelChoice: TerminalChoiceQuestion?
+    let automaticChoice: TerminalChoiceQuestion?
     let activity: ActivityObservation
     let blockedGoalReason: String?
     let capacityStop: CodexCapacityStop?
@@ -50,11 +50,11 @@ struct ScreenAnalysis: Sendable {
         } else { request = nil }
         self.request = request
         if agent != .shell, prompt == nil, stop == nil, request?.phase == .input,
-           let request, AutomaticQuestionDecision.mentionsModel(request.summary),
+           let request, AutomaticQuestionDecision.mentionsModel(request.summary) || (agent == .codex && raw.contains("Question 1/1")),
            let choice = TerminalChoiceQuestion.detect(raw, agent: agent, prepared: lines, permissionPrompt: prompt, request: request),
-           AutomaticQuestionDecision.currentModelIndex(question: choice.question, options: choice.options) != nil {
-            modelChoice = choice
-        } else { modelChoice = nil }
+           choice.automaticIndex() != nil {
+            automaticChoice = choice
+        } else { automaticChoice = nil }
         fingerprint = activity.phase == .idle ? ActivityDetector.readinessFingerprint(tail: activityTail) : ""
         sourceByteCount = lines.sourceByteCount
     }

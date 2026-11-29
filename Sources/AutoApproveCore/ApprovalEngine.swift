@@ -399,16 +399,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var cachedDuplicateQuestionIDsBySession: [String: Set<String>] = [:]
     private var duplicateQuestionIDsDirty = true
     private var automaticQuestionReplies: [String: AutomaticQuestionReply] = [:]
-    private struct ModelRetentionTask {
+    private struct TerminalChoiceTask {
         let token: UUID
         let questionID: String
         let generation: String
         let revision: UInt64
         let task: Task<Void, Never>
     }
-    private var modelRetentionTasks: [String: ModelRetentionTask] = [:]
-    private var manuallyChangedModelQuestions: [String: String] = [:]
-    private var retainedModelMenus: [String: String] = [:]
+    private var terminalChoiceTasks: [String: TerminalChoiceTask] = [:]
+    private var manuallyChangedTerminalChoices: [String: String] = [:]
+    private var answeredTerminalChoices: [String: String] = [:]
     private var questionAutomationStopped = false
     private struct AutomaticQuestionReply {
         var token: UUID
@@ -1094,9 +1094,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         mouseActivity.stop()
         questionAutomationStopped = true
         for id in Array(automaticQuestionReplies.keys) { cancelAutomaticQuestionReply(id) }
-        for pending in modelRetentionTasks.values { pending.task.cancel() }; modelRetentionTasks.removeAll()
-        manuallyChangedModelQuestions.removeAll()
-        retainedModelMenus.removeAll()
+        for pending in terminalChoiceTasks.values { pending.task.cancel() }; terminalChoiceTasks.removeAll()
+        manuallyChangedTerminalChoices.removeAll()
+        answeredTerminalChoices.removeAll()
         server?.stop(); server = nil
         webService?.stop(); webService = nil
         for pending in remoteInputReplies.values { pending.continuation.resume(throwing: AppError.message("앱이 종료되어 입력 전달 결과를 확인하지 못했습니다.")) }
@@ -2346,6 +2346,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // detection, including a negative result; replies and input checks stay live.
         frame.question = previous?.agent == current.agent && sameSourceText
             ? previous?.frame.question : TerminalChoiceQuestion.detect(raw, agent: current.agent)
+        if textOnly, current.terminal == .terminal, inputIdentity != nil, frame.inputReason == nil,
+           screenAdapters[.terminal]?.backgroundInput != nil, let question = frame.question,
+           question.backgroundSelection(for: question.command(for: question.selected)) != nil, !frame.keys.contains("choice") {
+            frame.keys.append("choice")
+        }
         if var question = frame.question {
             question.reply = savedReply("terminalChoice:\(sessionID):\(question.id)")
             frame.question = question
@@ -2381,9 +2386,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     public func remoteInput(_ object: JSONObject) async throws -> JSONObject {
         if let id=object["sessionID"] as? String {cancelCodexProgressCheck(id)}
-        if let id = object["sessionID"] as? String, let pending = modelRetentionTasks[id] {
-            manuallyChangedModelQuestions[id] = pending.generation + ":" + pending.questionID
-            cancelModelRetention(id)
+        if let id = object["sessionID"] as? String, let pending = terminalChoiceTasks[id] {
+            manuallyChangedTerminalChoices[id] = pending.generation + ":" + pending.questionID
+            cancelTerminalChoice(id)
         }
         return try await remoteInput(object, automaticAuthorization: nil)
     }
@@ -9385,7 +9390,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func replyTerminalQuestion(_ session: AgentSession, object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)? = nil,
-                                       authorizationSource: String = "현재 모델 자동 유지", permission: Bool = false) async throws -> JSONObject {
+                                       authorizationSource: String = "현재 모델 자동 유지", permission: Bool = false, backgroundOnly: Bool = false) async throws -> JSONObject {
         func detect(_ raw: String) -> TerminalChoiceQuestion? {
             permission ? TerminalChoiceQuestion.detectPermission(raw, agent: session.agent) : TerminalChoiceQuestion.detect(raw, agent: session.agent)
         }
@@ -9408,7 +9413,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             remoteTerminalChanges[session.id]?.notify()
         }
         do {
-            let frame = try await remoteTerminal(sessionID: session.id, realtime: true)
+            let frame = try await remoteTerminal(sessionID: session.id, realtime: true, textOnly: backgroundOnly)
             let live = permission ? remoteFrames[session.id].flatMap { detect($0.raw) } : frame.question
             guard frame.revision == revision, let current = live, current.id == questionID,
                   frame.keys.contains("choice"), frame.inputReason == nil else {
@@ -9421,7 +9426,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             attempted = true
             if permission { delegatedPermissionInputs.insert(session.id) }
             defer { delegatedPermissionInputs.remove(session.id) }
-            if let automaticAuthorization { _ = try await remoteInput(input, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource) }
+            if let automaticAuthorization { _ = try await remoteInput(input, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource, backgroundOnly: backgroundOnly) }
             else { _ = try await remoteInput(input) }
             let message = "같은 원본 터미널에서 ‘\(question.options[index])’를 선택했습니다."
             try save(QuestionReply(phase: .queued, answer: question.options[index], message: message, transport: .terminal))
@@ -9902,10 +9907,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         members.formUnion(screens.keys); members.formUnion(screenAnalyses.keys)
         members.formUnion(activityTrackers.keys); members.formUnion(screenObservedAt.keys)
         members.formUnion(capacityStates.keys); members.formUnion(exitRecoveries.keys)
-        members.formUnion(exitRecoveryTasks.keys); members.formUnion(modelRetentionTasks.keys)
+        members.formUnion(exitRecoveryTasks.keys); members.formUnion(terminalChoiceTasks.keys)
         members.formUnion(systemSafetyStates.keys); members.formUnion(systemSafetyTasks.keys)
         members.formUnion(resetApprovalReceipts.keys); members.formUnion(remoteInputUntil.keys)
-        members.formUnion(remoteStreams.keys); members.formUnion(retainedModelMenus.keys)
+        members.formUnion(remoteStreams.keys); members.formUnion(answeredTerminalChoices.keys)
         members.formUnion(remoteScreenReads.keys); members.formUnion(remoteInitialReads.keys)
         members.formUnion(remoteObservedScreens.keys); members.formUnion(remoteFrames.keys)
         members.formUnion(remoteMonitorFrames.keys)
@@ -9935,8 +9940,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 resetApprovalReceipts[member] = ResetApprovalReceipt(dispatchID: dispatchID,
                     generation: state.generation, requestIdentity: state.prompt.requestIdentity)
             } else if !busy.contains(member) { resetApprovalReceipts.removeValue(forKey: member) }
-            if modelRetentionTasks[member] != nil { cancelledTasks += 1 }
-            cancelModelRetention(member)
+            if terminalChoiceTasks[member] != nil { cancelledTasks += 1 }
+            cancelTerminalChoice(member)
             systemSafetyTasks.removeValue(forKey: member)
             // Editing/cancellation and submission receipts are user intent, not
             // disposable automation. Reload their small caches on the next read.
@@ -9949,7 +9954,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             exitRecoveries.removeValue(forKey: member)
             exitLaunchReads.removeValue(forKey: member)?.cancel()
             remoteInputUntil.removeValue(forKey: member)
-            retainedModelMenus.removeValue(forKey: member)
+            answeredTerminalChoices.removeValue(forKey: member)
             // An interrupted safety write cannot become another Escape or paste.
             var safetyReceipt = systemSafetyStates[member].flatMap { $0.notice.phase == .uncertain ? $0 : nil }
             if var state = systemSafetyStates[member],
@@ -9982,8 +9987,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             remoteScreenReads.removeAll(); remoteInitialReads.removeAll()
             capacityStates.removeAll(); exitRecoveries.removeAll(); exitRecoveryTasks.removeAll()
             exitLaunchReads.values.forEach { $0.cancel() }; exitLaunchReads.removeAll()
-            modelRetentionTasks.removeAll(); systemSafetyTasks.removeAll()
-            automaticQuestionReplies.removeAll(); retainedModelMenus.removeAll()
+            terminalChoiceTasks.removeAll(); systemSafetyTasks.removeAll()
+            automaticQuestionReplies.removeAll(); answeredTerminalChoices.removeAll()
             remoteInputUntil.removeAll(); readableQuestionSessions.removeAll()
             unchangedScreenReads.removeAll(); hosts.formUnion(screenConnections.keys)
         }
@@ -10020,7 +10025,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for member in groupIDs(target) {
                 cancelCodexProgressCheck(member);codexProgressTrackers.removeValue(forKey:member)
                 if sessions[member]?.codexProgressRecovery?.phase != .review {sessions[member]?.codexProgressRecovery=nil}
-                cancelModelRetention(member)
+                cancelTerminalChoice(member)
                 cancelCapacityResume(member)
                 capacityStates.removeValue(forKey: member)
                 exitRecoveries[member]?.automaticCancelled = true
@@ -10053,7 +10058,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             codexProgressTrackers.removeAll()
             for id in sessions.keys where sessions[id]?.codexProgressRecovery?.phase != .review {sessions[id]?.codexProgressRecovery=nil}
         }
-        if paused { for id in Array(modelRetentionTasks.keys) { cancelModelRetention(id) } }
+        if paused { for id in Array(terminalChoiceTasks.keys) { cancelTerminalChoice(id) } }
         for id in screens.keys { screens[id]?.scheduledID = nil }
         for id in Array(capacityStates.keys) { capacityStates[id]?.scheduledID = nil }
         try store.set("paused", paused ? "true" : "false")
@@ -11474,9 +11479,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func clearScreen(_ id: String, keepRemote: Bool = false, preserveSummary:Bool = false) {
         groupReadScreens.removeValue(forKey: id)
-        cancelModelRetention(id)
+        cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
-            manuallyChangedModelQuestions.removeValue(forKey: id); retainedModelMenus.removeValue(forKey: id)
+            manuallyChangedTerminalChoices.removeValue(forKey: id); answeredTerminalChoices.removeValue(forKey: id)
         }
         remoteMonitorFrames.removeValue(forKey: id)
         // A failed background monitor clears approval observations, not the
@@ -11653,7 +11658,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[sessionID]?.channel = source
         } else if !session.channel.isScreen { return }
         screenObservedAt[sessionID] = now
-        reconcileModelRetention(sessionID, choice: analysis.modelChoice, generation: generation,
+        reconcileTerminalChoice(sessionID, choice: analysis.automaticChoice, generation: generation,
             resolved: analysis.request == nil && (analysis.activity.phase == .working || analysis.activity.phase == .idle))
         guard let prompt else {
             sessions[sessionID]?.systemCommandRisk = nil
@@ -11774,19 +11779,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func cancelModelRetention(_ id: String) {
-        modelRetentionTasks.removeValue(forKey: id)?.task.cancel()
+    private func cancelTerminalChoice(_ id: String) {
+        terminalChoiceTasks.removeValue(forKey: id)?.task.cancel()
     }
 
-    private func reconcileModelRetention(_ id: String, choice: TerminalChoiceQuestion?, generation: String, resolved: Bool) {
+    private func reconcileTerminalChoice(_ id: String, choice: TerminalChoiceQuestion?, generation: String, resolved: Bool) {
+        // Keep the existing on-disk key so an update cannot replay an answered model menu.
         let savedKey = "retainedModelMenu:" + id
-        if retainedModelMenus[id] == nil { retainedModelMenus[id] = store.value(savedKey) ?? "" }
+        if answeredTerminalChoices[id] == nil { answeredTerminalChoices[id] = store.value(savedKey) ?? "" }
         guard let choice else {
-            cancelModelRetention(id)
+            cancelTerminalChoice(id)
             if resolved {
-                manuallyChangedModelQuestions.removeValue(forKey: id)
-                if retainedModelMenus[id]?.isEmpty == false {
-                    do { try store.set(savedKey, ""); retainedModelMenus[id] = "" } catch {}
+                manuallyChangedTerminalChoices.removeValue(forKey: id)
+                if answeredTerminalChoices[id]?.isEmpty == false {
+                    do { try store.set(savedKey, ""); answeredTerminalChoices[id] = "" } catch {}
                 }
             }
             return
@@ -11795,32 +11801,43 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let menuIdentity = PromptDetector.fingerprint(generation + "\n" + ([choice.question] + choice.options).map {
             $0.precomposedStringWithCanonicalMapping.filter { !$0.isWhitespace }
         }.joined(separator: "\n"))
-        if let previous = manuallyChangedModelQuestions[id], previous != identity { manuallyChangedModelQuestions.removeValue(forKey: id) }
-        if let pending = modelRetentionTasks[id] {
+        if let previous = manuallyChangedTerminalChoices[id], previous != identity { manuallyChangedTerminalChoices.removeValue(forKey: id) }
+        if let pending = terminalChoiceTasks[id] {
             if pending.questionID == choice.id, pending.generation == generation, pending.revision == revision { return }
-            cancelModelRetention(id)
+            cancelTerminalChoice(id)
         }
         let receipt = "terminalChoice:\(id):\(choice.id)"
         guard !remoteInputStopped, !snapshot.paused, effectiveAutomatic(id),
               !hasOSPermissionWait(id),!automationNeedsFreshScreen.contains(id),
-              retainedModelMenus[id] != menuIdentity,
-              manuallyChangedModelQuestions[id] != identity,
-              !userInputHasPriority(id), !automaticInputBusy(id),
+              answeredTerminalChoices[id] != menuIdentity,
+              manuallyChangedTerminalChoices[id] != identity,
+              !automaticInputBusy(id),
               let session = sessions[id], session.phase != .ended, session.channel.isScreen,
               remoteInputReason(session) == nil,
               savedReply(receipt) == nil || savedReply(receipt)?.canRetry == true,
-              let index = AutomaticQuestionDecision.currentModelIndex(question: choice.question, options: choice.options) else { return }
+              let index = choice.automaticIndex(), SystemCommandRisk.detect(([choice.question] + choice.options).joined(separator: "\n"), cwd: session.cwd)?.blocksAutomatically != true else { return }
+        let background = session.terminal == .terminal && choice.backgroundSelection(for: choice.command(for: index)) != nil
+            && screenAdapters[.terminal]?.backgroundInput != nil
+        let source = choice.numericSubmission == true ? "터미널 질문 자동 응답" : "현재 모델 자동 유지"
         let token = UUID(), scheduledRevision = revision, delay = confirmationDelay
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { if self.modelRetentionTasks[id]?.token == token { self.modelRetentionTasks.removeValue(forKey: id) } }
+            var retry = false
+            defer {
+                if self.terminalChoiceTasks[id]?.token == token {
+                    self.terminalChoiceTasks.removeValue(forKey: id)
+                    if retry && !Task.isCancelled {
+                        self.reconcileTerminalChoice(id, choice: choice, generation: generation, resolved: false)
+                    }
+                }
+            }
             var reserved = false
             do {
                 try await Task.sleep(for: .seconds(delay))
                 @MainActor func authorize() throws {
                     guard !Task.isCancelled, !self.hasOSPermissionWait(id),!self.remoteInputStopped, !self.snapshot.paused,
                           self.revision == scheduledRevision, self.effectiveAutomatic(id),
-                          self.modelRetentionTasks[id]?.token == token,
+                          self.terminalChoiceTasks[id]?.token == token,
                           self.remoteObservedScreens[id]?.generation == generation,
                           let current = self.sessions[id], current.phase != .ended,
                           current.pid == session.pid, current.started == session.started, current.tty == session.tty,
@@ -11828,30 +11845,38 @@ private struct ScreenAnalysisStorageKey: Hashable {
                           current.bridgeID == session.bridgeID, current.terminalID == session.terminalID else { throw CancellationError() }
                 }
                 try authorize()
-                guard !self.userInputHasPriority(id), !self.automaticInputBusy(id) else { return }
-                let frame = try await self.remoteTerminal(sessionID: id, realtime: true)
+                while await self.userInputHasPriority(id, backgroundOnly: background) {
+                    try authorize()
+                    try await Task.sleep(for: .seconds(1))
+                }
+                guard !self.automaticInputBusy(id) else { retry = true; return }
+                let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: background)
                 try authorize()
                 guard let current = frame.question, current.id == choice.id, frame.inputReason == nil,
                       current.options.indices.contains(index), current.options[index] == choice.options[index],
-                      AutomaticQuestionDecision.currentModelIndex(question: current.question, options: current.options) == index else { return }
+                      current.automaticIndex() == index else { return }
                 // Persist before dispatch. Scrollback changes or an app restart
                 // cannot replay an uncertain answer to this same model menu.
-                try self.store.set(savedKey, menuIdentity); self.retainedModelMenus[id] = menuIdentity; reserved = true
+                try self.store.set(savedKey, menuIdentity); self.answeredTerminalChoices[id] = menuIdentity; reserved = true
                 _ = try await self.replyTerminalQuestion(session, object: ["questionID": choice.id, "revision": frame.revision, "choice": index],
-                    automaticAuthorization: authorize)
+                    automaticAuthorization: authorize, authorizationSource: source, backgroundOnly: background)
             } catch {
+                let failure = error as? RemoteHTTPError
+                retry = (error is AutomationIPC.InputNotStarted) ||
+                    (!reserved && (error as? AutomationIPC.Failure == .busy || error as? AutomationIPC.Failure == .timeout || failure?.status == 503)) ||
+                    (failure?.diagnostics?["delivery"] == "not_started" && (failure?.diagnostics?["retryable"] == "true" || failure?.diagnostics?["reason"] == "terminal_focus"))
                 if reserved, (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started",
-                   self.retainedModelMenus[id] == menuIdentity,
-                   self.modelRetentionTasks[id] == nil || self.modelRetentionTasks[id]?.token == token {
-                    do { try self.store.set(savedKey, ""); self.retainedModelMenus[id] = "" } catch {}
+                   self.answeredTerminalChoices[id] == menuIdentity,
+                   self.terminalChoiceTasks[id] == nil || self.terminalChoiceTasks[id]?.token == token {
+                    do { try self.store.set(savedKey, ""); self.answeredTerminalChoices[id] = "" } catch {}
                 }
                 if !Task.isCancelled, !self.snapshot.paused, self.sessions[id]?.phase != .ended {
-                    let detail = "현재 모델 유지 입력을 완료하지 못했습니다. " + String(error.localizedDescription.prefix(1000))
+                    let detail = source + " 입력을 완료하지 못했습니다. " + String(error.localizedDescription.prefix(1000))
                     if self.sessions[id]?.activityDetail != detail { self.sessions[id]?.activityDetail = detail; self.publish() }
                 }
             }
         }
-        modelRetentionTasks[id] = ModelRetentionTask(token: token, questionID: choice.id, generation: generation, revision: revision, task: task)
+        terminalChoiceTasks[id] = TerminalChoiceTask(token: token, questionID: choice.id, generation: generation, revision: revision, task: task)
     }
 
     private func saveSystemSafety(_ id: String, _ state: SystemSafetyState) throws {
@@ -14707,7 +14732,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             automationRuntime.reset(id)
             screens[id]?.scheduledID = nil
             cancelCodexProgressCheck(id); codexProgressTrackers.removeValue(forKey: id)
-            cancelModelRetention(id); cancelCapacityResume(id)
+            cancelTerminalChoice(id); cancelCapacityResume(id)
             for question in sessions[id]?.questions ?? [] { cancelAutomaticQuestionReply(question.id) }
         }
         publish()

@@ -30,7 +30,7 @@ public struct AutomaticQuestionDecision {
     /// Typed queues and validated hook input share the same decision rules.
     /// Every model rule first requires mentionsModel, so a negative result
     /// skips all three model paths without repeating the same string searches.
-    private static func detect(question title: String, labels: [String], descriptions: [String]) -> Self? {
+    static func detect(question title: String, labels: [String], descriptions: [String]) -> Self? {
         if mentionsModel(title) {
             if let index = currentModelIndex(question: title, options: labels, descriptions: descriptions) {
                 return Self(question: title, answer: labels[index], kind: .keepCurrentModel)

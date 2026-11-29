@@ -771,6 +771,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Background Codex: slow title metadata preserves observed permission",tests.testMonitorKeepsContentsWhenOptionalTerminalTitleTimesOut),
             ("Background Codex: a sibling timeout keeps verified command, MCP and question frames", tests.testBackgroundMonitorDeliversCompleteFramesBeforeSiblingTimeout),
             ("Background Codex: a late script cannot write after a proven pre-input timeout", tests.testTerminalTimeoutRetriesOnlyBeforeDispatch),
+            ("Background Codex: screen-only Yes/No is answered once while a different tab receives typing", tests.testBackgroundScreenOnlyConfirmation),
             ("Background Codex: the requested answer submits once without focus", tests.testBackgroundBinaryChoiceSubmitsOnlyRequestedAnswer),
             ("Approval recovery: exact Terminal tab works without frontmost app or focus", tests.testApprovalTargetsTabWithoutFrontmostAppOrKeyboardFocus),
             ("Approval recovery: typing in a sibling Terminal tab holds only its own approval", tests.testBackgroundApprovalWhileTypingInAnotherTerminalTab),

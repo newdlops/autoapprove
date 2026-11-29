@@ -288,6 +288,25 @@ enum AutomationScript {
         }
         """
 
+    // One Apple event reads device addresses without opening each unrelated tab.
+    // Resolve the object only after a match and verify its TTY again at dispatch.
+    static let indexedTerminalTabs = """
+    function indexedTerminalTabs(tty) {
+      if (!app.windows.tabs || typeof app.windows.tabs.tty !== 'function') return null;
+      let rows;
+      try { rows = app.windows.tabs.tty(); } catch (error) {
+        if ([-1700,-1708].includes(Number(error.errorNumber || error.number))) return null;
+        throw error;
+      }
+      if (!Array.isArray(rows) || rows.some(group => group !== null && !Array.isArray(group))) return null;
+      const found = [];
+      rows.forEach((group,wi) => (group || []).forEach((device,ti) => {
+        if (device === tty) found.push(app.windows[wi].tabs[ti]);
+      }));
+      return found;
+    }
+    """
+
     static let terminalSelectionGuard = """
     function preservesSelection(tty) {
       if (!app.frontmost()) return true;
@@ -740,6 +759,7 @@ public enum TerminalAdapter {
         (() => {
         const app = Application('com.apple.Terminal'); const target = \(data);
         \(AutomationScript.terminalTypingGuard)
+        \(AutomationScript.indexedTerminalTabs)
         function normalize(text) { return String(text).normalize('NFC').replace(/\\r\\n?/g, '\\n'); }
         function activeDialog(text) {
           const lines = normalize(text).split('\\n');
@@ -769,6 +789,8 @@ public enum TerminalAdapter {
           return 'sent';
         }
         if (!app.running()) return 'missingTarget';
+        const indexed = indexedTerminalTabs(target.tty);
+        if (indexed !== null) return indexed.length === 1 ? approveTab(indexed[0]) : 'missingTarget';
         if (target.agent === 'codex' && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
           let groups;
           try { groups = app.windows.tabs.whose({tty:target.tty})(); } catch (error) {

@@ -1,5 +1,6 @@
 import Foundation
 import AutoApproveCore
+import TerminalInputSupport
 
 private let choiceMenu = "어떤 화면을 테스트할까요?\n\n› 1. 휴대폰 세로 화면\n  2. 데스크톱 화면\n  3. 두 화면 모두\n\nPress enter to confirm or esc to cancel"
 private let codexInputMenu = "Question 1/2 (2 unanswered)\n\n어떤 화면을 점검할까요?\n\n› 1. 휴대폰 화면\n     휴대폰의 세로 화면을 확인합니다.\n  2. 데스크톱 화면\n     넓은 화면을 확인합니다.\n  3. None of the above\n     Optionally, add details in notes (tab)\n\ntab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt"
@@ -33,6 +34,45 @@ private final class ChoiceProbe: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testBackgroundScreenOnlyConfirmation() async throws {
+        let identity = TTYInputIdentity(pid: 42, processGroup: 42, uid: getuid(), effectiveUID: geteuid(),
+            device: 42, startSeconds: 1700000000, startMicroseconds: 1)
+        let record = ProcessDiscovery.parse("42 1 ttys099 42 42 " + identity.processStart + " codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+            tty: "/dev/ttys099", cwd: "/tmp", terminal: .terminal)
+        session.channel = .terminalScreen
+        let probe = ChoiceProbe()
+        let raw = "Question 1/1 (1 unanswered)\nShow the test result?\n  1. Yes\n     Display the result.\n› 2. No\n     Skip this time.\n  3. None of the above\n     Optionally, add details in notes (tab)\n\ntab to add notes | enter to submit answer | esc to interrupt"
+        probe.screen = raw
+        var adapter = ScreenHostAdapter(screens: { _ in .init(screens: [.init(tty: "/dev/ttys099", contents: probe.screen)]) },
+            approve: { _,_,_ in throw AppError.message("Question entered the permission path") },
+            reveal: { _ in throw AppError.message("Unexpected focus change") },
+            input: { _,_,_,_ in throw AppError.message("Background question entered the foreground path") })
+        adapter.backgroundInput = { target, expected, _, input in
+            guard target.tty == "/dev/ttys099", expected == probe.screen else { return .screenChanged }
+            return try probe.write(input)
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [record] }, screenAdapters: [.terminal:adapter], terminalInputAvailable: { false },
+            terminalInputIdentity: { _ in identity }, nativeKeyboardActivity: .init(idleSeconds: { 0 }, frontmostBundle: { "com.apple.Terminal" }, inputTargetTTY: { _ in "/dev/other" }))
+        defer { engine.stop(); try? FileManager.default.removeItem(at:root) }
+        engine.automaticConfirmationDelay = 0.05
+        engine.updateDiscovery([session], records:[record])
+        try engine.setAutomatic(session.id, enabled:true)
+        await engine.connectScreenHost(.terminal)
+        let until = Date().addingTimeInterval(4)
+        while probe.sent.isEmpty && Date() < until { try await Task.sleep(for:.milliseconds(60)) }
+        try expectEqual(probe.sent.map(\.text), ["digit:1"], "The blocking native question must submit its one-time answer without a queue item")
+        await engine.refreshScreenHost(.terminal)
+        try await Task.sleep(for:.milliseconds(150))
+        try expectEqual(probe.sent.count, 1)
+        for other in [raw.replacingOccurrences(of:"1/1 (1 unanswered)",with:"1/2 (2 unanswered)"),
+                      raw.replacingOccurrences(of:"1. Yes",with:"1. Use staging"),
+                      raw.replacingOccurrences(of:"Show the test result?",with:"Which model should we use?")] {
+            try expectNil(TerminalChoiceQuestion.detect(other, agent: .codex)?.automaticIndex())
+        }
+    }
+
     func testClaudeFeedbackDismissalAndClippedPermissionFrames() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
