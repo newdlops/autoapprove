@@ -1404,7 +1404,13 @@ function renderSessionSafety() {
     article.dataset.warningKey = warningKey(selectedItem,source,'safety');
     text(article.querySelector('.safety-status'),systemSafetyStatus(source,node));
     text(article.querySelector('.safety-request'),notice.request);
-    text(article.querySelector('.safety-alternative'),notice.risk?.kind === 'fileDeletion' ? '기존 파일을 보존하고 새 경로나 새 파일로 작업을 계속합니다.' : '원래 터미널에서 사용자의 결정을 기다립니다.');
+    let guidance = '원래 터미널에서 사용자의 결정을 기다립니다.';
+    if (notice.risk?.disposition === 'block') {
+      const target = typeof notice.risk.target === 'string' ? Array.from(notice.risk.target.replace(/[\r\n\u2028\u2029]/gu,' ')) : [];
+      const path = target.length > 120 ? target.slice(0,119).join('') + '…' : target.join('');
+      guidance = '차단은 이번 삭제 요청에만 적용됩니다.' + (path ? ` 삭제 대상은 「${path}」입니다.` : '');
+    }
+    text(article.querySelector('.safety-alternative'),guidance);
   }
 }
 function interruptionStatus(session) {

@@ -39,13 +39,13 @@ try {
  await capture('mobile-claude-original-approval');await page.locator('#close-interaction').click();await leaveDetail();
  await page.locator('#machines').getByRole('button',{name:/자동 승인 재개$/}).click();
  let denial;for(let i=0;i<50&&!denial;i++){try{denial=JSON.parse(await optional('claude-response.json'));}catch{}if(!denial)await new Promise(r=>setTimeout(r,50));}
- assert.equal(denial.hookSpecificOutput.decision.behavior,'deny');assert.equal(denial.hookSpecificOutput.decision.interrupt,false);assert.match(denial.hookSpecificOutput.decision.message,/계속 진행/);
+ assert.equal(denial.hookSpecificOutput.decision.behavior,'deny');assert.equal(denial.hookSpecificOutput.decision.interrupt,false);assert.match(denial.hookSpecificOutput.decision.message,/이 요청 한 건만/);assert.ok(denial.hookSpecificOutput.decision.message.includes('/System/Library/fixture-report.plist'));
  checks.push('Pausing returns the Claude approval to its terminal. Resuming denies a fresh deletion request and preserves the conversation');
  await page.locator('#session-list button').filter({hasText:'Codex'}).click();
  await page.waitForFunction(()=>selectedItem?.session.systemSafety?.phase==='guided');
  const sent=(await optional('inputs.jsonl')).trim().split('\n').map(JSON.parse);
  assert.deepEqual(sent.map(value=>value.kind),['escape','characters','enter','enter']);assert.ok(sent.every(value=>value.pid===41&&value.tty==='/dev/ttys980'));
- assert.match(sent[1].text,/기존 파일과 디렉터리를 보존/);assert.equal(await optional('approvals.txt'),'');
+ assert.match(sent[1].text,/이 요청 한 건만/);assert.equal(await optional('approvals.txt'),'');
  checks.push('Codex original screen receives Escape, one guidance message and Enter-only newline recovery; no approval is sent');
  for(const [name,width,height] of [['mobile',390,844],['tablet',768,1024],['desktop',1440,900]]){await page.setViewportSize({width,height});await capture(name+'-guided');}
  await page.emulateMedia({colorScheme:'dark'});await page.setViewportSize({width:390,height:844});await capture('mobile-dark-guided');

@@ -60,7 +60,7 @@ extension ApprovalTests {
         func question(_ id: String) -> QueuedQuestion {
             QueuedQuestion(id: id, threadID: "fixture", title: "\(id) e\u{301} 질문?", options: ["첫 번째", "둘째 🤖"])
         }
-        let risk = SystemCommandRisk.detect("launchctl bootstrap gui/501 /fixture/test.plist")!
+        let risk = SystemCommandRisk.detect("rm /System/Library/fixture")!
         func approval(_ id: String, automatic: Bool = false, sending: Bool = false, unsafe: Bool = false) throws -> ClaudeApproval {
             var input: JSONObject = ["id": id, "summary": "\(id) 승인", "answer": "Yes", "isQuestion": false,
                 "sending": sending, "expiresAt": 1000]
@@ -120,6 +120,53 @@ extension ApprovalTests {
         reserved.pendingInTerminal = true
         try check(reserved, keys: [])
         try check(reserved, paused: true, keys: ["bridge:automatic"])
+    }
+
+    func testDeletionHoldAndBlockShowOneAttentionRequest() throws {
+        let target = "/Users/example/work/" + String(repeating: "프로젝트/검토 자료/", count: 8) + ".git"
+        // Exercise the projection independently of the path classifier.
+        let descriptor: JSONObject = ["rule": "delete.workdir", "target": target, "unresolved": false,
+            "kind": "fileDeletion", "disposition": "hold", "evidence": "fixture"]
+        let held = try JSONDecoder().decode(SystemCommandRisk.self, from: JSONSerialization.data(withJSONObject: descriptor))
+        guard let blocked = SystemCommandRisk.detect("rm /System/Library/fixture") else {
+            throw AppError.message("Missing protected path fixture")
+        }
+        let summary = "작업 폴더 삭제 요청"
+        for agent in [AgentKind.codex, .claude] {
+            for automatic in [false, true] {
+                for risk in [held, blocked] {
+                    var session = AgentSession(id: "fixture", agent: agent, pid: 42, started: "fixture",
+                        tty: "/dev/fixture", cwd: "/Users/example/work", terminal: .terminal)
+                    session.phase = .approval
+                    session.automatic = automatic
+                    if agent == .claude {
+                        var data: JSONObject = ["id": "pending", "summary": summary, "answer": "Yes",
+                            "isQuestion": false, "sending": false, "expiresAt": 1000,
+                            "systemCommandRisk": try JSONSerialization.jsonObject(with: JSONEncoder().encode(risk))]
+                        if automatic { data["automaticAt"] = 900 }
+                        session.claudeApprovals = [try JSONDecoder().decode(ClaudeApproval.self, from: JSONSerialization.data(withJSONObject: data))]
+                    } else {
+                        session.pendingSummary = summary
+                        session.pendingRequestID = "pending"
+                        session.systemCommandRisk = risk
+                    }
+                    if risk.disposition == .block {
+                        session.systemSafety = SystemSafetyNotice(id: "warning", risk: risk, request: summary)
+                    }
+                    let requests = AttentionRequest.candidates(session, paused: false)
+                    try expectEqual(requests.count, 1)
+                    try expectEqual(AttentionRequest.count(session, paused: false), 1)
+                    try expect(AttentionRequest.needsAttention(session, paused: false))
+                    if risk.disposition == .hold {
+                        try expectEqual(requests.first?.kind, .question)
+                        try expectEqual(requests.first?.summary, held.title + " · " + target + " · " + summary)
+                    } else {
+                        try expectEqual(requests.first?.kind, .systemChange)
+                        try expectEqual(requests.first?.sourceKey, "systemSafety:warning")
+                    }
+                }
+            }
+        }
     }
 
     func testAttentionNotificationDeadlinesAvoidPollingAndPreserveElapsedDelay() throws {

@@ -150,13 +150,14 @@ public struct AttentionRequest: Equatable, Identifiable {
         if let approvals = session.claudeApprovals, !approvals.isEmpty {
             // A live five-second countdown needs no manual attention. Keep the request
             // visible in the detail view, but share this rule across banners and badges.
-            for approval in approvals where approval.systemCommandRisk == nil && !approval.sending && (!automatic || approval.automaticAt == nil) {
-                collector.append(key: "bridge:" + approval.id, summary: approval.summary,
+            for approval in approvals where approval.systemCommandRisk?.blocksAutomatically != true && !approval.sending &&
+                (approval.systemCommandRisk != nil || !automatic || approval.automaticAt == nil) {
+                collector.append(key: "bridge:" + approval.id, summary: heldSummary(approval.summary, risk: approval.systemCommandRisk),
                     sourceSessionID: session.id, sourceKey: "bridge:" + approval.id, kind: .question, prefix: prefix)
                 if collector.finished { return }
             }
-        } else if session.systemCommandRisk == nil, let summary = session.pendingSummary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           phase == .input || (phase == .approval && (session.pendingInTerminal || !session.automatic || paused)) {
+        } else if session.systemCommandRisk?.blocksAutomatically != true, let summary = session.pendingSummary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           phase == .input || (phase == .approval && (session.systemCommandRisk != nil || session.pendingInTerminal || !session.automatic || paused)) {
             // Canonical text is needed only for queued-title comparison or a
             // missing request ID. Count-only projections never materialize keys.
             let comparesQueuedTitles = phase == .input && !session.questions.isEmpty
@@ -169,7 +170,7 @@ public struct AttentionRequest: Equatable, Identifiable {
             }
             if !alreadyQueued {
                 let key = session.pendingRequestID ?? normalized
-                collector.append(key: key, summary: summary, sourceSessionID: session.id, sourceKey: key, kind: .question, prefix: prefix)
+                collector.append(key: key, summary: heldSummary(summary, risk: session.systemCommandRisk), sourceSessionID: session.id, sourceKey: key, kind: .question, prefix: prefix)
                 if collector.finished { return }
             }
         }
@@ -178,6 +179,11 @@ public struct AttentionRequest: Equatable, Identifiable {
             collectCandidates(child, paused: paused, prefix: childPrefix, into: &collector)
             if collector.finished { return }
         }
+    }
+
+    private static func heldSummary(_ summary: String, risk: SystemCommandRisk?) -> String {
+        guard let risk else { return summary }
+        return [risk.title, risk.target, summary].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Old child notifications may open their verified live main, never a similar project or TTY.

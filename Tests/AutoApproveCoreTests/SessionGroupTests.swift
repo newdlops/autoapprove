@@ -1211,6 +1211,50 @@ extension ApprovalTests {
         try await checkWorkerPermissionDelivery(parentAgent: .claude)
     }
 
+    func testDeletionReviewBindsOneDecisionToOriginalRequest() throws {
+        func risk(_ rule: String, unresolved: Bool = false) throws -> SystemCommandRisk {
+            try JSONDecoder().decode(SystemCommandRisk.self, from: JSONSerialization.data(withJSONObject: [
+                "rule": rule, "target": "/fixture/project/nested", "unresolved": unresolved
+            ]))
+        }
+        let raw = "Bash command\nrm -rf /fixture/project/nested\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don’t ask again\n  3. No\nEsc to cancel"
+        var terminal = try unwrapGroup(TerminalChoiceQuestion.detectPermission(raw, agent: .claude))
+        let initial = ["Yes", "No", "Allow", "Allow for this session", "Always allow",
+                       "Yes" + String(repeating: " ", count: 220) + "always allow"]
+        terminal.options = initial
+        let hold = try risk("delete.repository")
+        let review = try unwrapGroup(GroupDeletionReview(hookID: "first", terminal: terminal, risk: hold))
+        let current = GroupWorkerQuestion(terminal: terminal, permission: true, deletionReview: review)
+        try expectEqual(Array(current.options.suffix(4)), Array(repeating: "이번 요청에서 선택할 수 없음", count: 4))
+        let next = try unwrapGroup(GroupDeletionReview(hookID: "next", terminal: terminal, risk: hold))
+        let replacement = GroupWorkerQuestion(terminal: terminal, permission: true, deletionReview: next)
+        try expect(current.id != replacement.id && current.text.contains("[삭제 판단 요청]") &&
+                   current.text.contains("delete.repository") && current.text.contains("상위 모델"))
+        let question = try JSONDecoder().decode(GroupWorkerQuestion.self, from: JSONEncoder().encode(current))
+        func basis(_ value: String?, _ index: Int, id: String?) throws -> String? {
+            var object = JSONObject()
+            object["basis"] = value
+            object["questionID"] = id
+            return try GroupDeletionReview.basis(object, for: question, choice: index)
+        }
+        try expectEqual(try basis("self", 0, id: question.id), "self")
+        try expectEqual(try basis("escalated", 1, id: question.id), "escalated")
+        for (value, index, id) in [(nil as String?, 0, question.id as String?), ("maybe", 1, question.id),
+                                   ("self", 0, nil), ("self", 0, replacement.id)] +
+            (2..<initial.count).map({ ("self", $0, question.id) }) {
+            do {
+                _ = try basis(value, index, id: id)
+                throw AppError.message("Accepted a stale, broad or unaccounted deletion decision")
+            } catch is RemoteHTTPError {}
+        }
+        for rule in ["delete.os-path", "delete.disk-erase", "delete.stdin-targets", "delete.unresolved",
+                     "delete.screen-incomplete", "write.system-file", "security.access", "privilege.admin"] {
+            try expect(GroupDeletionReview(hookID: "first", terminal: terminal, risk: try risk(rule)) == nil)
+        }
+        try expect(GroupDeletionReview(hookID: "first", terminal: terminal, risk: try risk("delete.workdir", unresolved: true)) == nil)
+        try expectEqual(try GroupDeletionReview.basis([:], for: GroupWorkerQuestion(terminal: terminal, permission: true), choice: 0), nil)
+    }
+
     @MainActor func testAmbiguousCodexExecutionReportsLocalApprovalRoute() async throws {
         let paths = AppPaths(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: paths.directory) }

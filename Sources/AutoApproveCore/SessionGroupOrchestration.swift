@@ -69,6 +69,8 @@ public struct GroupWorkerQuestion: Codable, Equatable {
     /// A permission prompt the user delegated to the parent: its choice counts as the user's approval.
     public var permission: Bool?
     private var optionsFingerprint: String?
+    var deletionReview: GroupDeletionReview?
+    var terminalID: String { deletionReview?.terminalID ?? id }
 
     public init(id: String, text: String, options: [String], seenAt: Date = Date(), permission: Bool = false) {
         self.id = id; self.text = String(text.prefix(1200)); self.options = Array(options.prefix(9).map { String($0.prefix(200)) }); self.seenAt = seenAt
@@ -77,8 +79,26 @@ public struct GroupWorkerQuestion: Codable, Equatable {
     }
     public var isPermission: Bool { permission == true }
 
+    package init(terminal: TerminalChoiceQuestion, permission: Bool, deletionReview: GroupDeletionReview? = nil) {
+        let id = deletionReview.map { "deletion-" + PromptDetector.fingerprint(terminal.id + ":" + $0.hookID) } ?? terminal.id
+        self.init(id: id, text: deletionReview?.heading ?? terminal.question, options: terminal.options, permission: permission)
+        self.deletionReview = deletionReview
+        if let deletionReview {
+            // Keep the native index and full fingerprint. Persistent scope labels can contain arbitrary path text.
+            for index in options.indices where !deletionReview.choices.contains(index) {
+                options[index] = "이번 요청에서 선택할 수 없음"
+            }
+        }
+    }
+
+    func matches(_ pending: GroupWorkerQuestion) -> Bool {
+        guard id == pending.id, deletionReview == pending.deletionReview else { return false }
+        if let optionsFingerprint { return optionsFingerprint == pending.optionsFingerprint }
+        return options == pending.options
+    }
+
     func matches(_ live: TerminalChoiceQuestion) -> Bool {
-        guard live.id == id else { return false }
+        guard live.id == terminalID else { return false }
         if let optionsFingerprint { return optionsFingerprint == Self.fingerprint(live.options) }
         return options == live.options
     }

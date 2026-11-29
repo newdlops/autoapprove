@@ -183,6 +183,17 @@ public final class AuditStore {
         committed = true
         return changed
     }
+    /// The one-time deletion decision and the receipt for its terminal input survive a restart together.
+    func saveGroupDeletionReply(key: String, receipt: String, audit: AuditEvent) throws -> Bool {
+        try execute("BEGIN IMMEDIATE")
+        var committed = false
+        defer { if !committed { try? execute("ROLLBACK") } }
+        try set(key, receipt)
+        let inserted = try writeEvent(audit, insertOnly: true)
+        try execute("COMMIT")
+        committed = true
+        return inserted
+    }
     @discardableResult func writeEvent(_ event: AuditEvent, insertOnly: Bool) throws -> Bool {
         let data = try JSONEncoder().encode(event)
         var statement: OpaquePointer?

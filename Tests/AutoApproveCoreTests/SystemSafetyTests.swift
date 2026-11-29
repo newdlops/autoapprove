@@ -217,6 +217,10 @@ extension ApprovalTests {
 
     func testSystemSafetyComposerOwnershipAndSubmission() throws {
         let risk = SystemCommandRisk.detect("rm /System/Library/fixture-file")!, text = risk.guidance
+        try expect(text.contains("/System/Library/fixture-file") && text.contains("이 요청 한 건만"))
+        try expect(text.rangeOfCharacter(from: .newlines) == nil)
+        let tricky = SystemCommandRisk.detect(tool: "Delete", input: ["file_path": "/System/fixture; echo(hello)"])!
+        try expect(!tricky.guidance.contains("; echo(") && tricky.guidance.contains("fixture%3B%20echo%28hello%29"))
         for agent in [AgentKind.codex, .claude] {
             let before = safetyReady(agent), composer = SystemSafetyComposer.capture(before, agent: agent, text: text)!
             let draft = safetyReady(agent, body: text)
@@ -242,7 +246,7 @@ extension ApprovalTests {
             let request = safetyHook(now, event: event), result = try engine.handleClaudeHook(request, at: now)
             let response = (result["autoapproveBridge"] as! JSONObject)["response"] as! JSONObject
             let output = response["hookSpecificOutput"] as! JSONObject
-            if event == "PreToolUse" { try expectEqual(output["permissionDecision"] as? String, "deny"); try expect((output["permissionDecisionReason"] as! String).contains("계속 진행")) }
+            if event == "PreToolUse" { try expectEqual(output["permissionDecision"] as? String, "deny"); try expect((output["permissionDecisionReason"] as! String).contains("이 요청 한 건만")) }
             else { let decision = output["decision"] as! JSONObject; try expectEqual(decision["behavior"] as? String, "deny"); try expectEqual(decision["interrupt"] as? Bool, false) }
             try expectEqual(engine.snapshot.sessions.first { $0.id == safetyClaude.key }?.systemSafety?.phase, .submitting)
             try engine.acknowledgeClaudeHook(request, at: now)
@@ -256,7 +260,7 @@ extension ApprovalTests {
             let next = ((try engine.handleClaudeHook(permission, at: now))["autoapproveBridge"] as! JSONObject)["response"] as! JSONObject
             try expectEqual(((next["hookSpecificOutput"] as! JSONObject)["decision"] as! JSONObject)["behavior"] as? String, "deny")
         }
-        try expect(engine.snapshot.events.filter { $0.guardDecision == nil }.allSatisfy { $0.outcome.hasPrefix("시스템 변경 거절") && $0.answer?.contains("기존 파일") == true })
+        try expect(engine.snapshot.events.filter { $0.guardDecision == nil }.allSatisfy { $0.outcome.hasPrefix("시스템 변경 거절") && $0.answer?.contains("이 요청 한 건만") == true })
         engine.stop()
     }
 

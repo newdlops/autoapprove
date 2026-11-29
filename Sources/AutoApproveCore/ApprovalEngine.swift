@@ -350,6 +350,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var groupReadScreens: [String: GroupStatusScreen] = [:]
     private var groupConnectionObservation: (at: Date, sessions: [SessionGroupLiveSession])?
     /// Sessions whose next choice input is a parent's delegated permission answer.
+    private var groupDeletionHooks: [String: GroupDeletionHook] = [:]
+    private var groupHookRisk: [String: SystemCommandRisk] = [:]
     private var delegatedPermissionInputs: Set<String> = []
     private var groupQuestionSeen: [UUID: (id: String, since: Date)] = [:]
     /// How long a worker must stay on the same choice question before its parent is asked.
@@ -4508,7 +4510,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         route["taskID"] = task?.id.uuidString
         if let frame { route["observedAt"] = ISO8601DateFormatter().string(from: frame.observedAt) }
         guard !snapshot.paused, !remoteInputStopped else { return local("자동화가 일시정지되어 있습니다.") }
-        if let risk = session.systemCommandRisk { return local(risk.detail) }
+        if let risk = session.systemCommandRisk, !risk.allowsGroupDeletionReview { return local(risk.detail) }
         guard !hasOSPermissionWait(session.id), systemSafetyStates[session.id]?.notice.isPending != true else {
             return local("시스템 권한 요청은 Mac에서 직접 확인해주세요.")
         }
@@ -4517,12 +4519,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return local("이 승인 요청에 연결된 진행 중인 그룹 배정을 확인할 수 없습니다.")
         }
         guard let frame, frame.observedAt >= task.sentAt else { return local("현재 승인창의 내용을 확인할 수 없습니다. 원본 터미널에서 확인해주세요.") }
-        guard let choice = delegablePermission(session, screen: frame.raw) else {
+        guard let choice = delegablePermission(session, task: task, screen: frame.raw) else {
+            if let risk = session.systemCommandRisk { return local(risk.detail) }
             return local("현재 화면에서 이전 출력과 승인 본문·선택지의 경계를 검증할 수 없습니다. 원본 터미널에서 확인해주세요.")
         }
         route["requestID"] = choice.id
         route["questionID"] = choice.id
-        if let receipt = savedReply("terminalChoice:\(session.id):\(choice.id)"), !receipt.canRetry {
+        if let receipt = savedReply("terminalChoice:\(session.id):\(choice.terminalID)"), !receipt.canRetry {
             route["state"] = "responseRecorded"
             route["reason"] = receipt.message
         } else if let question = task.question, question.isPermission, question.matches(choice), let source = task.questionSource,
@@ -5421,7 +5424,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   let question = assignment.question, question.isPermission,
                   message.sourceKey == "question:" + assignment.id.uuidString + ":" + question.id,
                   let worker = sessions[assignment.workerSessionID], worker.phase == .approval,
-                  let pending = delegablePermission(worker), question.matches(pending) else { return false }
+                  let pending = delegablePermission(worker, task: assignment), question.matches(pending) else { return false }
             return true
         }
         guard try valid(), groupMessageMayInterrupt(live), !(await userInputHasPriority(live.id, backgroundOnly:true)) else { return }
@@ -6686,16 +6689,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func reportManualGroupPermission(_ session: AgentSession, screen: String) {
         guard !remoteInputStopped, !snapshot.paused, session.channel.isScreen,
-              !effectiveAutomatic(session.id) || screens[session.id]?.isCurrent != true,
+              !effectiveAutomatic(session.id) || screens[session.id]?.isCurrent != true || groupDeletionHooks[session.id] != nil,
               let cached = groupOrchestrationCache else { return }
         let assignments = cached.assignments.filter {
             $0.workerSessionID == session.id && $0.status == .working && $0.isDelivered &&
                 $0.sentAt <= (remoteObservedScreens[session.id]?.observedAt ?? .distantPast) && !groupClearActive($0.groupID)
         }
-        guard !assignments.isEmpty, let permission = delegablePermission(session, screen: screen),
-              savedReply("terminalChoice:\(session.id):\(permission.id)") == nil else { return }
-        let question = GroupWorkerQuestion(id: permission.id, text: permission.question, options: permission.options, permission: true)
-        let changed = recordGroupQuestions(assignments.map { ($0.id, question) }, clearing: [])
+        let pending: [(UUID, GroupWorkerQuestion)] = assignments.compactMap { task in
+            guard let question = delegablePermission(session, task: task, screen: screen),
+                  savedReply("terminalChoice:\(session.id):\(question.terminalID)") == nil else { return nil }
+            return (task.id, question)
+        }
+        let changed = recordGroupQuestions(pending, clearing: [])
         enqueueGroupReports(reports: [], questions: changed)
     }
 
@@ -6716,16 +6721,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   current.pendingRequestID == worker.pendingRequestID else { continue }
             let permission = worker.phase == .approval
             guard !permission || item.isDelivered else { continue }
-            guard let question = permission ? delegablePermission(sessions[worker.id] ?? worker) : frame.question,
-                  question.reply == nil, savedReply("terminalChoice:\(worker.id):\(question.id)") == nil,
+            let question = permission ? delegablePermission(current, task: item)
+                : frame.question.flatMap { $0.reply == nil ? GroupWorkerQuestion(terminal: $0, permission: false) : nil }
+            guard let question, savedReply("terminalChoice:\(worker.id):\(question.terminalID)") == nil,
                   !question.options.isEmpty else { continue }
             guard let seen = groupQuestionSeen[item.id], seen.id == question.id else {
                 groupQuestionSeen[item.id] = (question.id, Date())
                 continue
             }
             guard Date().timeIntervalSince(seen.since) >= groupQuestionGrace, item.question?.id != question.id else { continue }
-            noted.append((item.id, worker.id, worker.pendingRequestID,
-                          GroupWorkerQuestion(id: question.id, text: question.question, options: question.options, permission: permission)))
+            noted.append((item.id, worker.id, worker.pendingRequestID, question))
         }
         let current = noted.filter { item in
             guard let session = sessions[item.worker] else { return false }
@@ -6755,12 +6760,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
         catch { return [] }
     }
 
-    private func delegablePermission(_ session: AgentSession, screen: String? = nil) -> TerminalChoiceQuestion? {
+    private func delegablePermission(_ session: AgentSession, task: SessionGroupAssignment, screen: String? = nil) -> GroupWorkerQuestion? {
         guard !snapshot.paused, !hasOSPermissionWait(session.id), systemSafetyStates[session.id]?.notice.isPending != true,
               let raw = screen ?? remoteFrames[session.id]?.raw else { return nil }
-        if let prompt = PromptDetector.detect(raw, agent: session.agent),
-           Self.screenApprovalRisk(prompt, agent: session.agent, cwd: session.cwd) != nil { return nil }
-        return TerminalChoiceQuestion.detectPermission(raw, agent: session.agent)
+        let prompt = PromptDetector.detect(raw, agent: session.agent)
+        let screenRisk = prompt.flatMap { Self.screenApprovalRisk($0, agent: session.agent, cwd: session.cwd) }
+        let original = groupDeletionHooks[session.id]
+        let risks = [session.systemCommandRisk, groupHookRisk[session.id], screenRisk].compactMap { $0 }
+        guard let choice = TerminalChoiceQuestion.detectPermission(raw, agent: session.agent) else { return nil }
+        if let original {
+            guard let prompt, risks.allSatisfy({ $0 == original.risk }),
+                  let review = original.review(task: task, session: session, prompt: prompt, terminal: choice) else { return nil }
+            return GroupWorkerQuestion(terminal: choice, permission: true, deletionReview: review)
+        }
+        guard risks.isEmpty else { return nil }
+        return GroupWorkerQuestion(terminal: choice, permission: true)
     }
 
     /// The status each Claude session registered for itself ("idle", "busy", "waiting", "shell", …).
@@ -7497,7 +7511,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     guard let task = state.current(groupID: groupID, workerMemberID: member.id),
                           task.parentMemberID == mailbox.id, task.isDelivered, task.status == .working,
                           let question = task.question, question.isPermission, let source = task.questionSource,
-                          savedReply("terminalChoice:\(task.workerSessionID):\(question.id)")?.canRetry != false else { continue }
+                          savedReply("terminalChoice:\(task.workerSessionID):\(question.terminalID)")?.canRetry != false else { continue }
                     permissionSources.append(source)
                 }
             }
@@ -8043,9 +8057,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let requested = object["questionID"] as? String, requested != question.id {
                 throw RemoteHTTPError(409, "지정한 질문이 현재 요청과 다릅니다. 현재 질문과 선택지를 다시 확인해주세요.")
             }
-            guard choice > 0, choice <= question.options.count else {
+            guard choice > 0, choice <= question.options.count, (object["choice"] as? NSNumber)?.doubleValue == Double(choice) else {
                 throw RemoteHTTPError(400, "선택지 번호는 1~\(question.options.count) 중에서 지정해주세요.")
             }
+            let basis = try GroupDeletionReview.basis(object, for: question, choice: choice - 1)
             // The worker must still be asking. A permission answer is the user's delegated approval.
             guard current.phase == (question.isPermission ? .approval : .input) else {
                 var state = try groupOrchestration(); state.clearQuestion(item.id); try saveGroupOrchestration(state)
@@ -8058,30 +8073,45 @@ private struct ScreenAnalysisStorageKey: Hashable {
             func verifyCurrentQuestion() throws {
                 try self.verifyGroupDirection(groupID, caller: callerMember, target: target)
                 guard let latest = try self.groupOrchestration().current(groupID: groupID, workerMemberID: memberID),
-                      latest.id == item.id, latest.status == .working, latest.question?.id == question.id,
+                      latest.id == item.id, latest.status == .working, latest.isDelivered, latest.question?.id == question.id,
                       latest.parentMemberID == callerMember.id, latest.workerSessionID == worker.id else {
                     throw RemoteHTTPError(409, "작업 배정 또는 질문이 바뀌었습니다. 현재 질문을 확인해주세요.", diagnostics: ["delivery": "not_started"])
                 }
+                if question.isPermission {
+                    guard let session = self.sessions[worker.id], session.phase == .approval,
+                          let pending = self.delegablePermission(session, task: latest), question.matches(pending) else {
+                        throw RemoteHTTPError(409, "승인 대상 또는 권한이 바뀌어 답하지 않았습니다.", diagnostics: ["delivery": "not_started"])
+                    }
+                }
             }
             try verifyCurrentQuestion()
-            let fresh = question.isPermission ? delegablePermission(sessions[worker.id] ?? current) : frame.question
-            guard let live = fresh, question.matches(live) else {
+            guard question.isPermission || frame.question.map(question.matches) == true else {
                 var state = try groupOrchestration(); state.clearQuestion(item.id); try saveGroupOrchestration(state)
                 throw RemoteHTTPError(409, "작업자의 질문이 바뀌어 답하지 않았습니다. 새 질문은 다시 보고됩니다.")
             }
             let answer = question.options[choice - 1]
-            _ = try await replyTerminalQuestion(current, object: ["questionID": question.id, "revision": frame.revision, "choice": choice - 1],
+            let deletionAudit = basis.map { basis -> AuditEvent in
+                var event = AuditEvent(sessionID: worker.id, summary: "세션 그룹 작업 \(item.shortID)",
+                    outcome: basis == "self" ? "그룹장 삭제 판단 · 직접" : "그룹장 삭제 판단 · 상위 판단",
+                    source: "세션 그룹", tool: "answer_group_question", request: question.text, answer: answer)
+                event.id = "groupDecision:" + item.id.uuidString + ":" + question.id
+                event.guardDecision = question.deletionReview?.risk
+                return contextualEvent(event)
+            }
+            _ = try await replyTerminalQuestion(current, object: ["questionID": question.terminalID, "revision": frame.revision, "choice": choice - 1],
                                                 automaticAuthorization: { try verifyCurrentQuestion() }, authorizationSource: "세션 그룹",
-                                                permission: question.isPermission)
+                                                permission: question.isPermission, deletionAudit: deletionAudit)
             var state = try groupOrchestration()
             if state.current(groupID: groupID, workerMemberID: memberID)?.question?.id == question.id {
                 state.clearQuestion(item.id)
                 try saveGroupOrchestration(state)
                 groupQuestionSeen[item.id] = nil
             }
-            log(AuditEvent(sessionID: worker.id, summary: "세션 그룹 작업 \(item.shortID)",
-                           outcome: question.isPermission ? "그룹장 위임 승인" : "그룹 질문 답변",
-                           source: "세션 그룹", tool: "answer_group_question", request: question.text, answer: answer))
+            if deletionAudit == nil {
+                log(AuditEvent(sessionID: worker.id, summary: "세션 그룹 작업 \(item.shortID)",
+                               outcome: question.isPermission ? "그룹장 위임 승인" : "그룹 질문 답변",
+                               source: "세션 그룹", tool: "answer_group_question", request: question.text, answer: answer))
+            }
             return ["taskID": item.id.uuidString, "questionID": question.id, "answer": answer, "permission": question.isPermission,
                     "message": (question.isPermission ? "사용자가 위임한 권한 승인에서" : "작업자의 질문에서") +
                         " ‘\(answer)’를 선택했습니다. 작업 완료 보고는 로컬 수신함에 저장됩니다. mailbox.inbox 또는 get_group_messages로 읽고 ack_group_messages로 수신 확인하세요."]
@@ -9547,7 +9577,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func replyTerminalQuestion(_ session: AgentSession, object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)? = nil,
-                                       authorizationSource: String = "현재 모델 자동 유지", permission: Bool = false, backgroundOnly: Bool = false) async throws -> JSONObject {
+                                       authorizationSource: String = "현재 모델 자동 유지", permission: Bool = false, backgroundOnly: Bool = false,
+                                       deletionAudit: AuditEvent? = nil) async throws -> JSONObject {
         func detect(_ raw: String) -> TerminalChoiceQuestion? {
             permission ? TerminalChoiceQuestion.detectPermission(raw, agent: session.agent) : TerminalChoiceQuestion.detect(raw, agent: session.agent)
         }
@@ -9566,7 +9597,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         defer { replyingQuestions.remove(receiptKey); publish() }
         var attempted = false
         func save(_ reply: QuestionReply) throws {
-            try store.set("questionReply:\(receiptKey)", String(decoding: JSONEncoder().encode(reply), as: UTF8.self))
+            let key = "questionReply:\(receiptKey)"
+            let encoded = String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
+            if reply.phase == .queued, let deletionAudit {
+                if try store.saveGroupDeletionReply(key: key, receipt: encoded, audit: deletionAudit) { rememberAuditEvent(deletionAudit) }
+            } else {
+                try store.set(key, encoded)
+            }
             remoteTerminalChanges[session.id]?.notify()
         }
         do {
@@ -10898,7 +10935,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
         else { risk = ["PreToolUse", "PermissionRequest"].contains(event)
             ? SystemCommandRisk.detect(tool: tool, input: input, summary: summary, cwd: session.cwd) : nil
         }
-        if event != "Notification" { session.systemCommandRisk = risk }
+        if event != "Notification" {
+            session.systemCommandRisk = risk
+            groupDeletionHooks[key] = nil
+            groupHookRisk[key] = nil
+            if let risk, lineageVerified, let prepared,
+               records.contains(where: { $0.key == key && $0.agent == .claude }), pid > 0,
+               let assignments = try? groupOrchestration().assignments.filter({
+                   $0.workerSessionID == key && $0.status == .working && $0.isDelivered
+               }), !assignments.isEmpty {
+                groupHookRisk[key] = risk
+                if assignments.count == 1, let task = assignments.first {
+                    groupDeletionHooks[key] = GroupDeletionHook(request: prepared, task: task, session: session, risk: risk)
+                }
+            }
+        }
         if ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest"].contains(event) {
             if event == "UserPromptSubmit" || claudeWorkIDs[key] == nil { claudeWorkIDs[key] = UUID().uuidString }
             session.completion = nil
@@ -11985,7 +12036,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return
         }
         activityTrackers.removeValue(forKey: sessionID)
-        let risk = Self.screenApprovalRisk(prompt,agent:session.agent,cwd:session.cwd)
+        let risk = Self.screenApprovalRisk(prompt,agent:session.agent,cwd:session.cwd) ?? groupHookRisk[sessionID]
         sessions[sessionID]?.systemCommandRisk = risk
         if let risk {
             let identity = "screen:" + generation + ":" + prompt.requestIdentity
@@ -16531,7 +16582,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               let session = sessions[id], session.agent != .shell, session.automatic,
               session.channel.isScreen, !snapshot.paused,
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
-              Self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
+              groupHookRisk[id] == nil, Self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
         if let receipt = childApprovalReceipts[id] {
             if receipt.matches(state.prompt) || !state.prompt.hasRequestBoundary {
                 let detail = "이 승인 요청은 이미 입력을 시도했습니다. 원래 터미널에서 결과를 확인해주세요."
@@ -16576,7 +16627,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   current.scheduledID == scheduledID,
                   current.generation == state.generation,
                   current.prompt.requestIdentity == state.prompt.requestIdentity,
-                  Self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
+                  self.groupHookRisk[id] == nil, Self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
                   live?.contains(where: { $0.pid == session.pid && $0.started == session.started && $0.agent == session.agent
                       && "/dev/" + $0.tty == session.tty && $0.isForeground }) == true else {
                 if self.screens[id]?.scheduledID == scheduledID { self.screens[id]?.scheduledID = nil }

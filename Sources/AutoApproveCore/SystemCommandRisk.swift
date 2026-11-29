@@ -74,9 +74,17 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
     var blocksAutomatically: Bool { disposition == .block }
     public var detail: String { evidence + (blocksAutomatically ? " 요청을 차단했습니다." : " 원래 터미널에서 확인해주세요.") }
     public var alternative: String { guidance }
+    var quotedTarget: String {
+        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-"))
+        return target.addingPercentEncoding(withAllowedCharacters: safe) ?? ""
+    }
     public var guidance: String {
-        blocksAutomatically ? "기존 파일과 디렉터리를 보존하세요. 새 경로나 새 파일을 사용해 가능한 작업을 계속 진행하세요."
-            : "원래 터미널에서 사용자의 결정을 기다리세요."
+        guard blocksAutomatically else { return "원래 터미널에서 사용자의 결정을 기다리세요." }
+        // This sentence is submitted to the original composer. Represent the target as a
+        // bounded URL path so quoting, controls and additional instructions cannot break its field.
+        let path = String(quotedTarget.prefix(120))
+        let subject = rule == .diskErase ? "디스크·볼륨 전체 삭제" : "OS 필수 경로 삭제"
+        return "방금 요청한 \(subject)(대상 경로: \(path))를 거절했습니다. 이 요청 한 건만 거절했습니다. 대상이 의도와 다르면 정확한 경로로 다시 요청하세요."
     }
     var manualHookResponse: JSONObject {
         ["hookSpecificOutput": ["hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": detail]]

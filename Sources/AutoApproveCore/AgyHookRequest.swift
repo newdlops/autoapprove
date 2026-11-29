@@ -44,7 +44,7 @@ public struct AgyHookRequest: Decodable {
         if let call = toolCall, let risk = SystemCommandRisk.detect(tool: call.name,
             input: call.commandLine.map { ["command": $0] } ?? [:], cwd: cwd ?? "") {
             guarded(risk)
-            return ["decision": risk.blocksAutomatically ? "deny" : "ask", "reason": risk.detail]
+            return ["decision": risk.blocksAutomatically ? "deny" : "ask", "reason": risk.blocksAutomatically ? risk.guidance : risk.detail]
         }
         guard hookEventName == .preToolUse, automatic, let toolCall else { return ["decision": "ask"] }
         if toolCall.name == "run_command", toolCall.commandLine == "/bin/pwd" { return ["decision": "auto_approve"] }
