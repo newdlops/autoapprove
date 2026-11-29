@@ -2,8 +2,59 @@ import Foundation
 
 public struct SystemCommandRisk: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable { case persistence, security, settings, privileged, fileDeletion }
-    public var kind: Kind
-    public var evidence: String
+    public enum Disposition: String, Codable, Sendable { case block, hold }
+    public enum Rule: String, Codable, Sendable {
+        case osPath = "delete.os-path", diskErase = "delete.disk-erase"
+        case home = "delete.home", workdir = "delete.workdir", repository = "delete.repository"
+        case unresolved = "delete.unresolved", stdinTargets = "delete.stdin-targets", screenIncomplete = "delete.screen-incomplete"
+        case systemFile = "write.system-file", preferences = "settings.preferences", configuration = "settings.system"
+        case service = "persistence.service", startup = "persistence.startup", installer = "persistence.installer"
+        case security = "security.access", privileged = "privilege.admin"
+
+        var kind: Kind {
+            switch self {
+            case .osPath, .diskErase, .home, .workdir, .repository, .unresolved, .stdinTargets, .screenIncomplete: return .fileDeletion
+            case .systemFile, .preferences, .configuration: return .settings
+            case .service, .startup, .installer: return .persistence
+            case .security: return .security
+            case .privileged: return .privileged
+            }
+        }
+        func reason(_ target: String) -> String {
+            switch self {
+            case .osPath: return "OS 동작에 필요한 경로가 삭제 대상입니다: " + target
+            case .diskErase: return "디스크 또는 볼륨 전체를 지우는 명령입니다: " + target
+            case .home: return "홈 또는 홈 바로 아래 폴더를 통째로 지웁니다: " + target
+            case .workdir: return "작업 중인 폴더나 그 상위 폴더 또는 .git을 지웁니다: " + target
+            case .repository: return "저장소 원본을 통째로 지웁니다: " + target
+            case .unresolved: return "삭제 대상 경로를 확정할 수 없습니다: " + target
+            case .stdinTargets: return "표준 입력에서 삭제 대상을 받습니다: " + target
+            case .screenIncomplete: return "화면에서 명령 전체를 읽지 못했습니다: " + target
+            case .systemFile: return "시스템 경로에 파일을 씁니다: " + target
+            case .preferences, .configuration: return "Mac 전역 설정 변경"
+            case .service: return "자동 실행 서비스 등록·해제 또는 실행 제어"
+            case .startup: return "자동 실행 항목 또는 관리자 입력 서비스 경로 변경"
+            case .installer: return "설치 스크립트가 시스템 자동 실행 경로를 변경합니다"
+            case .security: return "보안 제어·계정·접근 권한 또는 관리자 승인 변경"
+            case .privileged: return "sudo를 통한 관리자 권한 명령"
+            }
+        }
+    }
+    public let rule: Rule
+    public let kind: Kind
+    public let disposition: Disposition
+    public let target: String
+    public let unresolved: Bool
+    public let evidence: String
+
+    init(_ rule: Rule, target: String = "", unresolved: Bool = false) {
+        self.rule = rule
+        kind = rule.kind
+        disposition = rule == .osPath || rule == .diskErase ? .block : .hold
+        self.target = String(target.components(separatedBy: .controlCharacters).joined(separator: " ").prefix(200))
+        self.unresolved = unresolved
+        evidence = rule.reason(self.target)
+    }
     public var title: String {
         switch kind {
         case .fileDeletion: return "파일 삭제"
@@ -13,12 +64,8 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         case .privileged: return "관리자 권한 실행"
         }
     }
-    var blocksAutomatically: Bool { self == FileDeletionCommand.risk }
-    public var detail: String {
-        if self == FileDeletionCommand.review { return evidence + " 원래 터미널에서 확인해주세요." }
-        return blocksAutomatically ? "시스템 경로 또는 디스크·볼륨 전체가 삭제 대상이어서 요청을 차단했습니다."
-            : title + " 요청입니다. 원래 터미널에서 승인 여부를 결정해주세요."
-    }
+    var blocksAutomatically: Bool { disposition == .block }
+    public var detail: String { evidence + (blocksAutomatically ? " 요청을 차단했습니다." : " 원래 터미널에서 확인해주세요.") }
     public var alternative: String { guidance }
     public var guidance: String {
         blocksAutomatically ? "기존 파일과 디렉터리를 보존하세요. 새 경로나 새 파일을 사용해 가능한 작업을 계속 진행하세요."
@@ -55,7 +102,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         if let risk = [patch, deletion].compactMap({ $0 }).max(by: { !$0.blocksAutomatically && $1.blocksAutomatically }) { return risk }
         if isReadOnly(command) { return nil }
         if matches(command, #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#) {
-            return Self(kind: .persistence, evidence: "자동 실행 서비스 등록·해제 또는 실행 제어")
+            return Self(.service, target: command)
         }
         func targetsStartup() -> Bool {
             if matches(text, protectedStartupPattern) { return true }
@@ -76,24 +123,24 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             && matches(command, #"Path\.home\(|NSHomeDirectory\(|expanduser\(|(?:HOME|home_dir|homeDirectory)"#)
             && matches(command, #"LaunchAgents|LaunchDaemons|PrivilegedHelperTools"#)
         if (computedHome || targetsStartup()), (matches(text, writePattern) || matches(compact(), #"--install|--register|write_bytes|write_text|writeFile|copyFile|등록|설치|생성|수정|삭제"#)) {
-            return Self(kind: .persistence, evidence: "자동 실행 항목 또는 관리자 입력 서비스 경로 변경")
+            return Self(.startup, target: command)
         }
         if matches(command, #"(?i)\b(?:spctl|csrutil|tccutil)\s+(?:(?:authenticated-root)\s+)?(?:--master-disable|--global-disable|disable|reset)\b|\b(?:security|dscl)\s+(?:add-|delete-|authorizationdb|create|passwd)|\bchmod\s+(?:-\S+\s+)*(?:777|666)\b|with\s+administrator\s+privileges"#) {
-            return Self(kind: .security, evidence: "보안 제어·계정·접근 권한 또는 관리자 승인 변경")
+            return Self(.security, target: command)
         }
         if matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#) {
-            return Self(kind: .privileged, evidence: "sudo를 통한 관리자 권한 명령")
+            return Self(.privileged, target: command)
         }
         if (matches(command, #"(?i)\bdefaults\s+(?:write|delete)\b"#) && !writesProjectPlist(command, cwd: cwd)) ||
             matches(command, #"(?i)\b(?:pmset\s+-[abcu](?:\s|$)|networksetup\s+-set[A-Za-z]+|systemsetup\s+-set[A-Za-z]+)"#) ||
             (matches(text, #"(?:^|[\s\"'=])(?:(?:/private)?/etc/|/System/|/Library/(?:Preferences|Security)/)"#) && matches(command, writePattern)) {
-            return Self(kind: .settings, evidence: "Mac 전역 설정 또는 시스템 파일 쓰기")
+            return Self(.configuration, target: command)
         }
         if matches(command, #"(?i)--(?:install|register)|\binstall_[^\s]+\.py\b"#),
            let script = localScript(command, cwd: cwd),
            (matches(script, protectedStartupPattern) || (matches(script, #"Path\.home\(|NSHomeDirectory\(|expanduser\(|(?:HOME|home_dir|homeDirectory)"#) && matches(script, #"LaunchAgents|LaunchDaemons|PrivilegedHelperTools|\.config/autostart"#))),
            matches(script, writePattern) {
-            return Self(kind: .persistence, evidence: "설치 스크립트가 시스템 자동 실행 경로를 변경합니다")
+            return Self(.installer, target: command)
         }
         return nil
     }
@@ -141,10 +188,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             if ["launchagents", "launchdaemons", "startupitems", "privilegedhelpertools"].contains(where: { p.hasPrefix(library + $0 + "/") }) ||
                 p.hasPrefix(NSHomeDirectory().lowercased() + "/.config/autostart/") ||
                 p.hasPrefix("/etc/cron") || p.hasPrefix("/etc/systemd/") || p.hasPrefix("/private/etc/cron") || p.hasPrefix("/private/etc/systemd/") {
-                return Self(kind: .persistence, evidence: "자동 실행 경로에 파일 쓰기")
+                return Self(.startup, target: path)
             }
             if ["/etc/", "/private/etc/", "/system/", "/library/preferences/", "/library/security/"].contains(where: p.hasPrefix) {
-                return Self(kind: .settings, evidence: "시스템 경로에 파일 쓰기")
+                return Self(.systemFile, target: path)
             }
             return nil
         }
@@ -208,7 +255,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             .map { String(decoding: $0, as: UTF8.self) } ?? ""
         let operation = ["Write", "Edit", "MultiEdit"].contains(tool) ? "write_text " : ""
         let risk = detect(operation + encoded + "\n" + summary, cwd: cwd)
-        return (risk?.kind == .fileDeletion || risk == FileDeletionCommand.review) && tool != "AskUserQuestion" ? nil : risk
+        return (risk?.kind == .fileDeletion) && tool != "AskUserQuestion" ? nil : risk
     }
 
     private static func removingWhitespace(_ text: String) -> String {

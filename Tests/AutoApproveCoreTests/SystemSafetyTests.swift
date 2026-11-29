@@ -180,7 +180,7 @@ extension ApprovalTests {
         for command in ["defaults write local.fixture option 1", "defaults write " + cwd + "/system-link/config.plist option 1",
                         "defaults write ./config.plist option 1",
                         "defaults delete ../elsewhere.plist option", "defaults write " + cwd + "/config.plist key 1 && defaults delete local.fixture"] {
-            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .settings, command)
+            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .fileDeletion, command)
         }
     }
 
@@ -373,7 +373,7 @@ extension ApprovalTests {
             try expectNil(SystemCommandRisk.detect(command, cwd: cwd), command)
         }
         for command in ["rm \"$TARGET\"", "cd project ; rm relative", "xargs rm optional-file"] {
-            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .settings, command)
+            try expectEqual(SystemCommandRisk.detect(command, cwd: cwd)?.kind, .fileDeletion, command)
         }
         try expectEqual(SystemCommandRisk.detect(tool: "apply_patch", input: ["patch": "*** Delete File: filename", "workdir": "/etc"], cwd: cwd)?.kind, .fileDeletion)
         try expectNil(SystemCommandRisk.detect(tool: "apply_patch", input: ["patch": "diff --git a/image b/image\ndeleted file mode 100644\nBinary files differ"], cwd: cwd))

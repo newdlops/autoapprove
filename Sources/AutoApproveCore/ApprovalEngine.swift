@@ -8939,10 +8939,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
             session.interruption = try? JSONDecoder().decode(SessionInterruption.self, from:Data(saved.utf8))
         }
         restoreNotificationReceipts(&session)
-        if let saved = store.value("systemSafety:\(session.id)"),
-           let state = try? JSONDecoder().decode(SystemSafetyState.self, from: Data(saved.utf8)), state.notice.risk.blocksAutomatically {
-            systemSafetyStates[session.id] = state; session.systemSafety = state.notice
+        if let state = restoredSystemSafety(session.id) {
+            systemSafetyStates[session.id] = state
+            session.systemSafety = state.notice
         }
+    }
+
+    private func restoredSystemSafety(_ id: String) -> SystemSafetyState? {
+        let key = "systemSafety:" + id
+        guard let saved = store.value(key) else { return nil }
+        let data = Data(saved.utf8)
+        if let state = try? JSONDecoder().decode(SystemSafetyState.self, from: data) {
+            return state.notice.risk.blocksAutomatically ? state : nil
+        }
+        if let object = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject,
+           let notice = object["notice"] as? JSONObject, let risk = notice["risk"] as? JSONObject, risk["rule"] == nil {
+            try? store.discardSetting(key, matching: saved)
+        }
+        return nil
     }
 
     private func restoreNotificationReceipts(_ session: inout AgentSession) {
@@ -12104,8 +12118,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func observeSystemSafety(_ id: String, risk: SystemCommandRisk, prompt: ApprovalPrompt, generation: String, at now: Date) {
-        if systemSafetyStates[id] == nil, let saved = store.value("systemSafety:" + id),
-           let state = try? JSONDecoder().decode(SystemSafetyState.self, from: Data(saved.utf8)), state.notice.risk.blocksAutomatically {
+        if systemSafetyStates[id] == nil, let state = restoredSystemSafety(id) {
             systemSafetyStates[id] = state; sessions[id]?.systemSafety = state.notice
         }
         let previous = systemSafetyStates[id]

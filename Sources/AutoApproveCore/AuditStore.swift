@@ -39,6 +39,14 @@ public final class AuditStore {
         bind(key, to: statement, at: 1); bind(value, to: statement, at: 2)
         guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("설정을 저장하지 못했습니다.") }
     }
+    func discardSetting(_ key: String, matching value: String) throws {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, "DELETE FROM settings WHERE key=? AND value=?", -1, &statement, nil) == SQLITE_OK else { throw AppError.message("이전 보호 상태를 정리하지 못했습니다.") }
+        bind(key, to: statement, at: 1)
+        bind(value, to: statement, at: 2)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("이전 보호 상태를 정리하지 못했습니다.") }
+    }
     public func setValues(_ values: [String: String]) throws {
         try execute("BEGIN IMMEDIATE")
         do {

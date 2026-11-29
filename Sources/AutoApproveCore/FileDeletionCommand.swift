@@ -2,12 +2,11 @@ import Darwin
 import Foundation
 
 enum FileDeletionCommand {
-    static let risk = SystemCommandRisk(kind: .fileDeletion, evidence: "시스템 경로 또는 디스크·볼륨 전체 삭제")
-    static let review = SystemCommandRisk(kind: .settings, evidence: "삭제 대상 경로를 확인할 수 없습니다.")
+    static let review = SystemCommandRisk(.unresolved, unresolved: true)
     static let candidates = ["rm", "unlink", "trash", "delete", "shred", "clean", "remove", "/dev/null", "diskutil", "newfs", "mkfs", "/dev/disk", "/dev/rdisk", "wipefs", "blkdiscard", "gpt", "dd"]
 
     private static func strongest(_ lhs: SystemCommandRisk?, _ rhs: SystemCommandRisk?) -> SystemCommandRisk? {
-        lhs == risk || rhs == risk ? risk : lhs ?? rhs
+        lhs?.blocksAutomatically == true ? lhs : rhs?.blocksAutomatically == true ? rhs : lhs ?? rhs
     }
 
     private static func systemPath(_ path: String) -> Bool {
@@ -40,7 +39,8 @@ enum FileDeletionCommand {
     }
 
     static func pathRisk(_ target: String?, cwd: String, unlinkLeaf: Bool = false, literalPath: Bool = false) -> SystemCommandRisk? {
-        guard var target, !target.isEmpty, !target.contains("…"), !target.contains("\n") else { return review }
+        guard var target, !target.isEmpty, !target.contains("…"), !target.contains("\n") else { return SystemCommandRisk(target?.contains("…") == true ? .screenIncomplete : .unresolved, target: target ?? "", unresolved: true) }
+        let review = SystemCommandRisk(.unresolved, target: target, unresolved: true)
         for prefix in ["~", "$HOME", "${HOME}"] where target == prefix || target.hasPrefix(prefix + "/") {
             target = NSHomeDirectory() + target.dropFirst(prefix.count)
             break
@@ -59,8 +59,8 @@ enum FileDeletionCommand {
                 let removableChildren = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", NSHomeDirectory()]
                 if removableChildren.contains(path) { return nil }
             }
-            if systemPath(path) { return risk }
-            return path == NSHomeDirectory() ? review : nil
+            if systemPath(path) { return SystemCommandRisk(.osPath, target: path) }
+            return path == NSHomeDirectory() ? SystemCommandRisk(.home, target: path) : nil
         }
         let lexical = URL(fileURLWithPath: absolute).standardizedFileURL.path
         if let verdict = locationRisk(lexical) { return verdict }
@@ -75,7 +75,7 @@ enum FileDeletionCommand {
         if let verdict = locationRisk(physical) { return verdict }
         if !deletingLink {
             let properties = try? URL(fileURLWithPath: physical).resourceValues(forKeys: [.isVolumeKey])
-            if properties?.isVolume == true { return risk }
+            if properties?.isVolume == true { return SystemCommandRisk(.osPath, target: physical) }
         }
         return dynamic && !simpleGlob ? review : nil
     }
@@ -200,14 +200,15 @@ enum FileDeletionCommand {
                 return paths.isEmpty ? review : targets(paths, unlinkLeaf: ["rm", "unlink"].contains(name))
             case "diskutil":
                 let destructive = ["erasedisk","erasevolume","erasedata","partitiondisk","secureerase","zerodisk","randomdisk","resetfusion","deletecontainer","deletevolume","deletevolumegroup","erase","delete","destroy"]
-                return args.contains(where: { destructive.contains($0.lowercased()) }) ? risk : nil
+                return args.contains(where: { destructive.contains($0.lowercased()) }) ? SystemCommandRisk(.diskErase, target: args.last ?? name) : nil
             case "dd":
                 guard let out = args.first(where: { $0.hasPrefix("of=") }) else { return nil }
                 let target = String(out.dropFirst(3))
                 if target == "/dev/null" { return nil }
+                if target.hasPrefix("/dev/disk") || target.hasPrefix("/dev/rdisk") { return SystemCommandRisk(.diskErase, target: target) }
                 return pathRisk(target, cwd: directory)
             case "wipefs", "blkdiscard", "gpt":
-                return args.contains(where: { $0.hasPrefix("/dev/") }) && (name != "gpt" || args.contains("destroy") || args.contains("remove")) ? risk : nil
+                return args.contains(where: { $0.hasPrefix("/dev/") }) && (name != "gpt" || args.contains("destroy") || args.contains("remove")) ? SystemCommandRisk(.diskErase, target: args.last ?? name) : nil
             case "git":
                 while let option = args.first, option.hasPrefix("-") {
                     args = args.dropFirst()
@@ -239,7 +240,7 @@ enum FileDeletionCommand {
                 return commandRisk(args[i+1], cwd: directory, depth: depth+1)
             case "xargs":
                 let command = args.drop { !["rm", "rmdir", "unlink", "trash", "shred"].contains(($0 as NSString).lastPathComponent) }
-                return command.isEmpty ? nil : strongest(review, classify(Array(command), cwd: directory, depth: depth + 1))
+                return command.isEmpty ? nil : strongest(SystemCommandRisk(.stdinTargets, target: name, unresolved: true), classify(Array(command), cwd: directory, depth: depth + 1))
             case "sudo", "env", "command", "exec", "then", "else", "do", "if", "!":
                 while let option = args.first, option.hasPrefix("-") {
                     args = args.dropFirst()
@@ -249,7 +250,7 @@ enum FileDeletionCommand {
                     }
                 }
             default:
-                if name == "mkfs" || name.hasPrefix("mkfs.") || name == "newfs" || name.hasPrefix("newfs_") { return risk }
+                if name == "mkfs" || name.hasPrefix("mkfs.") || name == "newfs" || name.hasPrefix("newfs_") { return SystemCommandRisk(.diskErase, target: args.last ?? name) }
                 if first.contains("="), first.first != "=" { continue }
                 let flag = name.hasPrefix("python") ? "-c" : ["node","ruby","perl"].contains(name) ? "-e" : nil
                 guard let flag, let i = args.firstIndex(of: flag), i+1 < args.endIndex else { return nil }
