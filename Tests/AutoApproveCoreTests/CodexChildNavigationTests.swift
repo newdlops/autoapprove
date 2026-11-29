@@ -32,6 +32,13 @@ Select an agent to watch. ⌥← previous, ⌥→ next.
 › 2. • \(navigationLabel) (current) \(navigationChild)
 enter select · esc back
 """
+private final class ApprovalRecoveryProbeForOverlay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    func record(_ value: String) { lock.withLock { recorded.append(value) } }
+    var calls: [String] { lock.withLock { recorded } }
+}
+
 private final class NavigationProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var frame = navigationOverlay
@@ -99,6 +106,74 @@ extension ApprovalTests {
             try expectEqual(engine.snapshot.sessions.first?.automatic, true)
         }
     }
+    func testChildApprovalUncertaintyPreservesPreferenceAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-child-receipt-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse("82001 1 ttys891 82001 82001 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
+        var session = ProcessDiscovery.sessions(records)[0]
+        session.terminal = .terminal
+        session.channel = .terminalScreen
+        let probe = ApprovalRecoveryProbeForOverlay()
+        var adapter = ScreenHostAdapter(screens: { _ in .init() }, approve: { _, raw, _ in
+            probe.record("confirm")
+            if raw == navigationOverlay { throw AppError.message("Fixture lost the acknowledgment") }
+            return .sent
+        }, reveal: { _ in nil })
+        adapter.terminalIsInBackground = { true }
+        func open() throws -> ApprovalEngine {
+            let engine = try ApprovalEngine(paths: AppPaths(directory: root), processReader: { records },
+                screenAdapters: [.terminal: adapter], nativeKeyboardActivity: .inactive)
+            engine.updateDiscovery([session], records: records)
+            return engine
+        }
+        let engine = try open()
+        defer { engine.stop() }
+        try engine.setAutomatic(session.id, enabled: true)
+        engine.receiveScreen(sessionID: session.id, raw: navigationOverlay, generation: "first")
+        for _ in 0..<100 where !engine.snapshot.events.contains(where: { $0.outcome.hasPrefix("입력 확인 필요") }) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try expectEqual(probe.calls, ["confirm"])
+        try expectEqual(engine.snapshot.sessions.first?.automatic, true)
+        engine.stop()
+
+        let reopened = try open()
+        defer { reopened.stop() }
+        try expectEqual(reopened.snapshot.sessions.first?.automatic, true)
+        reopened.receiveScreen(sessionID: session.id, raw: navigationOwn, generation: "after restart")
+        try await Task.sleep(for: .milliseconds(120))
+        try expectEqual(probe.calls, ["confirm"], "The same request in its child view must not be sent again")
+        try expectEqual(reopened.snapshot.sessions.first?.pendingInTerminal, true)
+        let next = navigationOwn.replacingOccurrences(of: "APPROVAL_FIX_OK", with: "NEXT_REQUEST")
+        reopened.receiveScreen(sessionID: session.id, raw: next, generation: "after restart")
+        for _ in 0..<100 where probe.calls.count < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        try expectEqual(probe.calls, ["confirm", "confirm"], "A different approval continues automatically")
+        reopened.updateDiscovery([], records: [])
+        reopened.updateDiscovery([session], records: records)
+        try expectEqual(reopened.snapshot.sessions.first?.automatic, true, "Rediscovery of the same process restores its saved choice")
+    }
+
+    func testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus() async throws {
+        let target = ScreenTarget(tty: "/dev/fixture")
+        for inBackground in [true, false] {
+            let probe = ApprovalRecoveryProbeForOverlay()
+            var adapter = ScreenHostAdapter(screens: { _ in .init() }, approve: { received, raw, agent in
+                guard received.tty == target.tty, raw == navigationOverlay, agent == .codex else { return .screenChanged }
+                probe.record("confirm")
+                return .sent
+            }, reveal: { _ in nil }, input: { _, _, _, _ in
+                probe.record("check focus")
+                return .missingTarget
+            })
+            adapter.terminalIsInBackground = { inBackground }
+            let result = try await CodexChildApprovalNavigation.approve(target: target, initial: navigationOverlay,
+                parentThreadID: navigationParent, adapter: adapter, host: .terminal, valid: { true })
+            try expect(result.approved && result.confirmedFromOverlay)
+            try expectEqual(probe.calls, inBackground ? ["confirm"] : ["check focus", "confirm"])
+        }
+        let script = try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: navigationOverlay, agent: .codex)
+        try expect(script.contains("\"submitSelected\":true"), "The overlay submits the selected option with a single Return")
+    }
 #if DEBUG
     func testOfficialChildNavigationEngineReservationAndUncertainReplay() async throws {
         for scenario in ["terminal", "missingIdentity", "uncertain"] {
@@ -133,7 +208,7 @@ extension ApprovalTests {
             try engine.setAutomatic(session.id, enabled: true)
             engine.receiveScreen(sessionID: session.id, raw: navigationOverlay, generation: "owned")
             for _ in 0..<150 {
-                if uncertain ? engine.snapshot.sessions.first?.automatic == false : probe.inputs.count == 6 { break }
+                if uncertain ? engine.snapshot.events.contains(where: { $0.outcome.hasPrefix("입력 확인 필요") }) : probe.inputs.count == 6 { break }
                 if probe.inputs.contains("o") { engine.receiveScreen(sessionID: session.id, raw: navigationOwn, generation: "owned") }
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -145,8 +220,8 @@ extension ApprovalTests {
                 try await Task.sleep(for: .milliseconds(650))
                 try expectEqual(engine.snapshot.events.filter { $0.outcome.contains("agentMissing") }.count, 1)
             } else if uncertain {
-                try expectEqual(engine.snapshot.sessions.first?.automatic, false)
-                try expectEqual(try AuditStore(path: paths.database).value("automatic:" + session.id), "false", "Uncertain child approval cannot replay after restart")
+                try expectEqual(engine.snapshot.sessions.first?.automatic, true)
+                try expectEqual(try AuditStore(path: paths.database).value("automatic:" + session.id), "true", "A missing receipt cannot disable the user's setting")
                 engine.receiveScreen(sessionID: session.id, raw: navigationOwn, generation: "resized")
                 try await Task.sleep(for: .milliseconds(100))
                 try expectEqual(probe.inputs, ["o", "approve"])

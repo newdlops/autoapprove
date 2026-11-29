@@ -87,6 +87,7 @@ public struct ScreenHostAdapter: Sendable {
     /// Explicit read-only scrollback; never used by monitoring or approval detection.
     public var history: (@Sendable (ScreenTarget) throws -> String)?
     public var approve: @Sendable (ScreenTarget, String, AgentKind) throws -> TerminalDelivery
+    package var terminalIsInBackground: @Sendable () -> Bool = { false }
     /// nil means the host revealed the tab but reports no window frame to highlight.
     public var reveal: @Sendable (ScreenTarget) throws -> TerminalWindowBounds?
     /// Sends a message into a Codex composer stopped at the given region (see `CodexCapacityStop`).
@@ -154,6 +155,7 @@ public struct ScreenHostAdapter: Sendable {
             adapter.identityScreens = { try TerminalAdapter.screens(ttys: $0.map(\.tty), includeCursor: false, freshTitles: true) }
             adapter.checkedTypeLine = { try TerminalAdapter.typeLine(target: $0, text: $1, expected: $2) }
             adapter.typeLine = { try TerminalAdapter.typeLine(target: $0, text: $1) }
+            adapter.terminalIsInBackground = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID }
             adapter.backgroundInput = { try TerminalDeviceInput.deliverBackground(target: $0, screen: $1, agent: $2, input: $3) }
             if terminalReader == nil { adapter.profileTitles = { try TerminalAppleEvents.profileTitles($0) } }
             adapter.usesHostIPC = terminalReader == nil
@@ -228,7 +230,7 @@ enum AutomationScript {
     static func dialogData(tty: String, expectedScreen: String, agent: AgentKind) throws -> JSONObject {
         guard agent != .shell else { throw AppError.message("일반 셸에는 승인 입력을 전달할 수 없습니다.") }
         guard let prompt = PromptDetector.detect(expectedScreen, agent: agent) else { throw AppError.message("승인 요청의 내용과 선택지를 확인하지 못했습니다.") }
-        return ["tty": tty, "dialog": prompt.dialog, "agent": agent.rawValue, "submitSelected": prompt.isToolPermission]
+        return ["tty": tty, "dialog": prompt.dialog, "agent": agent.rawValue, "submitSelected": prompt.isToolPermission || (agent == .codex && CodexChildApprovalNavigation.request(expectedScreen) != nil)]
     }
 }
 

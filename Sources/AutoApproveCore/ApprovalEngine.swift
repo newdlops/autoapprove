@@ -128,6 +128,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let generation: String
         let requestIdentity: String
     }
+    private var childApprovalReceipts: [String: CodexChildApprovalNavigation.Receipt] = [:]
+    private var automaticPreferenceRevision: [String: UInt64] = [:]
     private var resetApprovalReceipts: [String: ResetApprovalReceipt] = [:]
     private var systemSafetyStates: [String: SystemSafetyState] = [:]
     private var systemSafetyTasks: [String: UUID] = [:]
@@ -813,6 +815,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         } else { self.orcaSnapshotReader = nil }
         try paths.prepare()
         store = try AuditStore(path: paths.database)
+        if let saved = store.value("childApprovalReceipts") {
+            childApprovalReceipts = try JSONDecoder().decode([String: CodexChildApprovalNavigation.Receipt].self, from: Data(saved.utf8))
+        }
         if let saved = store.value("claudeParents"), let parents = try? JSONDecoder().decode([String: String].self, from: Data(saved.utf8)) {
             claudeParents = parents
         }
@@ -7791,6 +7796,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             var queueSendStarted = false
             var queueReceipt: String?
             let approval = enableGroupWorkerApproval(worker.id)
+            let approvalOwner = ownerID(worker.id) ?? worker.id
+            let approvalRevision = automaticPreferenceRevision[approvalOwner]
             do {
                 let prompt = SessionGroupOrchestration.taskMessage(assignment)
                 func preflight() async throws -> String? {
@@ -7887,7 +7894,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     try? saveGroupOrchestration(latest)
                 }
-                if approval.changed, (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" {
+                if approval.changed, approvalOwner == (ownerID(worker.id) ?? worker.id),
+                   automaticPreferenceRevision[approvalOwner] == approvalRevision,
+                   (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" {
                     try? setAutomatic(worker.id, enabled: false)
                 }
                 if retain, let failure, failure.diagnostics?["delivery"] == "unknown" {
@@ -9785,7 +9794,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let cwd = directories[session.id], !cwd.isEmpty, session.cwd != cwd {
                 session.cwd = cwd; session.gitBranch = nil
             }
-            if session.phase == .ended { session.setPhase(.unknown, detail: "새 상태를 확인하고 있습니다."); session.channel = .none; session.automatic = false }
+            if session.phase == .ended {
+                session.setPhase(.unknown, detail: "새 상태를 확인하고 있습니다.")
+                session.channel = .none
+                session.automatic = store.value("automatic:" + session.id) == "true"
+            }
             if sessions[session.id] == nil {
                 if session.queuedQuestions?.isEmpty == false { invalidateDuplicateQuestionIDs() }
                 restorePreferences(&session)
@@ -9987,6 +10000,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if ownerID(id) == nil { nextParents.removeValue(forKey: id) }
         try store.setValues(["automatic:\(target)": enabled ? "true" : "false", "claudeParents": String(decoding: try JSONEncoder().encode(nextParents), as: UTF8.self)])
         claudeParents = nextParents
+        automaticPreferenceRevision[target, default: 0] &+= 1
         session.automatic = enabled; sessions[target] = session
         if let owned = managedPTY.owned(tty: session.tty) { ptyAutomatic[owned.descriptor.ptyID] = enabled }
         for member in groupIDs(target) { screens[member]?.scheduledID = nil }
@@ -11643,6 +11657,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // answered permission is a new request. Only real work or a stable
             // empty composer can retire its single-use dispatch reservation.
             if dispatched,activity.phase == .idle,!userInputHasPriority(sessionID) {screens.removeValue(forKey:sessionID)}
+            if childApprovalReceipts[sessionID] != nil, !automaticInputBusy(sessionID),
+               activity.phase == .working || (activity.phase == .idle && !userInputHasPriority(sessionID)) {
+                clearChildApprovalReceipt(sessionID)
+            }
             return
         }
         activityTrackers.removeValue(forKey: sessionID)
@@ -15974,6 +15992,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         return SystemCommandRisk.detect(prompt.summary, cwd: cwd)
     }
+    private func setChildApprovalReceipt(_ receipt: CodexChildApprovalNavigation.Receipt?, for id: String) throws {
+        guard childApprovalReceipts[id] != receipt else { return }
+        var next = childApprovalReceipts
+        next[id] = receipt
+        try store.set("childApprovalReceipts", String(decoding: try JSONEncoder().encode(next), as: UTF8.self))
+        childApprovalReceipts = next
+    }
+    private func clearChildApprovalReceipt(_ id: String) {
+        do { try setChildApprovalReceipt(nil, for: id) }
+        catch { snapshot.health.auditError = error.localizedDescription }
+    }
+
+    private func rescheduleHeldScreenApproval(_ id: String, scheduledID: UUID) {
+        guard screens[id]?.scheduledID == scheduledID else { return }
+        screens[id]?.scheduledID = nil
+        guard !Task.isCancelled, let host = sessions[id]?.terminal, host == .terminal || host == .iterm else { return }
+        // A pending dialog can stay completely still after both apps are hidden.
+        // Re-enter the normal validation path even if no new frame arrives.
+        let delay = max(1, AutomationIPC.shared.readRetryDelay(host.title))
+        screens[id]?.retryAfter = Date().addingTimeInterval(delay)
+        scheduleScreenApproval(id)
+    }
+
     private func scheduleScreenApproval(_ id: String) {
         guard !hasOSPermissionWait(id) else {return}
         if systemSafetyStates[id]?.notice.isPending == true { scheduleSystemSafety(id); return }
@@ -15982,6 +16023,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
               session.channel.isScreen, !snapshot.paused,
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
               Self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
+        if let receipt = childApprovalReceipts[id] {
+            if receipt.matches(state.prompt) || !state.prompt.hasRequestBoundary {
+                let detail = "이 승인 요청은 이미 입력을 시도했습니다. 원래 터미널에서 결과를 확인해주세요."
+                screens[id]?.attempted = true
+                screens[id]?.reviewDetail = detail
+                sessions[id]?.pendingInTerminal = true
+                sessions[id]?.activityDetail = detail
+                return
+            }
+            clearChildApprovalReceipt(id)
+        }
         let scheduledRevision = revision
         let scheduledID = UUID()
         screens[id]?.scheduledID = scheduledID
@@ -15996,13 +16048,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 !(session.agent == .codex && CodexChildApprovalNavigation.requiresNavigation(state.raw))
             let inputHeld = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
             guard !Task.isCancelled, !inputHeld else {
-                if self.screens[id]?.scheduledID == scheduledID { self.screens[id]?.scheduledID = nil }
+                self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
             }
             let live = try? await Task.detached { try reader(session.tty, session.pid) }.value
             let heldAfterRead = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
+            if heldAfterRead {
+                self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
+                return
+            }
             guard !Task.isCancelled, self.automationRuntime.epoch(id) == epoch, !self.automationNeedsFreshScreen.contains(id),
-                  !self.hasOSPermissionWait(id),self.revision == scheduledRevision, !self.snapshot.paused, !heldAfterRead, !self.automaticInputBusy(id), self.sessions[id]?.automatic == true,
+                  !self.hasOSPermissionWait(id),self.revision == scheduledRevision, !self.snapshot.paused, !self.automaticInputBusy(id), self.sessions[id]?.automatic == true,
                   self.sessions[id] != nil,
                   self.sessions[id]?.channel == session.channel,
                   self.sessions[id]?.bridgeID == session.bridgeID,
@@ -16043,6 +16099,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     let delivery: TerminalDelivery
                     var navigatedChild: CodexChildApprovalNavigation.Outcome?
                     if childDialog {
+                        if let receipt = CodexChildApprovalNavigation.Receipt(prompt: current.prompt) {
+                            try self.setChildApprovalReceipt(receipt, for: id)
+                        }
                         let navigation = try await CodexChildApprovalNavigation.approve(target: target, initial: raw,
                             parentThreadID: session.codexApprovalBinding?.threadID, adapter: adapter, host: host, valid: { [weak self] in
                                 guard let self else { return false }
@@ -16050,6 +16109,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                                 return await self.codexChildNavigationValid(session, epoch: epoch, records: records)
                             })
                         delivery = navigation.delivery; navigatedChild = navigation
+                        if self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
                     } else {
                         delivery = try await Task.detached {
                             try adapter.dispatchInput(host,budget:10) { try approve(target, raw, kind) }
@@ -16071,7 +16131,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     if delivery == .sent { self.watchDeliveredApproval(id, dispatchID: scheduledID, generation: state.generation, requestIdentity: state.prompt.requestIdentity) }
                     if let navigation = navigatedChild, navigation.delivery == .sent {
-                        let result = navigation.approved ? "원래 대화에서 승인 입력 전달" : "처리된 승인창 정리"
+                        let result: String
+                        if navigation.confirmedFromOverlay { result = "승인 입력 전달" }
+                        else { result = navigation.approved ? "원래 대화에서 승인 입력 전달" : "처리된 승인창 정리" }
                         event.outcome = navigation.nextRequestVisible ? result + " · 다음 승인창 확인" : result
                         self.requestApprovalScreen(session)
                     } else if delivery == .inputHeld {
@@ -16081,17 +16143,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     self.log(event)
                 } catch is AutomationIPC.InputNotStarted {
+                    if childDialog, self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
                     self.retryUnsentApproval(id,dispatchID:scheduledID,generation:state.generation)
                     event.outcome = "승인 입력 미전달 · 연결이 비면 자동 재시도"
                     self.log(event)
                 } catch {
-                    if error is CodexChildApprovalNavigation.Interrupted,
-                       self.sessions[id]?.pid == session.pid, self.sessions[id]?.started == session.started {
-                        do { try self.setAutomatic(id, enabled: false) }
-                        catch { self.sessions[id]?.automatic = false }
-                        self.sessions[id]?.pendingInTerminal = true
-                        self.sessions[id]?.activityDetail = "하위 화면 조작 결과를 확인하지 못해 자동 승인을 껐습니다. 터미널을 확인한 뒤 다시 켜주세요."
-                    }
                     if Task.isCancelled || self.automationRuntime.epoch(id) != epoch {
                         event.outcome = "초기화 전 입력 확인 필요: \(error.localizedDescription)"
                         self.log(event); return

@@ -1,14 +1,15 @@
 import Foundation
 
-enum CodexChildApprovalNavigation {
+package enum CodexChildApprovalNavigation {
     struct Interrupted: LocalizedError {
         let reason: String
         var errorDescription: String? { reason }
     }
-    struct Outcome: Sendable {
+    package struct Outcome: Sendable {
         let delivery: TerminalDelivery
-        let approved: Bool
+        package let approved: Bool
         var nextRequestVisible = false
+        package var confirmedFromOverlay = false
     }
     struct Request: Equatable, Sendable {
         let label: String
@@ -44,6 +45,21 @@ enum CodexChildApprovalNavigation {
         guard let choice = lines.firstIndex(where: { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) != nil }) else { return nil }
         let original = PromptDetector.normalizedLines(prompt.dialog)
         return original[..<choice].enumerated().filter { thread?.contains($0.offset) != true && !lines[$0.offset].isEmpty }.map(\.element).joined(separator: "\n")
+    }
+    struct Receipt: Codable, Equatable {
+        let overlay: String
+        let contentHash: String
+
+        init?(prompt: ApprovalPrompt) {
+            guard let original = request(prompt.dialog) else { return nil }
+            overlay = prompt.requestIdentity
+            contentHash = PromptDetector.fingerprint(compact(original.content))
+        }
+        func matches(_ prompt: ApprovalPrompt) -> Bool {
+            if request(prompt.dialog) != nil { return prompt.requestIdentity == overlay }
+            guard let body = content(prompt) else { return false }
+            return PromptDetector.fingerprint(compact(body)) == contentHash
+        }
     }
     private static func mainReady(_ raw: String) -> Bool {
         guard PromptDetector.detect(raw, agent: .codex) == nil, QuestionDetector.detect(raw, agent: .codex) == nil else { return false }
@@ -89,7 +105,7 @@ enum CodexChildApprovalNavigation {
               Set(entries.map(\.id)).count == entries.count else { return nil }
         return entries
     }
-    static func approve(target: ScreenTarget, initial: String, parentThreadID: String?, adapter: ScreenHostAdapter, host: ScreenHost = .terminal,
+    package static func approve(target: ScreenTarget, initial: String, parentThreadID: String?, adapter: ScreenHostAdapter, host: ScreenHost = .terminal,
                         valid: @escaping @Sendable () async -> Bool) async throws -> Outcome {
         guard let original = request(initial) else { throw AppError.message("하위 요청의 화면 연결을 확인하지 못했습니다.") }
         func check() async throws {
@@ -129,10 +145,21 @@ enum CodexChildApprovalNavigation {
                 throw AppError.message("화면이 바뀌어 추가 키를 보내지 않았습니다. 터미널을 확인해주세요.")
             }
         }
+        func confirmOverlay() async throws -> Outcome {
+            // Terminal's tab-scoped approval validates the original dialog again and
+            // submits its selected first option without selecting or opening the tab.
+            let result = try await work {
+                try adapter.dispatchInput(host, budget: 10) { try adapter.approve(target, initial, .codex) }
+            }
+            return Outcome(delivery: result, approved: result == .sent, confirmedFromOverlay: result == .sent)
+        }
+        if host == .terminal && adapter.terminalIsInBackground() { return try await confirmOverlay() }
         let opened: TerminalDelivery
         do { opened = try await deliver(.init(kind: .characters, text: "o"), frame: initial) }
         catch let deferred as AutomationIPC.InputNotStarted { throw deferred }
         catch { throw Interrupted(reason: error.localizedDescription) }
+        // No navigation keystroke was sent if the tab was not focused.
+        if host == .terminal && opened == .missingTarget { return try await confirmOverlay() }
         guard opened == .sent else { return Outcome(delivery: opened, approved: false) }
         do {
             var frame = try await awaitFrame { raw in

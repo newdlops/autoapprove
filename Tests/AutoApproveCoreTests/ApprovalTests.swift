@@ -699,6 +699,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Codex approval reflow: fresh task question retires a stale permission",tests.testApprovalReflowFreshQuestionRetiresOldPermissionWithoutAnAnswer),
             ("Native typing: answered permission survives composer repaint",tests.testAnsweredPermissionSurvivesManualComposerRepaints),
             ("Native typing: host isolation and physical idle",tests.testNativeTypingActivitySeparatesHostsAndPhysicalIdle),
+            ("Native typing: uncertain child permission preserves the saved preference and the next request",tests.testChildApprovalUncertaintyPreservesPreferenceAcrossRestart),
+            ("Native typing: hidden Terminal confirms the selected Codex child approval without opening its thread",tests.testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus),
             ("Native typing: local input yields without disabling automation",tests.testNativeTypingYieldsApprovalWithoutDisablingAutomation),
             ("Native typing: input during process validation cancels dispatch",tests.testNativeTypingCancelsApprovalDuringProcessValidation),
             ("Native typing: new work and stable idle release the old receipt",tests.testAnsweredPermissionRetiresOnlyAfterRealResolution),

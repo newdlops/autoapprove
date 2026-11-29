@@ -361,31 +361,28 @@ extension ApprovalTests {
         for _ in 0..<12 {engine.receiveScreen(sessionID:id,raw:prompt,generation:"native-input");try await Task.sleep(for:.milliseconds(10))}
         try expectEqual(probe.inputs.count,0,"No automatic Return may overlap physical typing in the target host")
         try expect(engine.snapshot.sessions.first?.automatic == true)
-        activity.set(idle:2,bundle:ScreenHost.iterm.bundleID)
-        engine.receiveScreen(sessionID:id,raw:prompt,generation:"native-input")
-        try await waitForRecovery({probe.inputs.count == 1},"The pending permission resumes when local typing ends")
         activity.set(idle:0,bundle:"fixture.other-app")
+        try await waitForRecovery({probe.inputs.count == 1},"A held iTerm approval resumes in the background without another frame")
         engine.receiveScreen(sessionID:id,raw:recoveryPrompt("echo background-input"),generation:"native-input")
         try await waitForRecovery({probe.inputs.count == 2},"Typing elsewhere preserves background approval speed")
     }
     func testNativeTypingCancelsApprovalDuringProcessValidation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-native-typing-"+UUID().uuidString)
         let probe = ApprovalRecoveryProbe(),activity = NativeTypingActivity(),gate = NativeTypingValidationGate()
-        activity.set(idle:2,bundle:ScreenHost.iterm.bundleID)
+        activity.set(idle:2,bundle:ScreenHost.terminal.bundleID)
         let records = ProcessDiscovery.parse("82001 1 ttys891 82001 82001 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
-        var session = ProcessDiscovery.sessions(records)[0];session.terminal = .iterm;session.channel = .itermScreen
+        var session = ProcessDiscovery.sessions(records)[0];session.terminal = .terminal;session.channel = .terminalScreen
         let adapter = ScreenHostAdapter(screens:{_ in TerminalSnapshot()},approve:{target,raw,_ in try probe.approve(target,raw)},reveal:{_ in nil})
-        let engine = try ApprovalEngine(paths:AppPaths(directory:root),processReader:{gate.wait();return records},screenAdapters:[.iterm:adapter],nativeKeyboardActivity:activity.activity)
+        let engine = try ApprovalEngine(paths:AppPaths(directory:root),processReader:{gate.wait();return records},screenAdapters:[.terminal:adapter],nativeKeyboardActivity:activity.activity)
         defer {gate.release();engine.stop();try? FileManager.default.removeItem(at:root)}
         engine.updateDiscovery([session],records:records);try engine.setAutomatic(session.id,enabled:true)
         let prompt = recoveryPrompt("echo queued-input")
         engine.receiveScreen(sessionID:session.id,raw:prompt,generation:"queued-input")
         try await waitForRecovery({gate.started},"The approval must be waiting for process identity validation")
-        activity.set(idle:0,bundle:ScreenHost.iterm.bundleID);gate.release()
+        activity.set(idle:0,bundle:ScreenHost.terminal.bundleID);gate.release()
         try await Task.sleep(for:.milliseconds(60));try expectEqual(probe.inputs.count,0,"Physical typing that starts during async validation cancels dispatch")
-        activity.set(idle:2,bundle:ScreenHost.iterm.bundleID)
-        engine.receiveScreen(sessionID:session.id,raw:prompt,generation:"queued-input")
-        try await waitForRecovery({probe.inputs.count == 1},"The same pending permission remains usable afterward")
+        activity.set(idle:0,bundle:"fixture.other-app")
+        try await waitForRecovery({probe.inputs.count == 1},"A hold during validation resumes in a hidden Terminal without another frame")
     }
     func testAnsweredPermissionRetiresOnlyAfterRealResolution() async throws {
         let probe = ApprovalRecoveryProbe()
