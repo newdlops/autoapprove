@@ -77,6 +77,9 @@ public struct TerminalChoiceQuestion: Codable, Equatable, Sendable {
         let prompt = PromptDetector.detect(screen, agent: agent, prepared: prepared)
         let request = QuestionDetector.detect(agent: agent, prepared: prepared)
         guard prompt != nil || request?.phase == .approval else { return nil }
+        // A visible execution menu can be reported even when its transcript boundary is ambiguous.
+        // Keep the complete permission parser authoritative for selecting a Codex shell response.
+        if prompt == nil, request?.requiresValidatedCommand == true { return nil }
         return detect(screen, agent: agent, prepared: prepared, permissionPrompt: nil, request: request, allowPermission: true)
     }
 

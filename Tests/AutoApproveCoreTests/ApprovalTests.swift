@@ -619,6 +619,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: background job oversight",tests.testBackgroundJobOversight),
             ("Session groups: a task turns on worker automatic approval",tests.testGroupTaskTurnsOnWorkerAutomaticApproval),
             ("Session groups: a worker choice question reaches the parent and is answered",tests.testGroupWorkerChoiceQuestionReachesParentAndIsAnswered),
+            ("Session groups: ambiguous Codex execution reports a local approval route", tests.testAmbiguousCodexExecutionReportsLocalApprovalRoute),
             ("Group recovery: urgent permission and priority reply preserve a running Codex Goal",tests.testActiveGoalReceivesUrgentPermissionsWithoutInterrupt),
             ("Session groups: list badges tell leaders from members",tests.testSessionGroupBadgesForSessionLists),
             ("Session groups: session list tree nests members and keeps order",tests.testSessionListTreeNestsGroupsAndKeepsOrder),

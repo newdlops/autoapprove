@@ -1211,6 +1211,67 @@ extension ApprovalTests {
         try await checkWorkerPermissionDelivery(parentAgent: .claude)
     }
 
+    @MainActor func testAmbiguousCodexExecutionReportsLocalApprovalRoute() async throws {
+        let paths = AppPaths(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: paths.directory) }
+        let records = ProcessDiscovery.parse("""
+        100571 1 fixture71 100571 100571 Wed Oct 28 12:00:00 2026 /fixture/codex
+        100572 1 fixture72 100572 100572 Wed Oct 28 12:00:00 2026 /fixture/codex
+        """)
+        let ids = Dictionary(uniqueKeysWithValues: records.map { ($0.pid, UUID().uuidString.lowercased()) })
+        let sessions = records.map { record -> AgentSession in
+            var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started, tty: "/dev/" + record.tty, cwd: "/tmp", terminal: .iterm)
+            session.phase = .idle
+            session.channel = .itermScreen
+            return session
+        }
+        let members = sessions.map { SessionGroupLiveSession(session: $0, conversationID: ids[$0.pid], providerHome: paths.directory.path).member }
+        let group = SessionGroup(name: "Routing fixture", members: members, leaderMemberID: members[0].id)
+        let task = SessionGroupAssignment(groupID: group.id, workerMemberID: members[1].id, parentMemberID: members[0].id,
+            workerSessionID: sessions[1].id, parentSessionID: sessions[0].id, task: "Inspect fixture")
+        var state = SessionGroupOrchestration(assignments: [task])
+        state.markDelivered(task.id)
+        try SessionGroupStore(directory: paths.directory).save([group])
+        try AuditStore(path: paths.database).set(SessionGroupOrchestration.storeKey, String(decoding: JSONEncoder().encode(state), as: UTF8.self))
+        let writer = GroupTerminalWriter()
+        let adapter = ScreenHostAdapter(screens: { targets in TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: writer.screen($0.tty)) }) },
+            approve: { _, _, _ in .missingTarget }, reveal: { _ in nil }, input: { target, _, _, input in writer.send(target, input) })
+        let engine = try ApprovalEngine(paths: paths, processReader: { records }, screenAdapters: [.iterm: adapter],
+            codexGroupReader: { r in ids[r.pid].map { .init(threadID: $0, database: paths.directory.path + "/thread_history_1.sqlite") } }, isolateByDefault: true)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let worker = sessions[1]
+        let screen = "• Ran fixture\n  └ response\n    ```\n\nWould you like to run the following command?\nEnvironment: local\nReason: Read fixture?\n$ echo fixture\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\nPress enter to confirm or esc to cancel"
+        writer.show(screen, on: worker.tty)
+        engine.receiveScreen(sessionID: worker.id, raw: screen, generation: "fixture", source: .itermScreen)
+        func call(_ tool: String, _ extra: JSONObject = [:]) async throws -> JSONObject {
+            let params: JSONObject = ["owner": UUID().uuidString, "tool": tool, "groupID": group.id.uuidString,
+                                      "sessionID": sessions[0].id, "memberID": members[1].id.uuidString]
+            return try await engine.mcpAction(params.merging(extra) { _, new in new })
+        }
+        let status = try await call("get_group_status", ["view": "overview"])
+        let rows = (status["groups"] as? [JSONObject])?.first?["members"] as? [JSONObject]
+        let member = try unwrapGroup(rows?.first { $0["id"] as? String == members[1].id.uuidString })
+        let route = try unwrapGroup(member["approvalRouting"] as? JSONObject)
+        try expectEqual(member["phase"] as? String, "approval")
+        try expectEqual(route["state"] as? String, "local")
+        try expectEqual(route["taskID"] as? String, task.id.uuidString)
+        let requestID = try unwrapGroup(route["requestID"] as? String)
+        try expect(route["observedAt"] as? String != nil && route["messageID"] == nil)
+        let response = try await call("get_group_messages", ["unansweredOnly": true, "category": "permissionRequest"])
+        try expectEqual((response["messages"] as? [JSONObject])?.count, 0)
+        do {
+            _ = try await call("answer_group_question", ["choice": 1, "questionID": requestID])
+            throw AppError.message("An unverified command menu was accepted")
+        } catch let error as RemoteHTTPError {
+            try expectEqual(error.status, 409)
+            try expectEqual(error.diagnostics?["requestID"], requestID)
+            try expectEqual(error.diagnostics?["reason"], route["reason"] as? String)
+        }
+        try expect(writer.writes(to: worker.tty).isEmpty)
+    }
+
     @MainActor func testActiveGoalReceivesUrgentPermissionsWithoutInterrupt() async throws {
         try await checkWorkerPermissionDelivery(parentAgent: .codex)
     }
@@ -1326,12 +1387,35 @@ extension ApprovalTests {
         writer.show("Finished\n" + glyph + " \n ? for shortcuts", on:leaderTTY)
         await engine.refreshScreens()
         let request = permissionMessage.text
+        func pendingPermissions() async throws -> [JSONObject] {
+            let result = try await call("get_group_messages", from: leader.id, ["unansweredOnly": true, "category": "permissionRequest"])
+            return try unwrapGroup(result["messages"] as? [JSONObject])
+        }
+        let questionID = try unwrapGroup(try await question()?["questionID"] as? String)
+        let pending = try await pendingPermissions()
+        try expectEqual(pending.count, 1)
+        try expectEqual(pending.first?["messageID"] as? String, permissionMessage.id.uuidString)
+        try expectEqual(pending.first?["questionID"] as? String, questionID)
+        let overview = try await call("get_group_status", from: leader.id, ["view": "overview"])
+        let rows = (overview["groups"] as? [JSONObject])?.first?["members"] as? [JSONObject]
+        let route = rows?.first { $0["id"] as? String == workerMember.id.uuidString }?["approvalRouting"] as? JSONObject
+        try expectEqual(route?["state"] as? String, "delegated")
+        try expectEqual(route?["requestID"] as? String, questionID)
+        try expectEqual(route?["messageID"] as? String, permissionMessage.id.uuidString)
         _ = try await call("ack_group_messages", from: leader.id, ["messageIDs": [permissionMessage.id.uuidString]])
         try expect(request.contains("echo fixture") && request.contains("1) Yes") && request.contains("사용자 승인으로 처리"))
         try expect(approvalScope.count > 200)
         try expectEqual(try await question()?["options"] as? [String], ["Yes", String(approvalScope.prefix(200)), "No"])
         let beforeApproval = writer.writes(to: workerTTY).count
-        let approved = try await call("answer_group_question", from: leader.id, ["choice": 1])
+        try expectEqual(try await pendingPermissions().first?["questionID"] as? String, questionID)
+        do {
+            _ = try await call("answer_group_question", from: leader.id, ["choice": 1, "questionID": "replaced-fixture"])
+            throw AppError.message("A stale question ID was accepted")
+        } catch let error as RemoteHTTPError { try expectEqual(error.status, 409) }
+        try expectEqual(writer.writes(to: workerTTY).count, beforeApproval)
+        let approved = try await call("answer_group_question", from: leader.id, ["choice": 1, "questionID": questionID])
+        try expectEqual(approved["questionID"] as? String, questionID)
+        try expect(try await pendingPermissions().isEmpty)
         try expectEqual(approved["permission"] as? Bool, true)
         try expectEqual(writer.writes(to: workerTTY).count, beforeApproval + 1)
         try await Task.sleep(for: .seconds(1.2))
@@ -1369,6 +1453,12 @@ extension ApprovalTests {
         }, "The worker must be waiting on the permission prompt")
         try await Task.sleep(for: .seconds(1.2))
         try expectEqual(messages().filter { $0.text.contains("[AutoApprove 그룹 승인 요청") }.count, 1, "A system change must stay with the user")
+        let localStatus = try await call("get_group_status", from: leader.id)
+        let currentMembers = (localStatus["groups"] as? [JSONObject])?.first?["members"] as? [JSONObject]
+        let local = currentMembers?.first { $0["id"] as? String == workerMember.id.uuidString }?["approvalRouting"] as? JSONObject
+        try expectEqual(local?["state"] as? String, "local")
+        try expect(local?["reason"] as? String != nil && local?["observedAt"] as? String != nil)
+        try expect(try await pendingPermissions().isEmpty)
     }
 
     func testSessionGroupBadgesForSessionLists() throws {

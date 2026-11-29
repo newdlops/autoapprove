@@ -4497,6 +4497,46 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
+    private func groupApprovalRouting(group: SessionGroup, member: SessionGroupMember, session: AgentSession?,
+                                      frame: GroupStatusScreen?, task: SessionGroupAssignment?) throws -> JSONObject {
+        var route: JSONObject = ["state": "local"]
+        func local(_ reason: String) -> JSONObject { route.merging(["reason": reason]) { _, new in new } }
+        guard let session else { return local("승인창이 열린 터미널과 그룹원의 대화를 연결하지 못했습니다. 원본에서 확인해주세요.") }
+        route["requestID"] = session.pendingRequestID
+        route["taskID"] = task?.id.uuidString
+        if let frame { route["observedAt"] = ISO8601DateFormatter().string(from: frame.observedAt) }
+        guard !snapshot.paused, !remoteInputStopped else { return local("자동화가 일시정지되어 있습니다.") }
+        if let risk = session.systemCommandRisk { return local(risk.detail) }
+        guard !hasOSPermissionWait(session.id), systemSafetyStates[session.id]?.notice.isPending != true else {
+            return local("시스템 권한 요청은 Mac에서 직접 확인해주세요.")
+        }
+        guard let task, task.status == .working, task.isDelivered, task.workerSessionID == session.id,
+              group.canDirect(task.parentMemberID, worker: member.id), !groupClearActive(group.id) else {
+            return local("이 승인 요청에 연결된 진행 중인 그룹 배정을 확인할 수 없습니다.")
+        }
+        guard let frame, frame.observedAt >= task.sentAt else { return local("현재 승인창의 내용을 확인할 수 없습니다. 원본 터미널에서 확인해주세요.") }
+        guard let choice = delegablePermission(session, screen: frame.raw) else {
+            return local("현재 화면에서 이전 출력과 승인 본문·선택지의 경계를 검증할 수 없습니다. 원본 터미널에서 확인해주세요.")
+        }
+        route["requestID"] = choice.id
+        route["questionID"] = choice.id
+        if let receipt = savedReply("terminalChoice:\(session.id):\(choice.id)"), !receipt.canRetry {
+            route["state"] = "responseRecorded"
+            route["reason"] = receipt.message
+        } else if let question = task.question, question.isPermission, question.matches(choice), let source = task.questionSource,
+                  let message = try groupMailbox().message(sourceKey: source), !message.inboxDeleted,
+                  message.groupID == group.id, message.senderID == member.id, message.recipientID == task.parentMemberID,
+                  message.lastResult != "superseded", !message.isExpired {
+            route["state"] = "delegated"
+            route["messageID"] = message.id.uuidString
+            route["observedAt"] = ISO8601DateFormatter().string(from: question.seenAt)
+        } else {
+            route["state"] = "pending"
+            route["reason"] = "현재 승인 요청이 그룹장 수신함에 등록되지 않았습니다."
+        }
+        return route
+    }
+
     private func groupOverview(_ group: SessionGroup, observed: [SessionGroupLiveSession], models: [String: SessionGroupModelSettings], state: SessionGroupOrchestration) throws -> JSONObject {
         let inbox = try groupMailbox().inboxOperations(groupID: group.id)
         let formatter = ISO8601DateFormatter()
@@ -4589,6 +4629,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                            let value = Int(footer[digits]), value <= 100 { row[field] = value }
                     }
                 }
+            }
+            if row["phase"] as? String == SessionPhase.approval.rawValue {
+                row["approvalRouting"] = try groupApprovalRouting(group: group, member: member, session: live?.session, frame: frame, task: task)
             }
             return row
         }
@@ -6520,7 +6563,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func enqueueGroupReports(reports: [SessionGroupAssignment], questions: [SessionGroupAssignment]) {
         let pending = reports.map { ($0, false, "report:" + $0.id.uuidString) } +
-            questions.compactMap { item in item.question.map { (item, true, "question:" + item.id.uuidString + ":" + $0.id) } }
+            questions.compactMap { item in item.questionSource.map { (item, true, $0) } }
         guard !pending.isEmpty else { return }
         let groups = try? SessionGroupStore(directory: paths.directory).load()
         let stored = try? groupMailbox().storedReportSources(pending.map { item, _, source in
@@ -6670,6 +6713,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             guard let current = sessions[worker.id], current.phase == worker.phase,
                   current.pendingRequestID == worker.pendingRequestID else { continue }
             let permission = worker.phase == .approval
+            guard !permission || item.isDelivered else { continue }
             guard let question = permission ? delegablePermission(sessions[worker.id] ?? worker) : frame.question,
                   question.reply == nil, savedReply("terminalChoice:\(worker.id):\(question.id)") == nil,
                   !question.options.isEmpty else { continue }
@@ -6887,7 +6931,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 "completedAt": assignment.completedAt.map(formatter.string(from:)) as Any? ?? NSNull(),
                 "summary": assignment.summary as Any? ?? NSNull(),
                 "question": assignment.question.map { question -> JSONObject in
-                    ["text": question.text, "options": question.options,
+                    ["questionID": question.id, "permission": question.isPermission, "text": question.text, "options": question.options,
                      "seenAt": formatter.string(from: question.seenAt)]
                 } as Any? ?? NSNull(),
                 "interruptRequested": assignment.interruptCheckpoint != nil, "workScope": assignment.workScope as Any? ?? NSNull(),
@@ -7444,7 +7488,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let unanswered = try GroupWaitRequest.flag(object, "unansweredOnly")
             guard !unanswered || direction == "inbox" else { throw RemoteHTTPError(400, "미응답 질문은 수신함에서 조회해주세요.") }
-            let messages = try unanswered ? groupMailbox().pendingReplies(group: groupID, member: mailbox.id, senders: group.members.map(\.id), after: after, limit: limit + 1, priority: priority, category: category) : groupMailbox().list(groupID: groupID, memberID: mailbox.id, outbox: direction == "outbox",
+            var permissionSources: [String] = []
+            if unanswered, category != .message {
+                let state = try groupOrchestration()
+                for member in group.members where group.canDirect(mailbox.id, worker: member.id) {
+                    guard let task = state.current(groupID: groupID, workerMemberID: member.id),
+                          task.parentMemberID == mailbox.id, task.isDelivered, task.status == .working,
+                          let question = task.question, question.isPermission, let source = task.questionSource,
+                          savedReply("terminalChoice:\(task.workerSessionID):\(question.id)")?.canRetry != false else { continue }
+                    permissionSources.append(source)
+                }
+            }
+            let messages = try unanswered ? groupMailbox().pendingReplies(group: groupID, member: mailbox.id, senders: group.members.map(\.id), after: after, limit: limit + 1, priority: priority, category: category, permissionSources: permissionSources) : groupMailbox().list(groupID: groupID, memberID: mailbox.id, outbox: direction == "outbox",
                 includeAcknowledged: object["includeAcknowledged"] as? Bool == true, after: after, limit: limit + 1, priority: priority, category: category)
             let page = Array(messages.prefix(limit))
             return ["groupID": groupID.uuidString, "memberID": mailbox.id.uuidString, "messages": page.map(\.json),
@@ -7532,7 +7587,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             var supplementalByGroup: [UUID:[UUID:JSONObject]] = [:]
             for summary in summaries {
                 guard let gid = (summary["id"] as? String).flatMap(UUID.init(uuidString:)), let rows = summary["members"] as? [JSONObject] else { continue }
-                for row in rows where row["phase"] as? String == "waitingOnBackground" || row["terminalPhase"] != nil {
+                for row in rows where row["phase"] as? String == "waitingOnBackground" || row["terminalPhase"] != nil || row["approvalRouting"] != nil {
                     if let mid = (row["id"] as? String).flatMap(UUID.init(uuidString:)) { supplementalByGroup[gid,default:[:]][mid] = row }
                 }
             }
@@ -7560,7 +7615,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             "canAssign": group.canDirect(callerMember.id, worker: member.id),
                             "task": groupTaskJSON(state.current(groupID: group.id, workerMemberID: member.id))]
                     if let summary = supplementalByGroup[group.id]?[member.id] {
-                        for key in ["phase","terminalPhase","taskStatus","assignmentStatus","backgroundRunning","backgroundJobs"] where summary[key] != nil {
+                        for key in ["phase","terminalPhase","taskStatus","assignmentStatus","backgroundRunning","backgroundJobs","approvalRouting"] where summary[key] != nil {
                             result[key] = summary[key]
                         }
                     }
@@ -7968,14 +8023,25 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   let choice = (object["choice"] as? NSNumber).flatMap({ CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.intValue }) else {
                 throw RemoteHTTPError(400, "그룹 ID, 구성원 ID와 선택지 번호(choice)를 지정해주세요.")
             }
-            let (_, _, callerMember, target, worker, current) = try await groupDirectWorker(object, groupID: groupID, memberID: memberID)
+            if object["questionID"] != nil, (object["questionID"] as? String)?.isEmpty != false {
+                throw RemoteHTTPError(400, "수신함에 표시된 questionID를 지정해주세요.")
+            }
+            let (group, _, callerMember, target, worker, current) = try await groupDirectWorker(object, groupID: groupID, memberID: memberID)
             guard groupWorkerActions.insert(worker.id).inserted else { throw RemoteHTTPError(409, "다른 요청이 이 구성원에게 전달 중입니다.") }
             defer { groupWorkerActions.remove(worker.id) }
-            guard let item = try groupOrchestration().current(groupID: groupID, workerMemberID: memberID), item.status == .working,
-                  let question = item.question else {
+            let task = try groupOrchestration().current(groupID: groupID, workerMemberID: memberID)
+            guard let item = task, item.status == .working, item.isDelivered, item.parentMemberID == callerMember.id,
+                  item.workerSessionID == worker.id, let question = item.question else {
+                if current.phase == .approval {
+                    let route = try groupApprovalRouting(group: group, member: target, session: current, frame: groupStatusScreen(current), task: task)
+                    throw RemoteHTTPError(409, route["reason"] as? String ?? "위임 승인 상태를 확인해주세요.", diagnostics: route.compactMapValues { $0 as? String })
+                }
                 throw RemoteHTTPError(409, "이 구성원은 답을 기다리는 질문이 없습니다. get_group_status로 현재 상태를 확인해주세요.")
             }
-            guard question.options.indices.contains(choice - 1) else {
+            if let requested = object["questionID"] as? String, requested != question.id {
+                throw RemoteHTTPError(409, "지정한 질문이 현재 요청과 다릅니다. 현재 질문과 선택지를 다시 확인해주세요.")
+            }
+            guard choice > 0, choice <= question.options.count else {
                 throw RemoteHTTPError(400, "선택지 번호는 1~\(question.options.count) 중에서 지정해주세요.")
             }
             // The worker must still be asking. A permission answer is the user's delegated approval.
@@ -7987,6 +8053,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw RemoteHTTPError(409, "자동 승인이 전체 일시정지 중이라 위임 승인을 하지 않습니다. 사용자가 재개한 뒤 다시 답하세요.")
             }
             let frame = try await remoteTerminal(sessionID: worker.id, realtime: true)
+            func verifyCurrentQuestion() throws {
+                try self.verifyGroupDirection(groupID, caller: callerMember, target: target)
+                guard let latest = try self.groupOrchestration().current(groupID: groupID, workerMemberID: memberID),
+                      latest.id == item.id, latest.status == .working, latest.question?.id == question.id,
+                      latest.parentMemberID == callerMember.id, latest.workerSessionID == worker.id else {
+                    throw RemoteHTTPError(409, "작업 배정 또는 질문이 바뀌었습니다. 현재 질문을 확인해주세요.", diagnostics: ["delivery": "not_started"])
+                }
+            }
+            try verifyCurrentQuestion()
             let fresh = question.isPermission ? delegablePermission(sessions[worker.id] ?? current) : frame.question
             guard let live = fresh, question.matches(live) else {
                 var state = try groupOrchestration(); state.clearQuestion(item.id); try saveGroupOrchestration(state)
@@ -7994,14 +8069,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let answer = question.options[choice - 1]
             _ = try await replyTerminalQuestion(current, object: ["questionID": question.id, "revision": frame.revision, "choice": choice - 1],
-                                                automaticAuthorization: { try self.verifyGroupDirection(groupID, caller: callerMember, target: target) }, authorizationSource: "세션 그룹",
+                                                automaticAuthorization: { try verifyCurrentQuestion() }, authorizationSource: "세션 그룹",
                                                 permission: question.isPermission)
-            var state = try groupOrchestration(); state.clearQuestion(item.id); try saveGroupOrchestration(state)
-            groupQuestionSeen[item.id] = nil
+            var state = try groupOrchestration()
+            if state.current(groupID: groupID, workerMemberID: memberID)?.question?.id == question.id {
+                state.clearQuestion(item.id)
+                try saveGroupOrchestration(state)
+                groupQuestionSeen[item.id] = nil
+            }
             log(AuditEvent(sessionID: worker.id, summary: "세션 그룹 작업 \(item.shortID)",
                            outcome: question.isPermission ? "그룹장 위임 승인" : "그룹 질문 답변",
                            source: "세션 그룹", tool: "answer_group_question", request: question.text, answer: answer))
-            return ["taskID": item.id.uuidString, "answer": answer, "permission": question.isPermission,
+            return ["taskID": item.id.uuidString, "questionID": question.id, "answer": answer, "permission": question.isPermission,
                     "message": (question.isPermission ? "사용자가 위임한 권한 승인에서" : "작업자의 질문에서") +
                         " ‘\(answer)’를 선택했습니다. 작업 완료 보고는 로컬 수신함에 저장됩니다. mailbox.inbox 또는 get_group_messages로 읽고 ack_group_messages로 수신 확인하세요."]
         case "ask_user":

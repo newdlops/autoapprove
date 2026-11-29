@@ -3,6 +3,7 @@ import Foundation
 public struct PendingScreenRequest: Sendable {
     public let phase: SessionPhase
     public let summary: String
+    var requiresValidatedCommand: Bool = false
 }
 
 public enum QuestionDetector {
@@ -29,16 +30,32 @@ public enum QuestionDetector {
         guard let selected else { return nil }
         let permissionHeading = PromptDetector.permissionHeading(Array(lines[..<selected]), agent: agent)
         let questionStart = lines[..<selected].lastIndex { $0.contains("?") || AutomaticQuestionDecision.isModelHeading($0) }
-        let start = permissionHeading.map { heading in
-            questionStart.map { $0 > heading.end ? $0 : heading.index } ?? heading.index
-        } ?? questionStart
+        let start = menuStart(permission: permissionHeading, latestQuestion: questionStart, lastOption: last) { lines[$0] }
         guard let start else { return nil }
         let dialog = Array(lines[start...])
         guard dialog.filter(PromptDetector.isOption).count >= 2,
               !dialog.contains(where: { $0.contains("```") }),
               !prepared.hasOpenCodeFence(beforeSuffixRow: start, in: suffix) else { return nil }
         let permission = permissionHeading?.index == start
-        return PendingScreenRequest(phase: permission ? .approval : .input, summary: String(dialog.joined(separator: "\n").prefix(4000)))
+        return PendingScreenRequest(phase: permission ? .approval : .input, summary: String(dialog.joined(separator: "\n").prefix(4000)),
+            requiresValidatedCommand: permission && agent == .codex && permissionHeading?.marker == commandHeading)
+    }
+
+    private static let commandHeading = "Would you like to run the following command?"
+
+    private static func menuStart(permission: (index: Int, end: Int, marker: String)?, latestQuestion: Int?,
+                                  lastOption: Int, line: (Int) -> String) -> Int? {
+        guard let permission else { return latestQuestion }
+        guard let latestQuestion, latestQuestion > permission.end else { return permission.index }
+        if permission.marker == commandHeading,
+           let first = ((permission.end + 1)...lastOption).first(where: { PromptDetector.isOption(line($0)) }),
+           latestQuestion < first,
+           ((permission.end + 1)..<first).contains(where: { line($0).hasPrefix("$ ") }),
+           let option = line(first).range(of: #"^[›❯»>]?\s*1\.\s+"#, options: .regularExpression),
+           YesNoConfirmation.codexTerminalLabel(String(line(first)[option.upperBound...])) == "Yes, proceed" {
+            return permission.index
+        }
+        return latestQuestion
     }
 
     static func clippedPermission(agent: AgentKind, prepared: DetectionLines) -> PendingScreenRequest? {
@@ -100,16 +117,15 @@ public enum QuestionDetector {
             return initial == 65 || initial == 87
         })
         let questionStart = (0..<selected).reversed().first { line($0).contains("?") || AutomaticQuestionDecision.isModelHeading(line($0)) }
-        let start = permissionHeading.map { heading in
-            questionStart.map { $0 > heading.end ? $0 : heading.index } ?? heading.index
-        } ?? questionStart
+        let start = menuStart(permission: permissionHeading, latestQuestion: questionStart, lastOption: last, line: line)
         guard let start else { return .absent }
         let dialog = (start..<spans.count).map(line)
         guard dialog.filter(PromptDetector.isOption).count >= 2,
               !dialog.contains(where: { $0.contains("```") }),
               !DetectionLines.codeFenceParity(bytes, before: spans[start].lowerBound) else { return .absent }
         return .request(PendingScreenRequest(phase: permissionHeading?.index == start ? .approval : .input,
-            summary: String(dialog.joined(separator: "\n").prefix(4000))))
+            summary: String(dialog.joined(separator: "\n").prefix(4000)),
+            requiresValidatedCommand: permissionHeading?.index == start && permissionHeading?.marker == commandHeading))
     }
 
     public static func hookSummary(tool: String, input: JSONObject, message: String? = nil) -> String {

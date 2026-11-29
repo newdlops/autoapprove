@@ -49,6 +49,7 @@ public struct SessionGroupAssignment: Codable, Equatable, Identifiable {
         self.workerSessionID = workerSessionID; self.parentSessionID = parentSessionID
         self.task = task; self.sentAt = sentAt; status = .working; pendingDelivery = true
     }
+    var questionSource: String? { question.map { "question:" + id.uuidString + ":" + $0.id } }
     public var isDelivered: Bool { pendingDelivery != true }
     var canReplace: Bool {
         status == .working || (isDelivered && (status == .completed || status == .reported))
@@ -358,16 +359,16 @@ public struct SessionGroupOrchestration: Codable, Equatable {
             let options = question.options.enumerated().map { "\($0.offset + 1)) \(oneLine($0.element))" }.joined(separator: " ")
             if question.isPermission {
                 return "[AutoApprove 그룹 승인 요청 \(items.count + offset + 1)/\(total)] '\(title(item))' 세션이 작업 \(item.shortID) 중에 권한 승인을 기다립니다. " +
-                    "요청: \(oneLine(question.text)) 선택지: \(options) 사용자가 승인을 위임했으므로 이 세션의 선택이 사용자 승인으로 처리됩니다."
+                    "questionID=\(question.id) 요청: \(oneLine(question.text)) 선택지: \(options) 사용자가 승인을 위임했으므로 이 세션의 선택이 사용자 승인으로 처리됩니다."
             }
             return "[AutoApprove 그룹 질문 \(items.count + offset + 1)/\(total)] '\(title(item))' 세션이 작업 \(item.shortID) 중에 답을 기다립니다. " +
-                "질문: \(oneLine(question.text)) 선택지: \(options)"
+                "questionID=\(question.id) 질문: \(oneLine(question.text)) 선택지: \(options)"
         }
         var guide: [String] = []
         if !questions.isEmpty {
             let kinds = questions.contains { $0.question?.isPermission == true }
                 ? (questions.contains { $0.question?.isPermission == false } ? "질문과 승인 요청은" : "승인 요청은") : "질문은"
-            guide.append("\(kinds) answer_group_question에 구성원 ID와 선택지 번호(choice)를 지정해 답하세요.")
+            guide.append("\(kinds) answer_group_question에 구성원 ID, questionID와 선택지 번호(choice)를 지정해 답하세요.")
         }
         if !items.isEmpty { guide.append("다음 작업이 정해졌으면 assign_group_task로 지시하세요.") }
         return (parts + guide).joined(separator: " ")

@@ -435,6 +435,18 @@ extension ApprovalTests {
             try expectNil(QuestionDetector.detect(questionFixture + "\n› New instruction", agent: agent))
             try expectNil(QuestionDetector.detect("```\n" + questionFixture + "\n```", agent: agent))
         }
+        let execution = permissionFixture.replacingOccurrences(of: "$ echo 한글", with: "Environment: local\nReason: Read the fixture?\n  $ echo 'fixture?'")
+        let ambiguous = "• Ran fixture\n  └ fixture output\n    ```\n\n" + execution
+        for screen in [execution, ambiguous] {
+            let request = QuestionDetector.detect(screen, agent: .codex)
+            try expectEqual(request?.phase, .approval)
+            try expect(request?.summary.hasPrefix("Would you like to run the following command?") == true)
+            try expectNil(TerminalChoiceQuestion.detect(screen, agent: .codex))
+        }
+        try expectNotNil(TerminalChoiceQuestion.detectPermission(execution, agent: .codex))
+        try expectNil(PromptDetector.detect(ambiguous, agent: .codex))
+        try expectNil(TerminalChoiceQuestion.detectPermission(ambiguous, agent: .codex))
+        try expectEqual(QuestionDetector.detect(execution + "\n" + questionFixture, agent: .codex)?.phase, .input)
         let selectedNo = permissionFixture.replacingOccurrences(of: "› 1.", with: "  1.").replacingOccurrences(of: "  2. No", with: "› 2. No")
         try expectNil(PromptDetector.detect(selectedNo, agent: .codex))
         try expectEqual(QuestionDetector.detect(selectedNo, agent: .codex)?.phase, .approval)

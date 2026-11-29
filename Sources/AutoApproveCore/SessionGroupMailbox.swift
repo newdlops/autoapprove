@@ -120,7 +120,7 @@ public struct SessionGroupMessage: Equatable {
         var result: JSONObject = ["messageID": id.uuidString, "sequence": sequence, "kind": kind.rawValue,
             "textBytes": text.utf8.count, "preview": snippet, "truncated": bytes < line.utf8.count,
             outbox ? "memberID" : "senderMemberID": (outbox ? recipientID : senderID).uuidString]
-        for key in ["state", "inReplyTo", "blocksProgress", "priority", "category"] { result[key] = full[key] }
+        for key in ["state", "inReplyTo", "blocksProgress", "priority", "category", "questionID", "taskID"] { result[key] = full[key] }
         if lastError != nil { result["hasDeliveryError"] = true }
         return result
     }
@@ -145,6 +145,13 @@ public struct SessionGroupMessage: Equatable {
         if let editedBy { value["editedByMemberID"] = editedBy.uuidString }
         if inboxDeleted { value["inboxDeleted"] = true }
         if isExpired { value["state"] = "expired" }
+        if kind == .choiceQuestion, category == .permissionRequest, let sourceKey {
+            let parts = sourceKey.split(separator: ":", maxSplits: 2)
+            if parts.count == 3, parts[0] == "question", UUID(uuidString: String(parts[1])) != nil {
+                value["taskID"] = String(parts[1])
+                value["questionID"] = String(parts[2])
+            }
+        }
         if let key = sourceKey, key.hasPrefix("answer:") { value["inReplyTo"] = String(key.dropFirst(7)) }
         if kind == .question { value["replyWith"] = ["inReplyTo": id.uuidString] }
         if sourceKey?.hasPrefix("decision:") == true { value["blocksProgress"] = true }
@@ -1039,21 +1046,35 @@ public final class SessionGroupMailbox {
     }
 
     package func pendingReplies(group: UUID, member: UUID, senders: [UUID], after: Int64 = 0, limit: Int = 51,
-                               priority: SessionGroupMessage.Priority? = nil, category: SessionGroupMessage.Category? = nil) throws -> [SessionGroupMessage] {
-        if category == .permissionRequest { return [] }
+                                priority: SessionGroupMessage.Priority? = nil, category: SessionGroupMessage.Category? = nil,
+                                permissionSources: [String] = []) throws -> [SessionGroupMessage] {
+        var kinds: [String] = []
+        var args = [group.uuidString, member.uuidString, String(after), String(decoding: try JSONEncoder().encode(senders), as: UTF8.self)]
+        if category != .permissionRequest {
+            kinds.append("""
+                (kind='question' AND NOT EXISTS(SELECT 1 FROM messages a WHERE a.source_key='answer:' || messages.id)
+                 AND NOT EXISTS(SELECT 1 FROM group_waits w WHERE w.group_id=messages.group_id
+                     AND json_extract(w.request,'$.decision')=messages.id AND w.state IN ('waiting','ready','expired'))
+                 AND (NOT EXISTS(SELECT 1 FROM group_waits w,json_each(w.request,'$.questions') q
+                          WHERE w.group_id=messages.group_id AND w.state='expired' AND q.value=messages.id)
+                      OR EXISTS(SELECT 1 FROM group_waits w,json_each(w.request,'$.questions') q
+                          WHERE w.group_id=messages.group_id AND w.state='waiting' AND q.value=messages.id)))
+                """)
+        }
+        if category != .message, !permissionSources.isEmpty {
+            kinds.append("(kind='choiceQuestion' AND category='permissionRequest' AND source_key IN (SELECT value FROM json_each(?)))")
+            args.append(String(decoding: try JSONEncoder().encode(permissionSources), as: UTF8.self))
+        }
+        guard !kinds.isEmpty else { return [] }
+        if let priority { args.append(priority.rawValue) }
+        args.append(String(limit))
         return try rows("""
-            WHERE group_id=? AND recipient_id=? AND sequence>? AND kind='question' AND sender_id IN (SELECT value FROM json_each(?))
-              AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired'
-              AND NOT EXISTS(SELECT 1 FROM messages a WHERE a.source_key='answer:' || messages.id)
-              AND NOT EXISTS(SELECT 1 FROM group_waits w WHERE w.group_id=messages.group_id
-                  AND json_extract(w.request,'$.decision')=messages.id AND w.state IN ('waiting','ready','expired'))
-              AND (NOT EXISTS(SELECT 1 FROM group_waits w,json_each(w.request,'$.questions') q
-                       WHERE w.group_id=messages.group_id AND w.state='expired' AND q.value=messages.id)
-                   OR EXISTS(SELECT 1 FROM group_waits w,json_each(w.request,'$.questions') q
-                       WHERE w.group_id=messages.group_id AND w.state='waiting' AND q.value=messages.id))
+            WHERE group_id=? AND recipient_id=? AND sequence>? AND sender_id IN (SELECT value FROM json_each(?))
+              AND inbox_deleted=0 AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired'
+              AND (\(kinds.joined(separator: " OR ")))
               \(priority == nil ? "" : "AND COALESCE(priority_override,requested_priority)=?")
             ORDER BY sequence LIMIT ?
-            """, [group.uuidString, member.uuidString, String(after), String(decoding: try JSONEncoder().encode(senders), as: UTF8.self)] + [priority?.rawValue].compactMap { $0 } + [String(limit)])
+            """, args)
     }
 
     static let priorityPrefix = "userButton:questionPriority:"
