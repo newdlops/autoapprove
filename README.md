@@ -815,11 +815,11 @@ NODE_OPTIONS=--use-system-ca bash scripts/build.sh
 
 ## 검증
 
-전체 Xcode가 없는 Command Line Tools 환경에서도 실행할 수 있도록 핵심 검증은 독립 Swift 실행 파일로 제공합니다.
+전체 Xcode가 없는 Command Line Tools 환경에서도 실행할 수 있도록 핵심 검증은 독립 Swift 실행 파일로 제공합니다. macOS 점검은 아래의 시스템 Python 경로를 쓰므로 asdf의 Python 버전을 따로 선택할 필요가 없습니다.
 
 ```sh
 swift build --disable-sandbox --cache-path .build/cache
-python3 scripts/check-watchdog.py .build/debug/autoapprove-checks
+/usr/bin/python3 scripts/check-watchdog.py .build/debug/autoapprove-checks
 node scripts/remote-traffic-check.mjs
 node scripts/discovery-update-check.mjs
 swift build -c release
@@ -848,6 +848,12 @@ node scripts/web-byte-count-check.mjs
 node scripts/codex-queue-transport-check.mjs --release
 node scripts/terminal-signing-check.mjs dist/AutoApprove.app
 node scripts/install-check.mjs
+```
+
+실제 Terminal에서 탭 추가와 승인 응답을 점검하려면 Terminal을 백그라운드로 보낸 뒤 아래 명령을 별도 실행 환경에서 실행합니다. 점검은 임시 창과 탭을 만들고 결과를 확인한 뒤 닫습니다. 환경 변수를 생략하면 건너뜁니다.
+
+```sh
+AUTOAPPROVE_LIVE_TERMINAL=1 node scripts/terminal-background-live-check.mjs --release
 ```
 
 `integration-check`는 임시 앱 데이터와 테스트 이벤트만 사용하며 기존 Claude 설정이나 사용자 세션에는 승인을 보내지 않습니다. `screen-integration-check`는 직접 만든 무동작 프로세스를 별도의 PTY에서 실행하고 가짜 확장으로 승인 메시지를 확인합니다. 실제 CLI의 화면 형식이나 VS Code UI 입력 성공을 검증하는 테스트는 아닙니다.

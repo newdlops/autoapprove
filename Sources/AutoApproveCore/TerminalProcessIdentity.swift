@@ -4,7 +4,7 @@ import Darwin
 
 /// Kernel identity of the built-in Terminal. AppKit's running-app registry is
 /// not an authority for whether an existing process is alive.
-public struct TerminalProcessIdentity:Equatable,Sendable {
+public struct TerminalProcessIdentity:Codable,Equatable,Sendable {
     public let pid:Int32
     public let startedSeconds:UInt64
     public let startedMicroseconds:UInt64

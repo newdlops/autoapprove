@@ -1,6 +1,7 @@
 // Feasibility only: an original TUI started through an owned, stable Unix relay.
 // Known fixture scope is NOT discovery of an arbitrary already-running client.
 import assert from 'node:assert/strict';
+import {fixtureCleanup, stopFixtureChild, stopFixtureDaemons} from './codex-fixture-cleanup.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -34,10 +35,6 @@ async function until(check,label){
  const end=Date.now()+45000;
  while(Date.now()<end){if(await check())return;if(tui&&!alive(tui))break;await delay(60);}
  await writeFile(root+'/failure-screen.txt',screen());throw Error('Owned retained-state timeout: '+label+' '+stderr.slice(-2000));
-}
-async function stop(p){
- if(!alive(p))return;const done=once(p,'exit');p.kill('SIGTERM');const timer=setTimeout(()=>p.kill('SIGKILL'),3000);
- try{await done;}finally{clearTimeout(timer);processes.delete(p);}
 }
 async function assertIsolatedHomes(){
  for(const home of [sourceHome,destinationHome])assert.equal(await stat(home+'/app-server-daemon/daemon.pid').then(()=>true,error=>{
@@ -106,6 +103,12 @@ async function startServer(home,socket,reuse=false){
  await request('initialize',{clientInfo:{name:'owned-retained-reconnect',version:'1'},capabilities:{experimentalApi:true}});ws.send(JSON.stringify({method:'initialized'}));
  return {process,request,events};
 }
+const cleanup=fixtureCleanup(async () => {
+ for(const pair of connections){pair.client.destroy();pair.upstream.destroy();}if(relayListening)relay.close();for(const ws of clients)ws.terminate();
+ for(const process of processes)await stopFixtureChild(process);provider.closeAllConnections();provider.close();terminal.dispose();
+ await stopFixtureDaemons(cli, root, [sourceHome, destinationHome]);
+ if(!kept)await rm(root,{recursive:true,force:true});
+});
 probe: try{
  // Keep live AutoApprove discovery from enrolling these throwaway homes.
  // The copied executable retains OpenAI's original signature and bytes; only
@@ -174,7 +177,7 @@ probe: try{
   // Bind after the original exits, so its normal pathname cleanup cannot
   // unlink the new listener. The original TUI's native retries bridge the gap.
   await rename(root+'/a.sock',root+'/original-a.sock');
-  await stop(source.process);
+  await stopFixtureChild(source.process);
   await new Promise(resolve=>relay.listen(root+'/a.sock',resolve));relayListening=true;
   await until(()=>relayConnections>0&&screen().includes(draftB)&&!screen().includes('Reconnecting'),'same-home cooperative direct-client enrollment');
   const methods=id=>[...new Set(tuiRequests.filter(r=>r.thread===id).map(r=>r.method))].sort();
@@ -317,7 +320,5 @@ probe: try{
  if(process.argv.includes('--keep-on-failure')){kept=true;console.error('Owned failure artifacts: '+root);}
  throw error;
 }finally{
- for(const pair of connections){pair.client.destroy();pair.upstream.destroy();}if(relayListening)relay.close();for(const ws of clients)ws.terminate();
- for(const process of processes)await stop(process);provider.closeAllConnections();provider.close();terminal.dispose();
- if(!kept)await rm(root,{recursive:true,force:true});
+ await cleanup();
 }

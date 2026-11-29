@@ -68,6 +68,18 @@ private actor LaunchLog {
         let before=try TerminalProfileStore.read(store.file(profile.id)),log=LaunchLog()
         let controller=SessionProfilesController(store:store,capture:{throw AppError.message("Unexpected capture")},activeSessions:{try await Task.sleep(for:.milliseconds(50));return await log.active()},launch:{entry,_ in await log.launch(entry)})
         await controller.reload();controller.selectedID=profile.id;await controller.waitForRepositories()
+        let cancelLog = LaunchLog()
+        let cancellable = SessionProfilesController(store:store, capture:{ [] }, activeSessions:{
+            try await Task.sleep(for:.seconds(10))
+            return await cancelLog.active()
+        }, launch:{entry,_ in await cancelLog.launch(entry)})
+        let pending = Task { await cancellable.restore(profile, selected:Set(entries.map(\.id))) }
+        while cancellable.restoreTask == nil { await Task.yield() }
+        cancellable.cancelRestore()
+        await pending.value
+        try check(!cancellable.busy && cancellable.restoreTask == nil && cancellable.error == nil, "Cancellation returns the controller to a ready state")
+        try check(await cancelLog.opened.isEmpty && cancellable.message?.contains("중단") == true,"A cancelled restore must not dispatch the first CLI")
+
         let windowLog=LaunchLog()
         let windows=SessionProfilesController(store:store,capture:{[]},activeSessions:{try await Task.sleep(for:.milliseconds(50));return await windowLog.active()},launch:{entry,_ in await windowLog.launch(entry)})
         await windows.reload();windows.selectedID=profile.id;await windows.waitForRepositories()

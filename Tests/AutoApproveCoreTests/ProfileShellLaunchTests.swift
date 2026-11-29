@@ -14,7 +14,11 @@ extension ApprovalTests {
         let entry = TerminalProfileEntry(title: "Fixture", agent: "claude", cwd: cwd.path, conversationID: UUID().uuidString.lowercased())
         let target = "/dev/ttys980"
         let finished = DispatchSemaphore(value: 0)
-        let tty = try await TerminalProfileLauncher.launch(entry, anchorTTY: "/dev/ttys979", openTab: { _, _ in target }, execute: { body, _ in
+        let file = try TerminalProfileCommandFile(command:entry.resumeCommand())
+        defer { file.withdraw() }
+        let script = try TerminalProfileLauncher.script(entry,targetTTY:target,command:"",commandFile:file,existingWindowID:22)
+        let reply = try AutomationIPC.shared.runInput(host:"Terminal",budget:3) {
+            let body = script
             try expect(!body.contains(entry.cwd) && !body.contains(entry.conversationID))
             let context = JSContext()!
             let shell: @convention(block) (String) -> Bool = { input in
@@ -37,28 +41,46 @@ extension ApprovalTests {
             context.setObject(shell, forKeyedSubscript: "deliver" as NSString)
             context.evaluateScript("""
             const ObjC={import:()=>{}}, tty='/dev/ttys980';
-            const tab={tty:()=>tty,processes:()=>['login','zsh'],busy:()=>false};
-            let front=31,active=true;
+            const tab={tty:()=>tty,processes:()=>['login','zsh'],busy:()=>false,contents:()=>'$ '};
+            let front=31,active=true,writes=0;
             const windows={id:()=>front===31?[31,22]:[22,31],tabs:{tty:()=>windows.id().map(id=>[id===22?tty:'/dev/ttys931'])},
               byId:id=>({id:()=>id,exists:()=>[22,31].includes(id),set index(value){if(value===1)front=id;},
                          tabs:{whose:query=>()=>id===22&&query.tty===tty?[tab]:[]}})};
             windows[0]={exists:()=>true,miniaturized:()=>false,selectedTab:()=>({tty:()=>front===22?tty:'/dev/ttys931'})};
             function Application(){return {windows,frontmost:()=>active,doScript:(line,options)=>{
               if(options.in!==tab || !deliver(line))throw Error('Fixture shell failed');
+              writes++;
               if(active)front=22;
             }};}
             """)
-            let held=try JSONSerialization.jsonObject(with:Data(context.evaluateScript(body)!.toString()!.utf8)) as! [String:Any]
-            try expectEqual(held["commandAttempted"] as? Bool,false)
-            try expectEqual(context.evaluateScript("front")?.toInt32(),31)
-            context.evaluateScript("active=false;")
-            guard let reply = context.evaluateScript(body)?.toString(), context.exception == nil else {
-                throw AppError.message("Background delivery script failed")
+            var now=0.0, reason:String?, reply=""
+            func awaitBackground(releaseAt:Double) throws {
+                try TerminalProfileLaunchObservation.sendWhenReady(clock:{now},pause:{now += $0},waitingReason:{reason},shellReady:{true}) {
+                    if now>=releaseAt {context.evaluateScript("active=false;")}
+                    guard let value=context.evaluateScript(body)?.toString(), context.exception == nil else {
+                        throw AppError.message("Background delivery script failed")
+                    }
+                    let row=try JSONSerialization.jsonObject(with:Data(value.utf8)) as! [String:Any]
+                    if row["waiting"] as? Bool == true {
+                        try expectEqual(row["commandAttempted"] as? Bool,false)
+                        reason=row["error"] as? String
+                        return false
+                    }
+                    reply=value
+                    return true
+                }
             }
+            do { try awaitBackground(releaseAt:.infinity);throw AppError.message("Unexpected delivery") }
+            catch {try expect(error.localizedDescription.contains("다른 Terminal 탭을 사용 중"))}
+            try expectEqual(context.evaluateScript("writes")?.toInt32(),0)
+            now=0
+            try awaitBackground(releaseAt:1)
+            try expectEqual(context.evaluateScript("writes")?.toInt32(),1)
             try expectEqual(context.evaluateScript("front")?.toInt32(), 31)
             return reply
-        })
-        try expectEqual(tty, target)
+        }
+        let result=try JSONSerialization.jsonObject(with:Data(reply.utf8)) as? [String:String]
+        try expectEqual(result?["tty"], target)
         try expect(await waitForFixtureSignal(finished, timeout: .seconds(2)))
         let lines = try String(contentsOf: cwd.appendingPathComponent("delivered"), encoding: .utf8).split(separator: "\n").map(String.init)
         try expectEqual(lines.count, 3)

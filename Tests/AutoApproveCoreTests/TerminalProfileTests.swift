@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 import JavaScriptCore
 import AutoApproveCore
 
@@ -218,6 +219,10 @@ extension ApprovalTests {
         let captured=try TerminalProfileNativeCapture.capture([left,right],visible:[82:bar],standalone:[],labels:[11:"First",12:"Second"])
         try expectEqual(captured.map(\.selected),[false,true])
         try expectEqual(captured.map(\.tabOrder),[0,1])
+        let mixed = TerminalNativeTabGroup(id: 8, tabs: [9, 11, 10, 12], selected: 12)
+        let sparse = try TerminalProfileNativeCapture.capture([left, right], visible: [82: mixed], standalone: [], labels: [9: "Shell 1", 11: "First", 10: "Shell 2", 12: "Second"])
+        try expectEqual(sparse.map(\.tabOrder), [1, 3], "Shell tabs count in saved ordinals")
+
         try expectEqual(Set(captured.map(\.windowID)).count,1)
         try expectThrows(try TerminalProfileNativeCapture.capture([left,right],visible:[82:bar],standalone:[],labels:[11:"First",12:"First"]))
 
@@ -281,11 +286,11 @@ extension ApprovalTests {
                 }
                 return try await recorder.launch(entry,anchor)
             })
-            try expectEqual(partial.map(\.phase),[.opened,knownNotSent ? .failed:.needsReview,.opened])
+            try expectEqual(partial.map(\.phase),knownNotSent ? [.opened,.failed,.opened]:[.opened,.needsReview,.needsReview])
             let targets=await recorder.anchors
-            try expectEqual(targets.count,2);try expectEqual(targets[1],"/dev/ttys980")
+            try expectEqual(targets,knownNotSent ? [nil,"/dev/ttys980"]:[nil])
             let retry=try await batchRestorer.restore(batchProfile,selected:Set(batch.map(\.id)),active:[],directoryExists:{_ in true},terminalIsOpen:{_ in true},launch:{try await recorder.launch($0,$1)})
-            try expectEqual(retry.map(\.phase),[.alreadyOpen,knownNotSent ? .opened:.needsReview,.alreadyOpen])
+            try expectEqual(retry.map(\.phase),knownNotSent ? [.alreadyOpen,.opened,.alreadyOpen]:[.alreadyOpen,.needsReview,.needsReview])
         }
         let closed=try await restorer.restore(profile,selected:[next.id],active:[],directoryExists:{_ in true},terminalIsOpen:{_ in false},launch:{entry,_ in await opened.add(entry.key);return "/dev/fixture-profile-new"})
         try expectEqual(closed.first?.phase,.opened);try expectEqual(await opened.keys.count,2)
@@ -319,29 +324,136 @@ extension ApprovalTests {
 
     func testRestoreSavedSlotInOriginalWindow() throws {
         let data = Data(#"{"windows":[{"id":14,"ttys":["/dev/ttys010"]},{"id":32,"ttys":["/dev/ttys020","/dev/ttys021"]}]}"#.utf8)
-        let slots = try JSONDecoder().decode(TerminalProfileSlots.self, from: data)
+        var slots = try JSONDecoder().decode(TerminalProfileSlots.self, from: data)
         var layout = TerminalProfileTabLayout(window: UUID(), windowOrder: 1, tabOrder: 1)
-        let existing = slots.destination(layout, anchor: nil)
-        try expectEqual(existing.tty, "/dev/ttys021")
-        try expectEqual(existing.windowID, 32)
+        slots.resolvePhysicalTabs(standalone: [14, 32], groups: [:])
+        let dirs = [0: "/first", 1: "/second"]
+        let terminal = TerminalProcessIdentity(pid: 91, startedSeconds: 12, startedMicroseconds: 34)
+        slots.owner = terminal
+        func target(_ anchor: String? = nil) -> (tty: String?, anchor: String?, windowID: UInt32?, requiredDirectory: String?) {
+            slots.destination(layout, anchor: anchor, savedDirectories: dirs)
+        }
+        try expectNil(target().windowID, "An unrelated busy window cannot receive a restore")
+        slots.shellDirectories = ["/dev/ttys020": "/first", "/dev/ttys021": "/other"]
+        try expectNil(target().windowID, "A different working directory is not evidence of the saved layout")
+        slots.shellDirectories["/dev/ttys021"] = "/second"
+        try expectEqual(target().tty, "/dev/ttys021")
+        try expectEqual(target().windowID, 32)
+        try expectEqual(target().requiredDirectory, "/second")
+        let rawTabs = Data(#"{"windows":[{"id":32,"ttys":["/dev/ttys021"]},{"id":14,"ttys":["/dev/ttys010"]},{"id":31,"ttys":["/dev/ttys020"]}]}"#.utf8)
+        var native = try JSONDecoder().decode(TerminalProfileSlots.self, from: rawTabs)
+        let strip = TerminalNativeTabGroup(id: 1, tabs: [2, 3], selected: 3)
+        native.resolvePhysicalTabs(standalone: [14], groups: [32: strip])
+        var cold = TerminalProfileTabLayout(window: UUID(), windowOrder: 0, tabOrder: 0)
+        native.shellDirectories = ["/dev/ttys021": "/second"]
+        try expectNil(native.destination(cold, anchor: nil, savedDirectories: [0: "/second"]).tty,
+                      "The selected Apple Event window can mask a busy native sibling")
+        native.shellDirectories["/dev/ttys020"] = "/first"
+        try expectEqual(native.destination(cold, anchor: nil, savedDirectories: dirs).windowID, 31,
+                        "Slot zero belongs to the hidden tab's scripting window")
+        cold.tabOrder = 1
+        let selected = native.destination(cold, anchor: "/dev/ttys020", savedDirectories: dirs)
+        try expectEqual(selected.tty, "/dev/ttys021")
+        try expectEqual(selected.windowID, 32)
+        let duplicateRows = Data(#"{"windows":[{"id":32,"ttys":["/dev/ttys021"]},{"id":14,"ttys":["/dev/ttys020"]},{"id":31,"ttys":["/dev/ttys020"]}]}"#.utf8)
+        var duplicated = try JSONDecoder().decode(TerminalProfileSlots.self, from: duplicateRows)
+        duplicated.owner = terminal
+        duplicated.resolvePhysicalTabs(standalone: [14], groups: [32: strip])
+        var moved = TerminalProfileTabLayout(window: UUID(), windowOrder: 0, tabOrder: 0)
+        moved.sourceProcess = terminal
+        moved.sourceWindowID = 14
+        moved.sourceTTY = "/dev/ttys020"
+        let insertion = duplicated.destination(moved, anchor: "/dev/ttys021", savedDirectories: dirs)
+        try expectNil(insertion.tty, "A repeated tty from a separate window is not a member of the selected strip")
+        try expectEqual(insertion.anchor, "/dev/ttys021")
+        try expectEqual(insertion.windowID, 32, "Append a new tab to the established window")
+        native.resolvePhysicalTabs(standalone: [], groups: [32: strip])
+        try expectNil(native.destination(cold, anchor: nil, savedDirectories: dirs).windowID,
+                      "Two unaccounted windows do not identify an inactive tab")
+        native.resolvePhysicalTabs(standalone: [14], groups: [32: TerminalNativeTabGroup(id: 1, tabs: [2, 3, 4], selected: 3)])
+        try expectNil(native.destination(cold, anchor: nil, savedDirectories: dirs).tty,
+                      "The entire native tab strip must be known")
+        let context = JSContext()!
+        context.evaluateScript("""
+            const moved = {tty:()=>'/dev/ttys021'};
+            const windows={byId:id=>({tabs:{whose:()=>()=>id===41?[moved]:[]},selectedTab:()=>moved,
+                set bounds(value){throw Error('unexpected window mutation')}})};
+            function Application(){return {running:()=>true,windows};}
+            """)
+        let placement = try TerminalProfileLauncher.placementScript(tty: "/dev/ttys021", windowID: 32, frame: .init(x: 0,y: 0,width: 600,height: 400))
+        context.evaluateScript(placement)
+        try expect(context.exception?.toString().contains("닫혔거나 이동") == true, "A moved tab must never reposition its new window")
         layout.windowOrder = 0
         layout.sourceWindowID = 32
         layout.sourceTTY = "/dev/ttys021"
-        try expectEqual(slots.destination(layout, anchor: nil).tty, "/dev/ttys021")
-        try expectEqual(slots.destination(layout, anchor: "/dev/ttys010").tty, "/dev/ttys021", "Native sibling tabs can each have their own window ID")
+        try expectNil(target().windowID, "A legacy window ID without a process lifetime is insufficient")
+        layout.sourceProcess = TerminalProcessIdentity(pid: 91, startedSeconds: 11, startedMicroseconds: 34)
+        try expectNil(target().windowID, "Terminal PID reuse invalidates saved window and device identities")
+        layout.sourceProcess = terminal
+        try expectEqual(target().tty, "/dev/ttys021")
+        try expectNil(target("/dev/ttys010").tty, "An established group must never jump to a different window")
+        try expectEqual(target("/dev/ttys010").windowID, 14)
+        var sibling = layout
+        sibling.sourceWindowID = 14
+        sibling.sourceTTY = "/dev/ttys010"
+        var missingOriginal = layout
+        missingOriginal.sourceTTY = "/dev/ttys099"
+        let grouped = slots.destination(missingOriginal, anchor: nil, savedDirectories: dirs, siblings: [sibling])
+        try expectEqual(grouped.anchor, "/dev/ttys010")
+        try expectEqual(grouped.windowID, 14)
         layout.sourceTTY = nil
         layout.tabOrder = 2
-        let missing = slots.destination(layout, anchor: "/dev/ttys020")
+        let missing = target("/dev/ttys020")
         try expectNil(missing.tty)
         try expectEqual(missing.anchor, "/dev/ttys020")
         try expectEqual(missing.windowID, 32)
-        let lost = slots.destination(layout, anchor: "/dev/ttys099")
+        let lost = target("/dev/ttys099")
         try expectNil(lost.tty)
         try expectEqual(lost.anchor, "/dev/ttys099")
         try expect(TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [14,36]))
         try expect(!TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [14,32,36]))
         try expect(!TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [32,36]))
         try expect(TerminalProfileTabOpener.sameWindowAfterAddingTab(anchor: 32, added: 36, before: [14,32], after: [36,45]), "An unrelated window can close or open during restore")
+    }
+
+    func testRestoreAllowsAliasesOnlyOutsideItsTarget() throws {
+        let old = "/dev/ttys010", new = "/dev/ttys011"
+        func fixture(duplicateNew: Bool) -> JSContext {
+            let context = JSContext()!
+            context.evaluateScript("""
+            const old='/dev/ttys010',created='/dev/ttys011',unrelated='/dev/ttys099';
+            const groups=[[unrelated],[unrelated],[old],[]];
+            const tab=tty=>({tty:()=>tty}), windows={id:()=>[1,2,3,4],tabs:{tty:()=>groups}};
+            windows.byId=id=>({id:()=>id,tabs:{whose:({tty})=>()=>groups[id-1].filter(v=>v===tty).map(tab)}});
+            function Application(){return {running:()=>true,frontmost:()=>false,windows,
+                doScript:()=>{groups[3].push(created);if(\(duplicateNew))groups[0].push(created);return tab(created);}};}
+            """)
+            return context
+        }
+        let create = try TerminalProfileLauncher.createWindowScript(profileEntry())
+        for duplicate in [false,true] {
+            let context = fixture(duplicateNew: duplicate)
+            func receipt(_ script: String) throws -> [String: Any] {
+                guard let result = context.evaluateScript(script)?.toString(), context.exception == nil,
+                      let object = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any] else {
+                    throw AppError.message(context.exception?.toString() ?? "Missing Terminal fixture receipt")
+                }
+                return object
+            }
+            let prepare = try TerminalProfileTabOpener.prepareScript(anchorTTY: old, select: false)
+            try expectEqual(try receipt(prepare)["windowID"] as? Int, 3)
+            let opened = try receipt(create)
+            if duplicate {
+                try expect(opened["error"] as? String != nil)
+                try expectEqual(opened["commandAttempted"] as? Bool, true)
+            } else {
+                try expectEqual(opened["tty"] as? String, new)
+                try expectEqual(opened["windowID"] as? Int, 4)
+            }
+            let select = try TerminalProfileLauncher.selectionScript("/dev/ttys099")
+            context.evaluateScript(select)
+            try expect(context.exception?.toString().contains("선택할 탭") == true)
+        }
     }
 
     func testTerminalProfileUncertainWindowDoesNotSplitSiblings() async throws {
@@ -409,8 +521,39 @@ extension ApprovalTests {
         let reader=ProfileReadFixture(records)
         let stale=try ApprovalEngine(paths:AppPaths(directory:directory.appendingPathComponent("stale")),questionTransport:transport,claudeRegistryReader:registry,processReader:{reader.read()},codexQueue:queue,terminalProfileLayoutReader:layout)
         defer {stale.stop()};stale.updateDiscovery(sessions,records:records)
-        var rejected=false;do {_ = try await stale.terminalProfileCandidates()} catch {rejected=true}
-        try expect(rejected,"A vanished or reused source cannot be captured after its async identity read")
+        let unavailable = try await stale.terminalProfileCandidates()
+        try expect(unavailable.count == records.count && unavailable.allSatisfy { $0.captureIssue != nil && !$0.entry.resumesConversation }, "Vanished or reused sources must remain visible as unconfirmed")
+        try TerminalProfileNewWindow.requireTabBar(forPendingTabs:1,visible:{false})
+        try TerminalProfileNewWindow.requireTabBar(forPendingTabs:3,visible:{true})
+        do {
+            try TerminalProfileNewWindow.requireTabBar(forPendingTabs:3,visible:{false})
+            throw AppError.message("Hidden tab bar did not stop multi-tab creation")
+        } catch { try expect(error.localizedDescription.contains("탭 막대 보기")) }
+
+        let many = (0..<20).map { index in
+            ProcessDiscovery.parse("\(101100+index) 1 profile\(index) \(101100+index) \(101100+index) Wed Oct 28 12:00:00 2026 /fixture/claude")[0]
+        }
+        let running = many.map { record in
+            var row = AgentSession(id:record.key,agent:.claude,pid:record.pid,started:record.started,tty:"/dev/"+record.tty,cwd:"/fixture",terminal:.terminal)
+            row.providerID=UUID().uuidString;return row
+        }
+        let registrations = running.map { ClaudeSessionRegistration(processID:$0.id,kind:"interactive",activity:.init(providerID:$0.providerID!,status:"idle",changedAt:Date())) }
+        let layoutReads = OSAllocatedUnfairLock(initialState:0)
+        let partial = try ApprovalEngine(paths:.init(directory:directory.appendingPathComponent("partial")),claudeRegistryReader:{_ in registrations},
+            processReader:{ layoutReads.withLock { $0 == 0 ? many : Array(many.dropLast()) } },
+            profileExecutionSettingsReader:{_ in nil},terminalProfileLayoutReader:{ ttys in
+                let first = layoutReads.withLock { count in count += 1; return count == 1 }
+                if first { throw AppError.message("Original fixture tab closed during capture") }
+                return try layout(ttys)
+            })
+        defer {partial.stop()}
+        partial.updateDiscovery(running,records:many,claudeRegistrations:registrations)
+        let captured = try await partial.terminalProfileSaveCandidates(readWindowLayout:true)
+        try expectEqual(layoutReads.withLock { $0 },2)
+        try expectEqual(captured.count,20)
+        try expectEqual(captured.filter { $0.captureIssue == nil && $0.entry.resumesConversation }.count,19)
+        try expect(captured.first(where:{$0.id==many.last?.key})?.captureIssue != nil)
+
     }
 
     func testTerminalProfileRestorationSkipsLayoutAndPickersAndSaveSharesLists() async throws {
@@ -520,8 +663,9 @@ extension ApprovalTests {
         let queue=CodexQueueTransport(list:{_ in []},delete:{_,_ in .init(removed:[])},conversations:{_,_ in [.init(id:"00000000-0000-4000-8000-000000000001",title:"원래 대화",name:"원래 대화")]})
         let engine=try ApprovalEngine(paths:AppPaths(directory:directory),questionTransport:transport,processReader:{[record]},codexQueue:queue,terminalProfileLayoutReader:{_ in [.init(tty:tty,windowID:77,windowOrder:0,tabOrder:0,customTitle:"⠦ 바뀐 대화 | project")]})
         defer {engine.stop()};engine.updateDiscovery([session],records:[record])
-        do {_ = try await engine.terminalProfileCandidates();throw AppError.message("A changed native title cannot save the previous conversation")}
-        catch {try expect(error.localizedDescription.contains("바뀌었습니다"))}
+        let rows = try await engine.terminalProfileCandidates()
+        try expect(rows.first?.captureIssue?.contains("바뀌었습니다") == true && rows.first?.entry.resumesConversation == false)
+
     }
 
     func testTerminalProfileFreshTabTitleRepairsStartupCaptureAndActiveDeduplication() async throws {
@@ -554,10 +698,17 @@ extension ApprovalTests {
         let log=FreshProfileLaunchRecorder()
         _ = try await TerminalProfileRestorer().restore(profile,selected:Set(profile.entries.map(\.id)),active:[],directoryExists:{_ in true},launch:{try await log.launch($0,$1)})
         for id in ids {try expect(await log.commands.contains {$0.contains("'resume' '"+id+"'")})}
-        for index in sessions.indices {sessions[index].terminalTitle=titles[index]}
-        let activeEngine=try ApprovalEngine(paths:AppPaths(directory:directory.appendingPathComponent("active")),questionTransport:transport,processReader:{records},codexQueue:queue)
+        for index in sessions.indices { sessions[index].terminalTitle = titles[(index + 1) % titles.count] }
+        var adapter = ScreenHostAdapter(screens: { _ in .init() }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil })
+        let freshTitles = Dictionary(uniqueKeysWithValues: zip(sessions.map(\.tty), titles))
+        adapter.profileTitles = { ttys in freshTitles.filter { ttys.contains($0.key) } }
+        let activeEngine=try ApprovalEngine(paths:AppPaths(directory:directory.appendingPathComponent("active")),questionTransport:transport,processReader:{records},screenAdapters:[.terminal:adapter],codexQueue:queue)
         defer {activeEngine.stop()};activeEngine.updateDiscovery(sessions,records:records)
+        await activeEngine.connectScreenHost(.terminal)
         let active=try await activeEngine.terminalProfileCandidates(includeLayout:false)
+        for (index, session) in sessions.enumerated() {
+            try expectEqual(active.first { $0.tty == session.tty }?.entry.conversationID, ids[index], "Restore must read the title of the original tab, even when polling kept another title")
+        }
         try expectEqual(Set(active.map(\.entry.conversationID)),Set(ids),"Restore preflight identifies named conversations, not just their home")
         let skipped=try await TerminalProfileRestorer().restore(profile,selected:Set(profile.entries.map(\.id)),active:active.map(\.entry),activeTerminalTTYs:Dictionary(uniqueKeysWithValues:active.map {($0.entry.key,$0.tty!)}),directoryExists:{_ in true},launch:{_,_ in throw AppError.message("An already running conversation must not launch")})
         try expect(skipped.allSatisfy {$0.phase == .alreadyOpen})
@@ -597,21 +748,19 @@ extension ApprovalTests {
                 terminalProfileLayoutReader:{ttys in tab.layout(ttys[0],renamed:scenario == "renamed")})
             defer { engine.stop() }
             engine.updateDiscovery([session],records:[record])
-            do {
-                let captured = try await engine.terminalProfileSaveCandidates(readWindowLayout:true)
-                try expectEqual(tab.lock.withLock { tab.reads },1)
-                try expectEqual(captured.first?.entry.conversationID,current)
-                if scenario == "renamed" { continue }
-                let fresh = try await engine.terminalProfileSaveCandidates(readWindowLayout:true,sessionIDs:[session.id],savedEntries:captured.map(\.entry))
-                try expect(["live","approvalOnly"].contains(scenario),"A conflicting live identity or a renamed tab was accepted")
-                try expectEqual(captured.first?.entry.conversationID,current)
-                try expectEqual(fresh.first?.entry.conversationID,current)
-                try expectEqual(fresh.first?.entry.executionSettings?.reasoningEffort,"high")
-                try expectEqual(engine.snapshot.sessions.first?.codexApprovalBinding?.threadID,previous)
-            } catch {
-                if scenario == "conflict", error.localizedDescription.contains("다릅니다") { continue }
-                throw error
+            let captured = try await engine.terminalProfileSaveCandidates(readWindowLayout:true)
+            try expectEqual(tab.lock.withLock { tab.reads },1)
+            if scenario == "conflict" {
+                try expect(captured.first?.captureIssue?.contains("다릅니다") == true && captured.first?.entry.resumesConversation == false)
+                continue
             }
+            try expectEqual(captured.first?.entry.conversationID,current)
+            if scenario == "renamed" { continue }
+            let fresh = try await engine.terminalProfileSaveCandidates(readWindowLayout:true,sessionIDs:[session.id],savedEntries:captured.map(\.entry))
+            try expectEqual(fresh.first?.entry.conversationID,current)
+            try expectEqual(fresh.first?.entry.executionSettings?.reasoningEffort,"high")
+            try expectEqual(engine.snapshot.sessions.first?.codexApprovalBinding?.threadID,previous)
+
         }
     }
 
@@ -787,5 +936,96 @@ extension ApprovalTests {
         for bad in ["Pre\nss enter to confir","Enter to confirm deletion","Press enter to confirm\nrun the command","Press enter to confirm or esc to cancel\n› ask again"] {
             try expectNil(PromptDetector.detect(heading+bad,agent:.codex))
         }
+    }
+}
+
+extension ApprovalTests {
+    func testProfileSettlingDeliveryAndCLIConfirmation() async throws {
+        let windows = UUID(), effects = ProfileLaunchEffects()
+        var entries = (0..<3).map { _ in profileEntry("claude") }
+        for i in entries.indices { entries[i].terminalTab = .init(window: windows,windowOrder: 0,tabOrder: i) }
+        let failed = entries[1].id, devices = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($0.element.id, "/dev/ttys98" + String($0.offset)) })
+        let restorer = TerminalProfileRestorer(terminalProcess: { nil })
+        let all = Set(entries.map(\.id)), profile = TerminalSessionProfile(name:"Slow shells",entries:entries)
+        let results = try await restorer.restore(profile,selected:all,active:[],directoryExists:{ _ in true },launch:{ entry, _ in
+            var now = 0.0, submissions = 0
+            try TerminalProfileLaunchObservation.sendWhenReady(clock:{now},pause:{now += $0},shellReady:{now >= 10}) {
+                submissions += 1
+                return true
+            }
+            try expectEqual(now,10,"A ten-second shell initialization must fit for every tab")
+            try expectEqual(submissions,1,"No Apple event is needed while the foreground startup job runs")
+            guard let tty = devices[entry.id] else { throw AppError.message("Missing fixture tty") }
+            if entry.id == failed { throw TerminalProfileLaunchFailure(.notSent,.located(tty),"Fixture command not sent") }
+            effects.record(tty)
+            return tty
+        })
+        try expectEqual(results.map(\.phase),[.opened,.failed,.opened])
+        try expectEqual(effects.calls,["/dev/ttys980","/dev/ttys982"])
+        let uncertainInput = TerminalProfileRestorer(terminalProcess:{ nil })
+        let uncertainAttempts = ProfileLaunchEffects()
+        for _ in 0..<2 {
+            let rows = try await uncertainInput.restore(profile,selected:all,active:[],directoryExists:{_ in true},terminalIsOpen:{_ in true},launch:{entry,_ in
+                let tty = devices[entry.id]!
+                uncertainAttempts.record(tty)
+                if entry.id == failed { throw TerminalProfileLaunchFailure(.uncertain,.located(tty),"Lost acknowledgement") }
+                return tty
+            })
+            try expectEqual(Array(rows.map(\.phase).suffix(2)), [.needsReview,.needsReview])
+        }
+        try expectEqual(uncertainAttempts.calls,["/dev/ttys980","/dev/ttys981"],"A known tty does not make an uncertain command replayable")
+        let owner = OSAllocatedUnfairLock<TerminalProcessIdentity?>(initialState:nil)
+        let unconfirmed = TerminalProfileRestorer(terminalProcess: { owner.withLock { $0 } })
+        let creation = ProfileLaunchEffects()
+        for _ in 0..<2 {
+            let uncertain = try await unconfirmed.restore(profile,selected:all,active:[],directoryExists:{_ in true},launch:{_,_ in
+                creation.record("new-window")
+                owner.withLock { $0 = .init(pid:7,startedSeconds:100,startedMicroseconds:0) }
+                throw TerminalProfileLaunchFailure(.notSent,.unconfirmedWindow,"No reply after the window was created")
+            })
+            try expectEqual(uncertain.map(\.phase), [.needsReview,.needsReview,.needsReview])
+        }
+        try expectEqual(creation.calls,["new-window"], "An unacknowledged new-window action cannot be repeated on a second Restore click")
+        owner.withLock { $0 = .init(pid:7,startedSeconds:200,startedMicroseconds:0) }
+        let restarted = try await unconfirmed.restore(profile,selected:all,active:[],directoryExists:{ _ in true },launch:{entry,_ in devices[entry.id]!})
+        try expectEqual(restarted.map(\.phase),[.opened,.opened,.opened],"A complete Terminal restart resolves the previously unconfirmed window")
+        let gateEntered=DispatchSemaphore(value:0), releaseGate=DispatchSemaphore(value:0)
+        let holder=Task.detached {
+            try AutomationIPC.shared.runInput(host:"Terminal",budget:3) {
+                gateEntered.signal()
+                _ = releaseGate.wait(timeout:.now()+2)
+            }
+        }
+        try expect(gateEntered.wait(timeout:.now()+2) == .success)
+        let cancelledEntry=entries[0]
+        let beforeDispatch=Task.detached { try await TerminalProfileLauncher.launch(cancelledEntry,execute:{_,_ in
+            creation.record("unexpected-dispatch");return "{}"
+        }) }
+        try await Task.sleep(for:.milliseconds(150))
+        beforeDispatch.cancel()
+        do { _ = try await beforeDispatch.value; throw AppError.message("Cancelled launch unexpectedly completed") }
+        catch let failure as TerminalProfileLaunchFailure { try expectEqual(failure.tab,.unchanged) }
+        releaseGate.signal()
+        try await holder.value
+        try expectEqual(creation.calls,["new-window"])
+        do {
+            _ = try await TerminalProfileLauncher.launch(cancelledEntry,execute:{_,_ in throw CancellationError()})
+            throw AppError.message("Missing window acknowledgement")
+        } catch let failure as TerminalProfileLaunchFailure { try expectEqual(failure.tab,.unconfirmedWindow) }
+        var now = 0.0, probes = 0
+        do {
+            try TerminalProfileLaunchObservation.sendWhenReady(clock:{now},pause:{now += $0},shellReady:{true},submit:{probes += 1; return false})
+            throw AppError.message("Unexpected submission")
+        } catch { try expect(now >= 30 && probes <= 18,"Unready prompts must have a bounded Apple-event budget") }
+        let records=ProcessDiscovery.parse("123 1 ttys980 123 123 Sun Nov 29 20:00:00 2026 claude\n121 1 ttys980 121 121 Sun Nov 29 19:00:00 2026 /bin/zsh")
+        now=0
+        try TerminalProfileLaunchObservation.confirmCLI(entries[0],tty:"/dev/ttys980",timeout:3,clock:{now},pause:{now += $0},records:{_ in [records[0]]})
+        try expect(now >= 1.5)
+        now=0
+        var exited=false
+        do {
+            try TerminalProfileLaunchObservation.confirmCLI(entries[0],tty:"/dev/ttys980",timeout:3,clock:{now},pause:{now += $0},records:{_ in [records[now < 0.5 ? 0 : 1]]})
+        } catch { exited=true }
+        try expect(exited && now < 1.5,"An invalid conversation that exits immediately must not count as running")
     }
 }

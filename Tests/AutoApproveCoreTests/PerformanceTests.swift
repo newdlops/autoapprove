@@ -254,11 +254,15 @@ extension ApprovalTests {
     }
 
     func testBackgroundScreenResultsRejectChangedTargetsDisconnectAndCancellation() async throws {
-        for action in ["replace", "disconnect", "cancel"] {
+        for action in ["replace", "disconnect", "cancel", "newer frame", "newer frame before timeout"] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-screen-stale-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             let frames = DelayedLargeScreens(); defer { frames.finish() }
-            let adapter = ScreenHostAdapter(screens: { frames.read($0) }, approve: { _, _, _ in .missingTarget }, reveal: { _ in nil })
+            let adapter = ScreenHostAdapter(screens: { targets in
+                let result = frames.read(targets)
+                if action == "newer frame before timeout", frames.waiting { throw AutomationIPC.Failure.timeout }
+                return result
+            }, approve: { _, _, _ in .missingTarget }, reveal: { _ in nil })
             let engine = try ApprovalEngine(paths: AppPaths(directory: root), claudeRegistryReader: { _ in [] }, screenAdapters: [.terminal: adapter], nativeKeyboardActivity: .inactive)
             defer { engine.stop() }
             let session = AgentSession(id: "process:42:stale-large", agent: .codex, pid: 42, started: "old",
@@ -268,13 +272,18 @@ extension ApprovalTests {
             let deadline = ProcessInfo.processInfo.systemUptime + 1
             while !frames.waiting, ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try expect(frames.waiting)
+            let priorHealth = engine.snapshot.health.screen(.terminal).status
             if action == "replace" {
                 var changed = session; changed.pid = 43; changed.started = "new"; changed.tty = "/dev/fixture-replaced"
                 engine.updateDiscovery([changed], records: [])
             } else if action == "disconnect" { engine.disconnectScreenHost(.terminal) }
-            else { pending.cancel() }
+            else if action == "cancel" { pending.cancel() }
+            else { engine.receiveScreen(sessionID: session.id, raw: "Working on fixture\nesc to interrupt", generation: "fresh") }
             frames.finish(); await pending.value
-            try expect(engine.snapshot.sessions.allSatisfy { $0.systemCommandRisk == nil && $0.systemSafety == nil && $0.pendingSummary == nil }, "A stale or cancelled host result must not create an approval")
+            if action == "newer frame before timeout" {
+                try expectEqual(engine.snapshot.health.screen(.terminal).status, priorHealth, "An older read timeout cannot invalidate a newer observation")
+            }
+            try expect(engine.snapshot.sessions.allSatisfy { $0.systemCommandRisk == nil && $0.systemSafety == nil && $0.pendingSummary == nil }, "A stale host result after \(action) must not create an approval")
             try expect(engine.snapshot.events.isEmpty)
             try expectFalse(engine.snapshot.health.screen(.terminal).connecting)
         }

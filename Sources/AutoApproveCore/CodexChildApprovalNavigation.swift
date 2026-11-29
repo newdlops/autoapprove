@@ -115,11 +115,10 @@ package enum CodexChildApprovalNavigation {
             try Task.checkCancellation()
             guard await valid() else { throw AppError.message("원본 세션 또는 입력 상태가 바뀌어 화면 조작을 멈췄습니다.") }
         }
-        func work<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        func work<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
             try Task.checkCancellation()
             guard await valid() else { throw AutomationIPC.InputNotStarted(.invalidated) }
-            let task = Task.detached(priority: .userInitiated, operation: operation)
-            return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+            return try await operation()
         }
         func read() async throws -> String {
             try await check()
@@ -142,7 +141,7 @@ package enum CodexChildApprovalNavigation {
             throw AppError.message("하위 요청의 화면 이동 결과를 확인하지 못했습니다. 원래 터미널을 확인해주세요.")
         }
         func deliver(_ input: RemoteTerminalInput, frame: String) async throws -> TerminalDelivery {
-            try await work { try adapter.dispatchInput(host) { try adapter.input(target, frame, .codex, input) } }
+            try await work { try await adapter.dispatchInput(host) { try adapter.input(target, frame, .codex, input) } }
         }
         func send(_ input: RemoteTerminalInput, frame: String) async throws {
             guard try await deliver(input, frame: frame) == .sent else {
@@ -153,7 +152,7 @@ package enum CodexChildApprovalNavigation {
             // Terminal's tab-scoped approval validates the original dialog again and
             // submits its selected first option without selecting or opening the tab.
             let result = try await work {
-                try adapter.dispatchApproval(host, target: target, screen: initial, agent: .codex)
+                try await adapter.dispatchApproval(host, target: target, screen: initial, agent: .codex)
             }
             return Outcome(delivery: result, approved: result == .sent, confirmedFromOverlay: result == .sent)
         }
@@ -179,7 +178,7 @@ package enum CodexChildApprovalNavigation {
             if let prompt = PromptDetector.detect(frame, agent: .codex) {
                 guard content(prompt) == original.content else { throw AppError.message("하위 요청이 바뀌었습니다.") }
                 let expected = frame
-                let delivery = try await work { try adapter.dispatchApproval(host, target: target, screen: expected, agent: .codex) }
+                let delivery = try await work { try await adapter.dispatchApproval(host, target: target, screen: expected, agent: .codex) }
                 guard delivery == .sent else { throw AppError.message("하위 요청의 승인 입력을 전달하지 못했습니다.") }
                 approved = true
                 if original.belongsToMain {

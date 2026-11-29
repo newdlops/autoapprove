@@ -115,29 +115,26 @@ public enum ITermAdapter {
         """
     }
     @discardableResult public static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
-        if NativeKeyboardActivity.live.hasPriority(terminal:.iterm) {return .screenChanged}
-        let result = try javascript(approvalScript(target: target, expectedScreen: expectedScreen, agent: agent))
+        try approve(target: target, expectedScreen: expectedScreen, agent: agent, permit: nil)
+    }
+    static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> TerminalDelivery {
+        let result = try javascript(approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: permit))
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
         return delivery
     }
     public static func approvalScript(target: ScreenTarget, expectedScreen: String, agent: AgentKind) throws -> String {
-        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent)
+        try approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: nil)
+    }
+    package static func approvalScript(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> String {
+        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, permit: permit)
         data["jobPIDs"] = target.jobPIDs.map(Int.init)
         let literal = try AutomationScript.literal(data)
         return """
         (() => {
         const app = \(app); const target = \(literal);
         \(visibleFunction)
-        function normalize(text) { return String(text).normalize('NFC').replace(/\\r\\n?/g, '\\n'); }
-        function activeDialog(text) {
-          const lines = normalize(text).split('\\n');
-          while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-          if (target.agent === 'claude') return lines.join('\\n');
-          const heading = normalize(target.dialog).split('\\n')[0].trim();
-          let start = -1;
-          for (let index = 0; index < lines.length; index++) if (lines[index].trim() === heading) start = index;
-          return start < 0 ? null : lines.slice(start).join('\\n');
-        }
+        \(AutomationScript.approvalDialog)
+        \(AutomationScript.itermTypingGuard)
         function skipClosed(read) {
           try { return read(); } catch (error) {
             if (Number(error.errorNumber || error.number) === -1743 || String(error).includes('-1743')) throw error;
@@ -147,12 +144,14 @@ public enum ITermAdapter {
         if (app.running()) for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || [])
         for (const session of skipClosed(() => tab.sessions()) || []) {
           if (skipClosed(() => session.tty()) !== target.tty) continue;
-          if (activeDialog(visible(session)) !== normalize(target.dialog)) return 'screenChanged';
           // iTerm2 names the tab's foreground job. A shell or another command there is not the agent.
           let job = 0;
           try { job = Number(session.variable({named: 'jobPid'})) || 0; } catch (_) {}
           if (job > 0 && !target.jobPIDs.includes(job)) return 'agentMissing';
-          session.write({text: target.childOverlay ? '' : '1'});
+          if (inputHeld(target.tty)) return 'inputHeld';
+          if (session.tty() !== target.tty || activeDialog(visible(session)) !== normalize(target.dialog)) return 'screenChanged';
+          \(AutomationScript.consumeApprovalPermit)
+          session.write({text: ''});
           return 'sent';
         }
         return 'missingTarget';
@@ -323,8 +322,8 @@ public enum OrcaAdapter {
     }
     /// Orca has no atomic compare-and-write, so the frame is re-read immediately before the write.
     public static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
-        if NativeKeyboardActivity.live.hasPriority(terminal:.orca) {return .screenChanged}
         guard let handle = target.handle else { return .missingTarget }
+        if NativeKeyboardActivity.live.hasPriority(terminal:.orca) {return .screenChanged}
         let data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent)
         let dialog = data["dialog"] as? String ?? ""
         let current: String

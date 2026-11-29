@@ -2,17 +2,63 @@ import Foundation
 import os
 
 actor CodexProfileLaunchBatch {
+    struct Location: Sendable {
+        let tty: String
+        let windowID: UInt32
+        var requiredDirectory: String? = nil
+        var owner: TerminalProcessIdentity? = nil
+    }
+
     @TaskLocal static var current: CodexProfileLaunchBatch?
     private var verified: [String: (CodexNativePeerIdentity, CodexProfileLaunchRuntime)] = [:]
 
     private var initialSlots: TerminalProfileSlots?
-    nonisolated let openedTabs = OSAllocatedUnfairLock(initialState: [UUID: (tty: String, windowID: UInt32)]())
+    nonisolated let openedTabs = OSAllocatedUnfairLock(initialState: [UUID: Location]())
 
     nonisolated let pendingTabs = OSAllocatedUnfairLock(initialState: [UUID: TerminalProfileTabOpener.Pending]())
 
-    func terminalSlots() throws -> TerminalProfileSlots {
+    private let savedEntries: [UUID?: [TerminalProfileEntry]]
+
+    private let pendingCounts: [UUID?: Int]
+
+    init(entries: [TerminalProfileEntry] = [], pendingEntries: [TerminalProfileEntry] = []) {
+        pendingCounts = Dictionary(grouping: pendingEntries.filter { $0.host == .terminal }, by: { $0.terminalTab?.window }).mapValues(\.count)
+        savedEntries = Dictionary(grouping: entries.filter { $0.terminalTab != nil }, by: { $0.terminalTab?.window })
+    }
+
+    func destination(_ layout: TerminalProfileTabLayout, anchor: String?) throws -> (tty: String?, anchor: String?, windowID: UInt32?, requiredDirectory: String?) {
+        let entries = savedEntries[layout.window] ?? []
+        var directories: [Int: String] = [:]
+        for entry in entries {
+            if let tab = entry.terminalTab { directories[tab.tabOrder] = entry.cwd }
+        }
+        return try terminalSlots().destination(layout, anchor: anchor, savedDirectories: directories, siblings: entries.compactMap(\.terminalTab))
+    }
+
+    func pendingCount(for entry: TerminalProfileEntry) -> Int {
+        pendingCounts[entry.terminalTab?.window] ?? 0
+    }
+
+    func verifyTerminalOwner() throws {
+        guard let owner = initialSlots?.owner else { return }
+        guard TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
+    }
+
+    func reusableLocation(for entryID: UUID, inventory: () throws -> TerminalProfileSlots = { try TerminalProfileSlots.read() }) throws -> Location? {
+        guard let cached = openedTabs.withLock({ $0[entryID] }) else { return nil }
+        let current = try inventory()
+        if (cached.owner == nil || cached.owner == current.owner),
+           current.windows.contains(where: { $0.id == cached.windowID && $0.ttys.contains(cached.tty) }) { return cached }
+        _ = openedTabs.withLock { $0.removeValue(forKey: entryID) }
+        discardInitialSlots()
+        return nil
+    }
+
+    func discardInitialSlots() { initialSlots = nil }
+
+    private func terminalSlots() throws -> TerminalProfileSlots {
         if let initialSlots { return initialSlots }
-        let snapshot = try TerminalProfileSlots.read()
+        let snapshot = try TerminalProfileSlots.read(layouts: savedEntries.values.flatMap { $0.compactMap(\.terminalTab) })
         initialSlots = snapshot
         return snapshot
     }

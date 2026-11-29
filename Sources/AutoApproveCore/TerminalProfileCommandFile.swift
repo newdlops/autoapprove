@@ -1,10 +1,12 @@
 import Darwin
 import Foundation
+import os
 
-struct TerminalProfileCommandFile {
+package struct TerminalProfileCommandFile: Sendable {
+    private let withdrawn = OSAllocatedUnfairLock(initialState: false)
     let url: URL
 
-    init(command: String, directory: URL = FileManager.default.temporaryDirectory) throws {
+    package init(command: String, directory: URL = FileManager.default.temporaryDirectory) throws {
         var info = stat()
         guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
@@ -27,12 +29,16 @@ struct TerminalProfileCommandFile {
         }
     }
 
-    @discardableResult func withdraw() -> Bool {
-        unlink(url.path) == 0
+    @discardableResult package func withdraw() -> Bool {
+        withdrawn.withLock { revoked in
+            if !revoked { revoked = unlink(url.path) == 0 }
+            return revoked
+        }
     }
 
-    func waitForShell(timeout: TimeInterval = 5) throws {
-        try TerminalProfileReadiness.wait(timeout: timeout, message: "새 셸이 복원 명령을 읽지 않았습니다. 탭 상태를 확인한 뒤 다시 복원해주세요.") {
+    func waitForShell(timeout: TimeInterval = TerminalProfileLaunchObservation.timeout) throws {
+        let _: Bool = try TerminalProfileLaunchObservation.wait(timeout: timeout, message: "새 셸이 복원 명령을 읽지 않았습니다. 탭 상태를 확인한 뒤 다시 복원해주세요.") {
+            if withdrawn.withLock({ $0 }) { throw CancellationError() }
             var info = stat()
             if lstat(url.path, &info) == 0 { return nil as Bool? }
             if errno == ENOENT { return true }

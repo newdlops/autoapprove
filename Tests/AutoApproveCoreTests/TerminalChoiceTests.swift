@@ -53,13 +53,27 @@ extension ApprovalTests {
             return try probe.write(input)
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [record] }, screenAdapters: [.terminal:adapter], terminalInputAvailable: { false },
+        let history = AutomaticReplyProbe()
+        let transport = CodexReplyTransport(prepare: { _, q in await history.prepare(q, hold: true) }, send: { target, message in
+            await history.send(target, message)
+        })
+        let engine = try ApprovalEngine(paths: .init(directory: root), questionTransport: transport, processReader: { [record] }, screenAdapters: [.terminal:adapter], terminalInputAvailable: { false },
             terminalInputIdentity: { _ in identity }, nativeKeyboardActivity: .init(idleSeconds: { 0 }, frontmostBundle: { "com.apple.Terminal" }, inputTargetTTY: { _ in "/dev/other" }))
         defer { engine.stop(); try? FileManager.default.removeItem(at:root) }
         engine.automaticConfirmationDelay = 0.05
         engine.updateDiscovery([session], records:[record])
         try engine.setAutomatic(session.id, enabled:true)
+        let queued = QueuedQuestion(id: "async-choice", threadID: "fixture", title: "Which output?", options: ["JSON", "CSV"])
+        engine.updateCodexQuestions([.init(sessionID: session.id, questions: [queued])])
+        let sending = Task { try await engine.replyToQuestion(sessionID: session.id, questionID: queued.id, answer: "CSV") }
+        let deadline = Date().addingTimeInterval(3)
+        while await history.preparations == 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         await engine.connectScreenHost(.terminal)
+        try await Task.sleep(for: .milliseconds(160))
+        let contended = probe.sent
+        await history.release()
+        try await sending.value
+        try expect(contended.isEmpty, "A visible modal must wait for this session's history writer")
         let until = Date().addingTimeInterval(4)
         while probe.sent.isEmpty && Date() < until { try await Task.sleep(for:.milliseconds(60)) }
         try expectEqual(probe.sent.map(\.text), ["digit:1"], "The blocking native question must submit its one-time answer without a queue item")

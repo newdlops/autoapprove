@@ -113,6 +113,7 @@ struct SessionProfileEntryFilter:Equatable {
     private let launch:@Sendable (TerminalProfileEntry,String?) async throws -> String
     private let selectTab:@Sendable (String,String) async throws -> Void
     private let restorer=TerminalProfileRestorer()
+    @Published private(set) var restoreTask: Task<Void, Never>?
     private var savingProfileID: UUID?
     private var repositoryTask:Task<Void,Never>?
     private var repositoryGeneration=UUID()
@@ -252,20 +253,48 @@ struct SessionProfileEntryFilter:Equatable {
         selectedID=profile.id;draft=nil;message="‘\(profile.name)’ 저장 완료 · 대화 \(conversations)개 · 새 CLI \(profile.entries.count-conversations)개";error=nil
         await reload()
     }
+    func cancelRestore() {
+        guard let restoreTask, !restoreTask.isCancelled else { return }
+        restoreTask.cancel()
+        message = "복원을 중단하고 있습니다…"
+    }
+
     func restore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
-        guard !busy else {return};busy=true;error=nil;message="실행 중인 세션을 확인하고 있습니다…";results=[:]
-        defer {busy=false}
+        guard !busy else {return}
+        busy=true;error=nil;message="실행 중인 세션을 확인하고 있습니다…";results=[:]
+        let task = Task { await performRestore(profile, selected: selected) }
+        restoreTask = task
+        defer { restoreTask = nil; busy = false }
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func performRestore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
         do {
+            try Task.checkCancellation()
             let candidates=try await activeSessions(),active=candidates.map(\.entry)
+            try Task.checkCancellation()
             let anchors=Dictionary(candidates.compactMap {candidate in candidate.entry.host == .terminal ? candidate.tty.map {(candidate.entry.key,$0)}:nil},uniquingKeysWith:{first,_ in first})
             let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,launch:launch,selectTab:selectTab) { [weak self] result in
                 self?.results[result.id]=result
-                self?.message="\(self?.results.count ?? 0)/\(selected.count)개 처리"
+                if self?.restoreTask?.isCancelled != true { self?.message="\(self?.results.count ?? 0)/\(selected.count)개 처리" }
             }
-            let opened=values.filter {$0.phase == .opened}.count,skipped=values.filter {$0.phase == .alreadyOpen}.count,review=values.count-opened-skipped
-            message="복원 명령 \(opened)개 전달 · 이미 열린 항목 \(skipped)개 · 확인 필요 \(review)개"
+            try Task.checkCancellation()
+            let labels: [(TerminalProfileRestoreResult.Phase,String)] = [
+                (.opened,"실행 확인"), (.alreadyOpen,"이미 열림"), (.needsReview,"확인 필요"), (.failed,"실패")
+            ]
+            message = labels.compactMap { phase, label in
+                let count = values.filter { $0.phase == phase }.count
+                return count > 0 ? "\(label) \(count)개" : nil
+            }.joined(separator:" · ")
             try await restoreGroups(profile,values,candidates)
-        } catch {self.error=error.localizedDescription;message=nil}
+        } catch {
+            if Task.isCancelled {
+                message = "복원을 중단했습니다. 실행 확인 \(results.values.filter { $0.phase == .opened }.count)개"
+            } else {
+                self.error=error.localizedDescription
+                if results.isEmpty { message=nil }
+            }
+        }
     }
     func importProfile() {
         guard !busy else {return}

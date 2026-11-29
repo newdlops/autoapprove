@@ -68,11 +68,11 @@ extension ApprovalTests {
         context.setObject(wrapped,forKeyedSubscript:"current" as NSString)
         context.evaluateScript("var writes=[];var tab={tty:()=>'/dev/reflow',contents:()=>current,processes:()=>['codex']};function Application(){return {frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>[tab]}],doScript:value=>writes.push(value)};}")
         let script=try TerminalAdapter.approvalScript(tty:"/dev/reflow",expectedScreen:wrapped,agent:.codex)
-        try expectEqual(context.evaluateScript(script)?.toString(),"sent")
-        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(),"1")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"sent")
+        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(),"")
         for changed in [wrapped.replacingOccurrences(of:"synthetic_",with:"different_"),"Which environment?\n› 1. Staging\n  2. Production\nEnter to confirm or esc to cancel"] {
             context.setObject(changed,forKeyedSubscript:"current" as NSString)
-            try expectEqual(context.evaluateScript(script)?.toString(),"screenChanged")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"screenChanged")
         }
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),1,"A valid wrapped frame never authorizes a different command or an intervening question")
     }

@@ -161,7 +161,7 @@ extension ApprovalTests {
             var adapter = ScreenHostAdapter.live(host, terminalReader: { _ in .init() })
             adapter.terminalIsInBackground = { false }
             adapter.input = { _, _, _, _ in probe.record("navigation"); return .screenChanged }
-            adapter.approve = { _, raw, _ in
+            adapter.guardedApproval = { _, raw, _, _ in
                 guard raw == navigationOverlay else { return .screenChanged }
                 probe.record("confirm"); return .sent
             }
@@ -181,16 +181,16 @@ extension ApprovalTests {
             js.evaluateScript("""
             var writes=[];
             const session={tty:()=>'/dev/fixture',contents:()=>frame,processes:()=>['codex'],variable:()=>42,rows:()=>80,write:x=>writes.push(x.text)};
-            const tabs=()=>[{sessions:()=>[session]}];
+            const tabs=()=>[{...session,sessions:()=>[session]}];
             const windows=()=>[{tabs}];
             windows.tabs={whose:p=>()=>p.tty==='/dev/fixture'?[[session]]:[]};
             function Application(){return {frontmost:()=>false,running:()=>true,windows,doScript:x=>writes.push(x)}}
             """)
             let script = host == .terminal ? try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: navigationOverlay, agent: .codex)
                 : try ITermAdapter.approvalScript(target: target, expectedScreen: navigationOverlay, agent: .codex)
-            try expectEqual(js.evaluateScript(script)?.toString(), "sent")
+            try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
             js.setObject(navigationOwn, forKeyedSubscript: "frame" as NSString)
-            try expectEqual(js.evaluateScript(script)?.toString(), "screenChanged")
+            try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "screenChanged")
             try expectEqual(js.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]")
         }
     }
@@ -254,7 +254,7 @@ extension ApprovalTests {
             try expectEqual(probe.calls, inBackground ? ["confirm"] : ["check focus", "confirm"])
         }
         let script = try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: navigationOverlay, agent: .codex)
-        try expect(script.contains("\"submitSelected\":true"), "The overlay submits the selected option with a single Return")
+        try expect(script.contains("app.doScript('', {in:tab})"), "The overlay submits the selected option with a single Return")
     }
 #if DEBUG
     func testOfficialChildNavigationEngineReservationAndUncertainReplay() async throws {

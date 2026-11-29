@@ -119,10 +119,10 @@ extension ApprovalTests {
                         let target = ScreenTarget(tty:"/dev/fixture",jobPIDs:[42])
                         let script = iterm ? try ITermAdapter.approvalScript(target:target,expectedScreen:frame,agent:.codex)
                             : try TerminalAdapter.approvalScript(tty:target.tty,expectedScreen:frame,agent:.codex)
-                        try expectEqual(context.evaluateScript(script)?.toString(),"sent")
-                        try expectEqual(context.evaluateScript("JSON.stringify(writes)")?.toString(),iterm ? "[\"1\"]" : "[\"\"]")
+                        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"sent")
+                        try expectEqual(context.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]")
                         context.setObject(frame.replacingOccurrences(of:#"\u{4}"#,with:"changed argument"),forKeyedSubscript:"current" as NSString)
-                        try expectEqual(context.evaluateScript(script)?.toString(),"screenChanged")
+                        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"screenChanged")
                         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),1)
                         try expectNil(context.exception)
                     }
@@ -214,11 +214,11 @@ extension ApprovalTests {
                 let script = iterm
                     ? try ITermAdapter.approvalScript(target: ScreenTarget(tty: "/dev/fixture", jobPIDs: [42]), expectedScreen: screen, agent: .codex)
                     : try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: screen, agent: .codex)
-                try expectEqual(context.evaluateScript(script)?.toString(), "sent", "Escaped tool names and arguments survive final validation")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent", "Escaped tool names and arguments survive final validation")
                 try expectNil(context.exception)
-                try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), iterm ? "1" : "", "Submit the selected one-time option")
+                try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "", "Submit the selected one-time option")
                 context.setObject(screen.replacingOccurrences(of: payload, with: "\u{4}"), forKeyedSubscript: "current" as NSString)
-                try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged", "Literal escape text must differ from a real control byte")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged", "Literal escape text must differ from a real control byte")
                 try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 1)
             }
             try expect(PromptDetector.detect(screen.replacingOccurrences(of: payload, with: "other argument"), agent: .codex)?.requestIdentity != prompt?.requestIdentity)
@@ -243,11 +243,11 @@ extension ApprovalTests {
             try expect(prompt.summary.contains("Input: “" + payload + "”"))
             try expectEqual(prompt.dialog, original)
             let script = try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: screen, agent: .codex)
-            try expectEqual(context.evaluateScript(script)?.toString(), "sent", "Swift JSON and JXA must not decode literal escapes")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent", "Swift JSON and JXA must not decode literal escapes")
             try expectNil(context.exception)
-            try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "1", "Only the approval choice is written")
+            try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "", "Only Return submits the selected approval choice")
             context.setObject(original.replacingOccurrences(of: payload, with: "\u{4}"), forKeyedSubscript: "current" as NSString)
-            try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged", "A control character is different from its printed escape")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged", "A control character is different from its printed escape")
             try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 1)
             for columns in [80, 240] {
                 let grid = try OriginalTerminalScreen.render(ansi: "\u{1B}[33m" + original.replacingOccurrences(of: "\n", with: "\r\n") + "\u{1B}[0m", columns: columns, rows: 60, tty: "/dev/fixture")
@@ -416,9 +416,9 @@ extension ApprovalTests {
         context.setObject(edits, forKeyedSubscript: "current" as NSString)
         context.evaluateScript("var writes=[];var tab={tty:()=>'/dev/large',contents:()=>current,processes:()=>['codex']};function Application(){return {frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>[tab]}],doScript:value=>writes.push(value)};}")
         let script = try TerminalAdapter.approvalScript(tty: "/dev/large", expectedScreen: edits, agent: .codex)
-        try expectEqual(context.evaluateScript(script)?.toString(), "sent")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
         context.setObject(edits.replacingOccurrences(of: "file.swift", with: "other.swift"), forKeyedSubscript: "current" as NSString)
-        try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged")
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 1, "A long request cannot authorize different files")
         try expectEqual(PromptDetector.detect(permissionFixture, agent: .codex)?.dialog, PromptDetector.detect(permissionFixture.decomposedStringWithCanonicalMapping, agent: .codex)?.dialog)
         try expectNil(PromptDetector.detect(permissionFixture.replacingOccurrences(of: "Enter to confirm or esc to cancel", with: ""), agent: .codex))
@@ -453,7 +453,7 @@ extension ApprovalTests {
     }
 
     func testTerminalApprovalValidation() throws {
-        func check(_ current: String, expected: String = permissionFixture, agent: AgentKind = .codex, processes: [String] = ["codex"], tty: String = "/dev/fixture", windows: String = "[{tabs: () => [tab, tab]}]", delivery: String, writes: Int, input: String = "1") throws {
+        func check(_ current: String, expected: String = permissionFixture, agent: AgentKind = .codex, processes: [String] = ["codex"], tty: String = "/dev/fixture", windows: String = "[{tabs: () => [tab]}]", delivery: String, writes: Int, input: String = "") throws {
             let context = JSContext()!
             context.setObject(current, forKeyedSubscript: "current" as NSString)
             context.setObject(processes, forKeyedSubscript: "processes" as NSString)
@@ -463,7 +463,7 @@ extension ApprovalTests {
             var tab = {tty: () => tty, contents: () => current, processes: () => processes};
             function Application(id) { return {frontmost:()=>false,running: () => true, windows: () => \(windows), doScript: (value, options) => { if (options.in !== tab) throw Error('wrong target'); writes.push(value); }}; }
             """)
-            let result = context.evaluateScript(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: expected, agent: agent))
+            let result = context.evaluateTerminalFixture(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: expected, agent: agent))
             try expectNil(context.exception)
             try expectEqual(result?.toString(), delivery)
             try expectEqual(context.evaluateScript("writes.length")?.toInt32(), Int32(writes))
@@ -520,7 +520,7 @@ extension ApprovalTests {
             var tab = {tty: () => '/dev/fixture', contents: () => current, processes: () => ['codex']};
             function Application(id) { return {frontmost:()=>false,running: () => true, windows: () => \(windows), doScript: (value) => { \(write); }}; }
             """)
-            context.evaluateScript(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: permissionFixture, agent: .codex))
+            context.evaluateTerminalFixture(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: permissionFixture, agent: .codex))
             try expectNotNil(context.exception)
             try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 0)
         }
@@ -531,14 +531,25 @@ extension ApprovalTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let paths = AppPaths(directory: directory)
         let probe = TerminalReadProbe()
-        let reader: @Sendable ([String]) throws -> TerminalSnapshot = { _ in try probe.read() }
-        let initial = try ApprovalEngine(paths: paths, terminalReader: reader)
+        let record = ProcessDiscovery.parse("990061 1 ttys961 990061 990061 Tue Sep 22 15:00:00 2026 codex")[0]
+        let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/ttys961", cwd: directory.path, terminal: .terminal)
+        let adapter = ScreenHostAdapter(screens: { targets in
+            _ = try probe.read()
+            return TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: "Working") })
+        }, approve: { _, _, _ in .missingTarget }, reveal: { _ in nil })
+        func subject() throws -> ApprovalEngine {
+            let engine = try ApprovalEngine(paths: paths, processReader: { [record] }, screenAdapters: [.terminal: adapter])
+            engine.updateDiscovery([session], records: [record])
+            return engine
+        }
+        let initial = try subject()
         await initial.refreshTerminal()
         try expectEqual(probe.count, 0, "Never opt in without the user's connect action")
         await initial.connectTerminal()
         try expect(initial.snapshot.health.terminalRequested)
         try expect(initial.snapshot.health.terminalConnected)
-        let restarted = try ApprovalEngine(paths: paths, terminalReader: reader)
+        let restarted = try subject()
         try expect(restarted.snapshot.health.terminalRequested)
         await restarted.refreshTerminal()
         try expectEqual(probe.count, 2, "Reconnect on launch without asking for the same opt-in")
@@ -552,7 +563,7 @@ extension ApprovalTests {
         await restarted.connectTerminal()
         try expectEqual(probe.count, 4)
         restarted.disconnectTerminal()
-        let disconnected = try ApprovalEngine(paths: paths, terminalReader: reader)
+        let disconnected = try subject()
         await disconnected.refreshTerminal()
         try expectFalse(disconnected.snapshot.health.terminalRequested)
         try expectEqual(probe.count, 4, "An explicit disconnect must survive restart")

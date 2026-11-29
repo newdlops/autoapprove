@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {fixtureCleanup, stopFixtureChild, stopFixtureDaemons} from './codex-fixture-cleanup.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -51,6 +52,12 @@ const api=http.createServer(async(req,res)=>{
   for(const event of [{type:'response.created',response:{id:'fixture-'+requests,status:'in_progress',output:[]}},{type:'response.output_item.added',output_index:0,item},{type:'response.output_item.done',output_index:0,item},{type:'response.completed',response:{id:'fixture-'+requests,status:'completed',output:[item],usage:{input_tokens:1,output_tokens:1,total_tokens:1}}}])res.write('data: '+JSON.stringify(event)+'\n\n');res.end();
  } catch(error){console.error(String(error));res.writeHead(500);res.end(String(error));}
 });
+const cleanup=fixtureCleanup(async () => {
+ childQueried();await stopFixtureChild(child);api.closeAllConnections();api.close();
+ await new Promise(resolve=>socket.close(resolve));
+ await stopFixtureDaemons(codex, root, [home]);
+ await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+});
 try {
  await mkdir(home,{recursive:true});await mkdir(bridge,{recursive:true});
  await new Promise((resolve,reject)=>{socket.once('error',reject);socket.listen(path.join(bridge,'bridge.sock'),resolve);});
@@ -58,7 +65,7 @@ try {
  const config=`model="fixture-model"\nmodel_provider="fixture"\napproval_policy="never"\nsandbox_mode="read-only"\ncheck_for_update_on_startup=false\n[features]\nmulti_agent_v2=true\n[analytics]\nenabled=false\n[model_providers.fixture]\nname="Fixture"\nbase_url="http://127.0.0.1:${api.address().port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[mcp_servers.autoapprove]\ncommand=${JSON.stringify(relay)}\nargs=["mcp","--home",${JSON.stringify(bridge)}]\n`;
  await writeFile(path.join(home,'config.toml'),config,{mode:0o600});
  const env={...process.env,HOME:root,CODEX_HOME:home,OTEL_SDK_DISABLED:'true',NO_PROXY:'127.0.0.1,localhost'};
- child=spawn(codex,['-c','mcp_optional_startup_grace_ms=10000',...(serverMode?['app-server']:['--no-daemon','exec','--skip-git-repo-check','-C',root,'Query group fixture'])],{cwd:root,env,stdio:[serverMode?'pipe':'ignore','pipe','pipe']});
+ child=spawn(codex,['-c','mcp_optional_startup_grace_ms=10000',...(serverMode?['--no-daemon','app-server']:['--no-daemon','exec','--skip-git-repo-check','-C',root,'Query group fixture'])],{cwd:root,env,stdio:[serverMode?'pipe':'ignore','pipe','pipe']});
  let stderr='';child.stderr.on('data',x=>stderr=(stderr+x).slice(-6000));child.stdout.resume();
  const closed=once(child,'close');const timer=setTimeout(()=>child.kill('SIGTERM'),45000);let serverPID=child.pid;
  if(serverMode){
@@ -95,6 +102,5 @@ try {
   console.log('PASS owned real Codex exec: discovered MCP group tool and attributed its caller');
  }
 } finally {
- childQueried();if(child&&child.exitCode===null)child.kill('SIGTERM');api.closeAllConnections();api.close();
- await new Promise(resolve=>socket.close(resolve));await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+ await cleanup();
 }

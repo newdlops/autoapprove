@@ -12,18 +12,30 @@ public enum TerminalProfileAccessError:LocalizedError,Equatable {
     }
 }
 
+package enum TerminalProfileNewWindow {
+    // AppKit keeps the single-window tab-bar setting per NSWindow tabbing identifier.
+    package static func requireTabBar(forPendingTabs count: Int, visible: () -> Bool = {
+        let key = "NSWindowTabbingShoudShowTabBarKey-TTWindow-TTWindowController-TTWindowController-VT-FS"
+        return CFPreferencesCopyAppValue(key as CFString, TerminalProcessLookup.bundleID as CFString) as? Bool ?? false
+    }) throws {
+        guard count <= 1 || visible() else {
+            throw AppError.message("새 창에 여러 탭을 복원하려면 Terminal의 보기 메뉴에서 ‘탭 막대 보기’를 켠 뒤 다시 시도해주세요.")
+        }
+    }
+}
+
 public enum TerminalProfileReadiness {
-    @discardableResult public static func wait<Value>(timeout:TimeInterval = 1.5,message:String,
+    @discardableResult public static func wait<Value>(timeout:TimeInterval = 1.5,message:@autoclosure () -> String,
         clock:() -> TimeInterval = {ProcessInfo.processInfo.systemUptime},
-        pause:(TimeInterval) -> Void = {Thread.sleep(forTimeInterval:$0)},
+        pause:(TimeInterval) -> Void = {Thread.sleep(forTimeInterval:$0)}, interval:TimeInterval = 0.02,
         read:() throws -> Value?) throws -> Value {
         let deadline=clock()+timeout
         while true {
             try Task.checkCancellation()
             if let value=try read() {return value}
             let remaining=deadline-clock()
-            guard remaining>0 else {throw AppError.message(message)}
-            pause(min(0.02,remaining))
+            guard remaining>0 else {throw AppError.message(message())}
+            pause(min(interval,remaining))
         }
     }
 }
@@ -396,16 +408,18 @@ public enum TerminalProfileNativeCapture {
         for (id,members) in grouped {
             guard let baseline=original.first(where:{$0.id==id}),let representative=members.min(by:{$0.windowOrder<$1.windowOrder}) else {continue}
             let bounds=members.first(where: {states[$0.tty]?.selected==baseline.selected && $0.bounds != nil})?.bounds ?? members.compactMap(\.bounds).first
-            let ordered=members.sorted {a,b in
-                let left=states[a.tty]!,right=states[b.tty]!
-                return (baseline.tabs.firstIndex(of:left.selected)!,a.tabOrder)<(baseline.tabs.firstIndex(of:right.selected)!,b.tabOrder)
-            }
-            for (order,row) in ordered.enumerated() {
+            // AppKit exposes every tab in the strip, including ordinary shell tabs
+            // that are absent from the set of profile candidates.
+            for row in members {
+                guard let token = states[row.tty]?.selected, let nativeOrder = baseline.tabs.firstIndex(of: token) else {
+                    throw AppError.message("저장할 Terminal 탭의 순서를 확인하지 못했습니다.")
+                }
                 guard let index=result.firstIndex(where:{$0.tty==row.tty}) else {continue}
                 result[index].bounds=bounds
                 result[index].sourceWindowID=row.windowID
                 result[index].windowID=representative.windowID;result[index].windowOrder=representative.windowOrder
-                result[index].tabOrder=order;result[index].selected=row.selected && states[row.tty]!.selected==baseline.selected
+                result[index].tabOrder=baseline.tabs.count == 1 ? row.tabOrder : nativeOrder
+                result[index].selected=row.selected && states[row.tty]!.selected==baseline.selected
             }
         }
         return result

@@ -26,6 +26,16 @@ import AutoApproveCore
         let failure=SessionProfilesController(store:failureStore,capture:{[]},launch:{_,_ in throw RemoteHTTPError(409,"새 Terminal 탭의 화면 반영을 확인하지 못했습니다.",diagnostics:["command_delivery":"not_started","tab_creation":"unknown"])})
         await failure.reload();failure.selectedID=failureProfile.id;await failure.waitForRepositories()
         await failure.restore(failureProfile,selected:[failureEntry.id])
+        let pending = SessionProfilesController(store:failureStore,capture:{[]},activeSessions:{
+            try await Task.sleep(for:.seconds(20));return []
+        },launch:{_,_ in throw AppError.message("Cancelled fixture dispatched")})
+        await pending.reload();pending.selectedID=failureProfile.id;await pending.waitForRepositories()
+        let restore = Task { await pending.restore(failureProfile,selected:[failureEntry.id]) }
+        while pending.restoreTask == nil { await Task.yield() }
+        try await render(SessionProfilesWindow(controller:pending),name:"cancel-minimum",width:700,height:480,scheme:.light,root:root)
+        pending.cancelRestore()
+        await restore.value
+        try await render(SessionProfilesWindow(controller:pending),name:"cancelled-default",width:860,height:640,scheme:.dark,root:root)
         for (name,width,height) in [("failure-minimum",700,480),("failure-default",860,640),("failure-wide",1100,800)] {
             for (theme,scheme) in [("light",ColorScheme.light),("dark",ColorScheme.dark)] {
                 try await render(SessionProfilesWindow(controller:failure),name:name+"-"+theme,width:width,height:height,scheme:scheme,root:root)
@@ -67,6 +77,11 @@ import AutoApproveCore
         for scheme in [ColorScheme.light,.dark] {
             try await render(SessionProfileEditor(draft:draft,resolve:{_ in draft.candidates[0]},save:{_ in},cancel:{}),name:scheme == .dark ? "editor-dark":"editor-light",width:700,height:620,scheme:scheme,root:root)
         }
+        var partial=draft
+        partial.candidates[0].captureIssue = "배치를 읽는 동안 세션이 종료되었습니다."
+        partial.candidates[0].entry.executionSettings = nil
+        partial.candidates[1].entry.conversationID = "00000000-0000-4000-8000-000000000002"
+        try await render(SessionProfileEditor(draft:partial,resolve:nil,save:{_ in},cancel:{}),name:"editor-partial",width:700,height:620,scheme:.light,root:root)
         var invalid=draft;invalid.candidates[0].entry.conversationID="bad-id";invalid.candidates[1].entry.conversationID="00000000-0000-4000-8000-000000000002"
         try await render(SessionProfileEditor(draft:invalid,save:{_ in},cancel:{}),name:"editor-invalid-light",width:700,height:620,scheme:.light,root:root)
         print("PASS native profile views: 700×480 / 860×640 / 1100×800 light/dark, access denied, Terminal closed, empty, long error and optional/invalid conversation editor; synthetic data only")

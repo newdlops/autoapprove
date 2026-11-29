@@ -9,7 +9,64 @@ public struct SessionExitRecovery: Codable {
     public var conversationID: String?
     /// Older saved plans have no home evidence. Never substitute another login.
     public var codexLaunch: CodexSessionLaunch?
-    public var state: String = "ready"
+    /// The admission queue runs outside the engine actor. An opt-out can
+    /// revoke its original attempt until the final job check completes.
+    final class Attempt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        var mayWrite: Bool { lock.withLock { !cancelled } }
+    }
+
+    struct OriginalShellChanged: Error { let records: [ProcessRecord] }
+
+    public enum State: String, Codable {
+        case ready, scheduled, waitingForShell, launching, awaiting, unavailable, review, cancelled, recovered
+        public init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .review
+        }
+        var pending: Bool { self == .scheduled || self == .waitingForShell }
+        var status: String {
+            switch self {
+            case .launching: return "sending"
+            case .waitingForShell: return "scheduled"
+            default: return rawValue
+            }
+        }
+    }
+    public private(set) var state: State = .ready
+    /// Ended rows deliberately display automation as off. Preserve the user's
+    /// setting at exit independently of that presentation.
+    var automaticAtExit: Bool?
+    var mayResumeAutomatically: Bool {
+        // An older unavailable record could only have reached that state after an eligible launch.
+        automaticCancelled != true && (automaticAtExit ?? (state.pending || state == .unavailable || state == .awaiting))
+    }
+
+    mutating func transition(to state: State, after delay: TimeInterval? = nil, detail: String? = nil) {
+        self.state = state
+        deadline = delay.map { Date().addingTimeInterval($0) }
+        session.interruption?.recoveryStatus = state.status
+        if let detail { session.interruption?.recoveryDetail = detail }
+    }
+
+    static func userEndedClaudeSession(reason: String?) -> Bool {
+        // SessionEnd reasons are protocol values, including the legacy permission-mode exit.
+        ["clear", "resume", "logout", "prompt_input_exit", "bypass_permissions_disabled"].contains(reason ?? "")
+    }
+
+    func replacementProcesses(in records: [ProcessRecord], byPID: inout [Int32: ProcessRecord]?) -> [ProcessRecord] {
+        let candidates = records.filter { $0.tty == shell.tty && $0.agent != nil && $0.key != session.id }
+        guard !candidates.isEmpty else { return [] }
+        if byPID == nil { byPID = ProcessDiscovery.index(records) }
+        guard let byPID else { return [] }
+        return candidates.filter { candidate in
+            let chain = ProcessDiscovery.ancestors(of: candidate.parent, byPID: byPID)
+            guard let original = chain.firstIndex(where: { $0.key == shell.key }) else { return false }
+            return !chain[..<original].contains(where: { $0.agent != nil })
+        }
+    }
     public var deadline: Date?
     public var attempts: Int = 0
     /// An explicit opt-out after launch must not enable automation on the replacement CLI.
@@ -19,18 +76,25 @@ public struct SessionExitRecovery: Codable {
         self.session = session; self.shell = shell; executable = process.executable
         self.conversationID = conversationID.flatMap { UUID(uuidString:$0)?.uuidString.lowercased() }
     }
-    public static func isShell(_ record: ProcessRecord) -> Bool {
+    static let shellNames = ["zsh", "bash", "sh", "fish", "tcsh", "csh", "dash", "ksh"]
+    static let scriptShellNames = shellNames.joined(separator: "|")
+
+    private static func shellName(_ record: ProcessRecord) -> String {
+        if record.executable.hasPrefix("-") && !record.executable.contains("/") { return String(record.executable.dropFirst()) }
         let component = (record.executable as NSString).lastPathComponent
         // Dot/empty paths need current-directory resolution; embedded NULs
         // retain Foundation's legacy truncation. Ordinary names need no stat.
-        let name = component.isEmpty || component == "." || component == ".." || record.executable.utf8.contains(0)
+        return component.isEmpty || component == "." || component == ".." || record.executable.utf8.contains(0)
             ? URL(fileURLWithPath: record.executable).lastPathComponent : component
-        let shells=["zsh","bash","sh","fish","dash","ksh"]
-        if shells.contains(name) {return true}
-        // macOS login shells conventionally launch with argv[0] = "-zsh".
-        // Accept one marker on a bare known shell name, never arbitrary paths.
-        return record.executable.hasPrefix("-") && shells.contains(String(record.executable.dropFirst()))
     }
+    public static func isShell(_ record: ProcessRecord) -> Bool { shellNames.contains(shellName(record)) }
+
+    static func commandLine(_ quotedCommand: String, for shell: ProcessRecord) -> String {
+        // csh/tcsh perform history expansion even within a single-quoted word.
+        let name = shellName(shell)
+        return name == "csh" || name == "tcsh" ? quotedCommand.replacingOccurrences(of: "!", with: "\\!") : quotedCommand
+    }
+
     public static func conversation(in screen: String) -> String? {
         let pattern = #"^To continue this session, run codex resume ([0-9a-fA-F-]{36})\s*$"#
         for line in PromptDetector.normalizedLines(screen).suffix(40).reversed() {
@@ -43,17 +107,15 @@ public struct SessionExitRecovery: Codable {
         return nil
     }
     public static func emptyShellPrompt(_ screen: String) -> Bool {
-        guard let row = PromptDetector.normalizedLines(screen).last?.trimmingCharacters(in:.whitespaces),
-              !row.isEmpty, row.count < 1000, let last = row.last, "$%#❯➜".contains(last) else { return false }
-        // Agent composers and dialogs are never shell prompts.
-        return !row.hasPrefix("›") && !row.hasPrefix("❯") && !row.hasPrefix("API Error:") && !row.hasPrefix("■")
-    }
-    public static func restartShellPrompt(_ screen: String) -> Bool {
-        if emptyShellPrompt(screen) { return true }
         let lines = PromptDetector.normalizedLines(screen)
-        guard let last = lines.last?.trimmingCharacters(in: .whitespaces), ["❯", "›", "❱"].contains(last) else { return false }
-        let previous = lines.dropLast().last?.trimmingCharacters(in: .whitespaces) ?? ""
-        return !previous.hasPrefix("───") && !previous.hasPrefix("━━━")
+        guard let row = lines.last?.trimmingCharacters(in: .whitespaces),
+              !row.isEmpty, row.count < 1000 else { return false }
+        if ["❯", "›", "❱"].contains(row) {
+            let previous = lines.dropLast().last?.trimmingCharacters(in: .whitespaces) ?? ""
+            return !previous.hasPrefix("───") && !previous.hasPrefix("━━━")
+        }
+        guard let last = row.last, "$%#❯➜".contains(last) else { return false }
+        return !row.hasPrefix("›") && !row.hasPrefix("❯") && !row.hasPrefix("API Error:") && !row.hasPrefix("■")
     }
     public static func foregroundShell(in records:[ProcessRecord],tty:String)->ProcessRecord? {
         let shells=records.filter {$0.tty==tty && $0.isForeground && isShell($0)}
@@ -76,10 +138,11 @@ public struct SessionExitRecovery: Codable {
     }
     public var command: String? {
         guard let conversationID, UUID(uuidString:conversationID) != nil,
-              executable.hasPrefix("/"), !executable.unicodeScalars.contains(where:{$0.value < 32 || $0.value == 127}),
+              (executable.hasPrefix("/") || (session.agent == .claude && executable == "claude")),
+              !executable.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains),
               session.agent == .codex || session.agent == .claude else { return nil }
         let args = session.agent == .codex ? [executable,"resume",conversationID,CodexCapacityStop.resumeText]
             : [executable,"--resume",conversationID,CodexCapacityStop.resumeText]
-        return args.map(HookInstaller.quote).joined(separator:" ")
+        return Self.commandLine(args.map(HookInstaller.quote).joined(separator: " "), for: shell)
     }
 }

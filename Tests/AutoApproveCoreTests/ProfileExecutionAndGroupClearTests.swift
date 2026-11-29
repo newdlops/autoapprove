@@ -103,7 +103,7 @@ extension ApprovalTests {
         const app={frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>{throw Error('closed window')}},{tabs:()=>[other,chosen]},{tabs:()=>[alias]}],doScript:(text,options)=>{if(options.in!==chosen)throw Error('wrong tab');writes.push(text);}};
         function Application(){return app;}
         """)
-        let result=context.evaluateScript(script)?.toString() ?? ""
+        let result=context.evaluateTerminalFixture(script)?.toString() ?? ""
         try expect(context.exception == nil,context.exception?.toString() ?? "Background script failed")
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),conflict ? 0:1)
         if !conflict,agent == .claude {try expectEqual(context.evaluateScript("writes[0]")?.toString(),"/clear")}

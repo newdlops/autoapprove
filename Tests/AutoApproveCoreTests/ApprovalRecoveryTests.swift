@@ -74,7 +74,7 @@ private final class DeliveredFrameProbe:@unchecked Sendable {
 }
 
 extension ApprovalTests {
-    func testTerminalTimeoutRetriesOnlyBeforeDispatch() throws {
+    func testTerminalTimeoutRetriesOnlyBeforeDispatch() async throws {
         final class CapturedScript: @unchecked Sendable {
             let lock = NSLock()
             var text = ""
@@ -88,17 +88,22 @@ extension ApprovalTests {
         }
         let target = ScreenTarget(tty: "/dev/fixture"), raw = recoveryPrompt("pwd")
         let literal = String(decoding: try JSONSerialization.data(withJSONObject: raw, options: .fragmentsAllowed), as: UTF8.self)
-        for dispatched in [false, true] {
+        for (host, dispatched) in [(ScreenHost.terminal,false),(.terminal,true),(.iterm,false),(.iterm,true)] {
             let captured = CapturedScript()
             var adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil })
             adapter.guardedApproval = { target, screen, agent, permit in
-                let script = try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit)
+                let script = host == .iterm
+                    ? try ITermAdapter.approvalScript(target: target, expectedScreen: screen, agent: agent, permit: permit)
+                    : try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit)
                 captured.save("""
                     (() => {
                     let writes = 0;
-                    const tab = {tty:()=>'/dev/fixture', processes:()=>['codex'], contents:()=>\(literal)};
+                    const tab = {tty:()=>'/dev/fixture', processes:()=>['codex'], contents:()=>\(literal),
+                      rows:()=>100, variable:()=>0, write:x=>{if(x.text!=='')throw Error('Extra input');writes++}};
+                    tab.sessions=()=>[tab];
                     function Application() { return {running:()=>true,frontmost:()=>false,
                       windows:()=>[{tabs:()=>[tab]}],doScript:(s, opts)=>{if(opts.in!==tab)throw Error('Wrong tab');writes++}}; }
+                    \(terminalFixtureAddresses)
                     const status = \(script)
                     return status + ':' + writes;
                     })();
@@ -107,7 +112,7 @@ extension ApprovalTests {
                 throw AutomationIPC.Failure.timeout
             }
             do {
-                _ = try adapter.dispatchApproval(.terminal, target: target, screen: raw, agent: .codex)
+                _ = try await adapter.dispatchApproval(host, target: target, screen: raw, agent: .codex)
                 throw AppError.message("A missing reply cannot report successful delivery")
             } catch is AutomationIPC.InputNotStarted {
                 try expectFalse(dispatched, "An attempted write must stay uncertain")
@@ -158,6 +163,58 @@ extension ApprovalTests {
         try expectEqual(probe.inputs.count, 2)
     }
 
+    func testDisablingOneSessionWithdrawsOnlyItsPendingApprovalPermit() async throws {
+        final class Worker: @unchecked Sendable {
+            let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            private var calls: [String: [TerminalDelivery]] = [:]
+            private var first = true
+            func results(_ tty: String) -> [TerminalDelivery] { lock.withLock { calls[tty] ?? [] } }
+            func dispatch(_ target: ScreenTarget, _ raw: String, _ agent: AgentKind, _ permit: TerminalApprovalPermit) throws -> TerminalDelivery {
+                let shouldWait = lock.withLock { let wait = first; first = false; return wait }
+                if shouldWait {
+                    entered.signal()
+                    guard resume.wait(timeout: .now() + 5) == .success else { throw AppError.message("Session switch did not release the fixture") }
+                }
+                let js = JSContext()!
+                let consume: @convention(block) (String) -> Int32 = { unlink($0) }
+                js.setObject(consume, forKeyedSubscript: "consume" as NSString)
+                js.setObject(raw, forKeyedSubscript: "frame" as NSString)
+                js.setObject(target.tty, forKeyedSubscript: "originalTTY" as NSString)
+                js.evaluateScript("""
+                    var ObjC = {bindFunction:()=>{}}, $ = {unlink:consume};
+                    const tab = {tty:()=>originalTTY, processes:()=>['codex'], contents:()=>frame};
+                    function Application() { return {running:()=>true,frontmost:()=>false,windows:()=>[{tabs:()=>[tab]}],
+                      doScript:(s, opts)=>{if(s!=='' || opts.in!==tab)throw Error('Unexpected input')}}; }
+                    """)
+                let script = try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: raw, agent: agent, permit: permit)
+                let result = js.evaluateTerminalFixture(script)?.toString()
+                guard js.exception == nil, let result, let delivery = TerminalDelivery(rawValue: result) else {
+                    throw AppError.message("Guarded write failed: " + (js.exception?.toString() ?? result ?? "empty"))
+                }
+                lock.withLock { calls[target.tty, default: []].append(delivery) }
+                return delivery
+            }
+        }
+        let worker = Worker(), raw = recoveryPrompt("pwd")
+        let (engine, sessions, dir) = try recoveryEngine(ApprovalRecoveryProbe(), agents: [.codex, .codex],
+            nativeKeyboardActivity: .inactive, host: .terminal, guarded: { try worker.dispatch($0, $1, $2, $3) })
+        defer { worker.resume.signal(); engine.stop(); try? FileManager.default.removeItem(at: dir) }
+        let first = sessions[0], sibling = sessions[1]
+        engine.receiveScreen(sessionID: first.id, raw: raw, generation: "guarded")
+        try await waitForRecovery({ worker.entered.wait(timeout: .now()) == .success }, "The original approval reaches the held worker")
+        try engine.setAutomatic(first.id, enabled: false)
+        engine.receiveScreen(sessionID: sibling.id, raw: raw, generation: "independent")
+        worker.resume.signal()
+        try await waitForRecovery({ !worker.results(first.tty).isEmpty && !worker.results(sibling.tty).isEmpty }, "Both workers completed")
+        try expectEqual(worker.results(first.tty), [.missingTarget], "Turning off automatic responses withdraws the permit before the write")
+        try expectEqual(worker.results(sibling.tty), [.sent], "The sibling retains its own authorization")
+        try engine.setAutomatic(first.id, enabled: true)
+        let deadline = Date().addingTimeInterval(5)
+        while worker.results(first.tty).count == 1 && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try expectEqual(worker.results(first.tty), [.missingTarget, .sent], "Only a proven non-write may retry after re-enabling")
+    }
+
     func testBackgroundBinaryChoiceSubmitsOnlyRequestedAnswer() throws {
         let screen = "Question 1/1 (1 unanswered)\nShow the result?\n  1. Yes\n› 2. No\ntab to add notes | enter to submit answer | esc to interrupt"
         let identity = TTYInputIdentity(pid: 9977, processGroup: 9977, uid: getuid(), effectiveUID: geteuid(),
@@ -182,21 +239,23 @@ extension ApprovalTests {
                     let matches = [tab], writes = 0, active = false, selectedTTY = '/dev/other';
                     const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
                     const windows = () => { throw Error('Unexpected scan'); };
-                    windows.tabs = {whose:()=>()=>[matches]};
+                    windows.id = () => [12];
+                    windows.tabs = {tty:()=>[matches.map(t=>t.tty())]};
+                    windows.byId = id=>({tabs:{whose:query=>()=>id===12?matches.filter(t=>t.tty()===query.tty):[]}});
                     windows[0] = {selectedTab:()=>({tty:()=>selectedTTY})};
                     function Application() { return {windows, running:()=>true, frontmost:()=>active,
                       doScript:(value, options)=>{ if(value !== expected || options.in !== tab) throw Error('Wrong input'); writes++; }}; }
                     """)
-                try expectEqual(context.evaluateScript(script)?.toString(), "sent")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
                 context.evaluateScript("active = true")
-                try expectEqual(context.evaluateScript(script)?.toString(), "sent")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
                 context.evaluateScript("selectedTTY = '/dev/fixture'")
-                try expectEqual(context.evaluateScript(script)?.toString(), "focusHeld")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "focusHeld")
                 context.evaluateScript("active = false")
                 context.evaluateScript("matches = [tab, tab]")
-                try expectEqual(context.evaluateScript(script)?.toString(), "missingTarget")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "missingTarget")
                 context.evaluateScript("matches = [tab]; raw = 'Working'")
-                try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged")
                 try expectNil(context.exception)
                 try expectEqual(context.evaluateScript("writes")?.toInt32(), 2)
                 return "sent"
@@ -230,10 +289,10 @@ extension ApprovalTests {
         context.setObject(raw,forKeyedSubscript:"current" as NSString)
         context.evaluateScript("var writes=[];var tab={tty:()=>'/dev/fixture',contents:()=>current,processes:()=>['codex']};function Application(){return {frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>[tab]}],doScript:value=>writes.push(value)};}")
         let script=try TerminalAdapter.approvalScript(tty:"/dev/fixture",expectedScreen:raw,agent:.codex)
-        try expectEqual(context.evaluateScript(script)?.toString(),"sent")
-        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(),"1")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"sent")
+        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(),"")
         context.setObject(raw.replacingOccurrences(of:"› 1.",with:"  1.").replacingOccurrences(of:"  3.",with:"› 3."),forKeyedSubscript:"current" as NSString)
-        try expectEqual(context.evaluateScript(script)?.toString(),"screenChanged")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"screenChanged")
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),1,"Changed selection cannot receive another input")
         engine.receiveScreen(sessionID:id,raw:raw,generation:"same-tty")
         try await waitForRecovery({probe.inputs.count==1},"A visible file-edit permission must be answered even when Codex is connected")
@@ -367,6 +426,28 @@ extension ApprovalTests {
         try expectEqual(probe.inputs.count,1)
         try expectEqual(frames.targets.count,0,"Fresh-frame recovery must never be used to repeat a possibly delivered permission")
     }
+    func testRepeatedUnsentApprovalRequestsReviewAfterFiveMismatches() async throws {
+        let prompt = recoveryPrompt("echo mismatch")
+        let probe = ApprovalRecoveryProbe()
+        probe.requiredFrame = recoveryPrompt("echo changed")
+        probe.deferFirst = true
+        let (engine, sessions, directory) = try recoveryEngine(probe, host: .terminal,
+            validation: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: prompt) }) })
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let id = sessions[0].id
+        engine.receiveScreen(sessionID: id, raw: prompt, generation: "mismatch")
+        let deadline = Date().addingTimeInterval(23)
+        while engine.snapshot.sessions.first?.pendingInTerminal != true && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        let state = engine.snapshot.sessions.first
+        try expect(state?.pendingInTerminal == true && state?.activityDetail?.contains("승인창 원문") == true)
+        try expectEqual(probe.inputs.count, 6, "A gate refusal does not count towards five unsuccessful deliveries")
+        engine.receiveScreen(sessionID: id, raw: prompt, generation: "mismatch")
+        try await Task.sleep(for: .milliseconds(150))
+        try expectEqual(probe.inputs.count, 6)
+    }
+
     func testApprovalReflowDefinitiveMismatchReadsFreshOriginalWithoutAnotherEvent() async throws {
         for repeatedMonitor in [false,true] {
         let stale=recoveryPrompt("echo stale-monitor"),fresh=recoveryPrompt("echo fresh-original")
@@ -445,12 +526,12 @@ extension ApprovalTests {
         }};}
         """)
         let script=try TerminalAdapter.approvalScript(tty:"/dev/fixture",expectedScreen:computerUsePermission,agent:.codex)
-        try expectEqual(context.evaluateScript(script)?.toString(),"sent");try expectNil(context.exception)
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"sent");try expectNil(context.exception)
         try expectEqual(context.evaluateScript("submitted")?.toInt32(),1,"Computer Use fields need standalone Return, not pasted numeric text")
         try expectEqual(context.evaluateScript("pasted")?.toInt32(),0)
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),1)
         context.setObject(computerUsePermission.replacingOccurrences(of:"› 1.",with:"  1.").replacingOccurrences(of:"  4.",with:"› 4."),forKeyedSubscript:"frame" as NSString)
-        try expectEqual(context.evaluateScript(script)?.toString(),"screenChanged")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(),"screenChanged")
         try expectEqual(context.evaluateScript("submitted")?.toInt32(),1,"A changed selection never receives Return")
     }
     func testComputerUseSamePermissionAfterFastConfirmedTransition() async throws {
@@ -579,7 +660,8 @@ extension ApprovalTests {
       }
     }
     private func recoveryEngine(_ probe: ApprovalRecoveryProbe, agents: [AgentKind] = [.codex],nativeKeyboardActivity:NativeKeyboardActivity? = nil,
-                                host:ScreenHost = .iterm,validation:(@Sendable ([ScreenTarget]) throws -> TerminalSnapshot)? = nil,boundCodex:Bool = false) throws -> (ApprovalEngine, [AgentSession], URL) {
+                                host:ScreenHost = .iterm,validation:(@Sendable ([ScreenTarget]) throws -> TerminalSnapshot)? = nil,boundCodex:Bool = false,
+                                guarded:(@Sendable (ScreenTarget, String, AgentKind, TerminalApprovalPermit) throws -> TerminalDelivery)? = nil) throws -> (ApprovalEngine, [AgentSession], URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-approval-recovery-" + UUID().uuidString)
         let records = ProcessDiscovery.parse(agents.enumerated().map { index, agent in
             "\(82001 + index) 1 ttys\(891 + index) \(82001 + index) \(82001 + index) Mon Sep 21 09:00:0\(index) 2026 /usr/local/bin/\(agent.rawValue)"
@@ -589,7 +671,8 @@ extension ApprovalTests {
                 tty: "/dev/" + record.tty, cwd: "/tmp/approval-fixture", terminal: host.kind)
             session.channel = host.channel; return session
         }
-        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try probe.approve(target, raw) }, reveal: { _ in nil },validationScreens:validation)
+        var adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try probe.approve(target, raw) }, reveal: { _ in nil },validationScreens:validation)
+        adapter.guardedApproval = guarded
         let paths=AppPaths(directory:directory)
         if boundCodex {
             try paths.prepare()
@@ -633,7 +716,7 @@ extension ApprovalTests {
                 function Application(id) { return {frontmost:()=>false,running: () => true, windows: () => [{tabs: () => [tab]}], doScript: value => writes.push(value)}; }
                 """)
                 let expected = agent == .claude ? "Earlier output\n" + frame : frame
-                try expectEqual(context.evaluateScript(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: expected, agent: agent))?.toString(), "sent")
+                try expectEqual(context.evaluateTerminalFixture(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: expected, agent: agent))?.toString(), "sent")
                 try expectNil(context.exception)
                 let selectedNo = frame.replacingOccurrences(of: "› 1.", with: "  1.").replacingOccurrences(of: "  2.", with: "› 2.")
                 try expectNil(PromptDetector.detect(selectedNo, agent: agent))
@@ -802,9 +885,9 @@ extension ApprovalTests {
             context.setObject(large, forKeyedSubscript: "current" as NSString)
             context.evaluateScript("var writes=[];var tab={tty:()=>'/dev/large',contents:()=>current,processes:()=>['claude']};function Application(){return {frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>[tab]}],doScript:value=>writes.push(value)};}")
             let script = try TerminalAdapter.approvalScript(tty: "/dev/large", expectedScreen: large, agent: .claude)
-            try expectEqual(context.evaluateScript(script)?.toString(), "sent")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
             context.setObject(large.replacingOccurrences(of: "fixture.swift", with: "other.swift"), forKeyedSubscript: "current" as NSString)
-            try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged")
             try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 1)
         }
         let unknown = "Unrecognized panel\n" + String(repeating: "body\n", count: 1200) + "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
@@ -832,31 +915,45 @@ extension ApprovalTests {
         let context = JSContext()!
         context.setObject(raw, forKeyedSubscript: "frame" as NSString)
         context.evaluateScript("""
-        let writes = 0, scans = 0, lookups = 0, scenario = 'original';
-        const original = {tty: () => '/dev/fixture', processes: () => ['codex'], contents: () => scenario === 'changed' ? 'Working' : frame};
-        const windows = () => { scans++; throw Error('Unrelated windows must stay untouched'); };
-        windows.tabs = {whose: query => () => {
+        let writes=0, scans=0, lookups=0, dataReads=0, idReads=0, scenario='original', order=[41,85];
+        const windows=()=>{scans++;throw Error('Cannot enumerate unrelated tabs')};
+        windows.id=()=>{idReads++;if(scenario==='moving')order.reverse();return order.slice()};
+        windows.tabs={tty:()=>{
           lookups++;
-          if (query.tty !== '/dev/fixture') throw Error('Unexpected tab');
-          if (scenario === 'denied') throw {errorNumber:-1743};
-          if (scenario === 'ambiguous') return [[original], [original]];
-          if (scenario === 'gone') return [[]];
-          return [[], [original]];
+          if(scenario==='denied')throw {errorNumber:-1743};
+          return order.map(id=>scenario==='gone'?[]:id===85||scenario==='ambiguous'?['/dev/fixture']:['/dev/other']);
         }};
-        function Application() { return {windows, running: () => true, frontmost: () => false,
-          doScript: (value, options) => {if (value !== '1' || options.in !== original) throw Error('Wrong input'); writes++;}}; }
+        // A positional Apple Event specifier resolves its window at send time.
+        function tab(resolveID){
+          return {tty:()=>resolveID()===85?'/dev/fixture':'/dev/other',processes:()=>['codex'],
+            contents:()=>{if(resolveID()!==85)throw Error('Read unrelated contents');return scenario==='changed'?'Working':frame},
+            destination:resolveID};
+        }
+        for(let i=0;i<2;i++)windows[i]={tabs:[tab(()=>order[i])]};
+        windows.byId=id=>({tabs:{whose:query=>()=>{
+          if(query.tty!=='/dev/fixture')throw Error('Unexpected tty query');
+          dataReads++;
+          return [tab(()=>id)];
+        }}});
+        function Application(){return {windows,running:()=>true,frontmost:()=>false,
+          doScript:(value,options)=>{
+            order.reverse(); // A new front window after final validation, before Apple Event resolves its direct object.
+            if(value!==''||options.in.destination()!==85)throw Error('Incorrect approval recipient');writes++;
+          }};}
         """)
         let script = try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: raw, agent: .codex)
-        for (scenario, response) in [("original", "sent"), ("changed", "screenChanged"), ("ambiguous", "missingTarget"), ("gone", "missingTarget")] {
+        for (scenario, response) in [("original", "sent"), ("changed", "screenChanged"), ("ambiguous", "missingTarget"), ("gone", "missingTarget"), ("moving", "missingTarget")] {
             context.evaluateScript("scenario = '\(scenario)'")
-            try expectEqual(context.evaluateScript(script)?.toString(), response)
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), response)
             try expectNil(context.exception)
         }
         context.evaluateScript("scenario = 'denied'")
-        context.evaluateScript(script)
+        context.evaluateTerminalFixture(script)
         try expectNotNil(context.exception)
         context.exception = nil
-        try expectEqual(context.evaluateScript("lookups")?.toInt32(), 5)
+        try expectEqual(context.evaluateScript("lookups")?.toInt32(), 7, "A changing window list permits one repeat of the bulk lookup")
+        try expectEqual(context.evaluateScript("idReads")?.toInt32(), 13, "Two window ID reads per inventory including a single retry")
+        try expectEqual(context.evaluateScript("dataReads")?.toInt32(), 2, "Only resolve tab objects for the matched address")
         try expectEqual(context.evaluateScript("writes")?.toInt32(), 1)
         try expectEqual(context.evaluateScript("scans")?.toInt32(), 0)
     }
@@ -906,20 +1003,20 @@ extension ApprovalTests {
         """)
         for app in ["other.app", "com.apple.Terminal"] {
             context.setObject(app, forKeyedSubscript: "frontmostApp" as NSString)
-            try expectEqual(context.evaluateScript(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: dialog, agent: .codex))?.toString(), "sent")
+            try expectEqual(context.evaluateTerminalFixture(try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: dialog, agent: .codex))?.toString(), "sent")
             try expectNil(context.exception)
             try expectEqual(context.evaluateScript("selectedTTY")?.toString(), "/dev/other")
         }
         let script = try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: dialog, agent: .codex)
         for selected in ["/dev/fixture", ""] {
             context.setObject(selected, forKeyedSubscript: "selectedTTY" as NSString)
-            try expectEqual(context.evaluateScript(script)?.toString(), "inputHeld")
+            try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "inputHeld")
         }
         context.evaluateScript("selectedTTY='/dev/fixture'; idle=5")
-        try expectEqual(context.evaluateScript(script)?.toString(), "sent")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
         context.evaluateScript("selectedTTY='/dev/other'; idle=0; targetTab.contents = () => 'Working'")
-        try expectEqual(context.evaluateScript(script)?.toString(), "screenChanged")
-        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "1,1,1")
+        try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "screenChanged")
+        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), ",,")
     }
 
     func testBackgroundApprovalWhileTypingInAnotherTerminalTab() async throws {

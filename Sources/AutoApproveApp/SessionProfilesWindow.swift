@@ -62,6 +62,11 @@ struct SessionProfilesWindow: View {
                     if controller.busy {ProgressView().controlSize(.small)}
                     Text(controller.message ?? "현재 창의 대화 정보를 확인하고 있습니다…").font(.callout).textSelection(.enabled)
                     Spacer(minLength:0)
+                    if let task = controller.restoreTask {
+                        Button("복원 중단", action:controller.cancelRestore)
+                            .disabled(task.isCancelled)
+                            .help("남은 항목의 복원을 중단합니다.")
+                    }
                 }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
             }
         }.frame(minWidth:700,minHeight:480)
@@ -210,6 +215,7 @@ private struct ProfileDraftRow:Identifiable {
     var entry:TerminalProfileEntry
     var choices:[CodexProfileConversation]
     var detail:String?
+    var captureIssue:String?
     var canQueryConversation = false
     var startsNewCLI=false
 }
@@ -247,7 +253,7 @@ struct SessionProfileEditor:View {
     init(draft:SessionProfileDraft,resolve:((String) async throws -> TerminalProfileCandidate)? = nil,save:@escaping (TerminalSessionProfile) async throws -> Void,cancel:@escaping ()->Void) {
         self.draft=draft;self.resolve=resolve;self.save=save;self.cancel=cancel
         _name=State(initialValue:draft.name)
-        _rows=State(initialValue:draft.candidates.map {.init(id:$0.id,entry:$0.entry,choices:$0.conversations,detail:$0.detail,canQueryConversation:$0.canQueryConversation)})
+        _rows=State(initialValue:draft.candidates.map {.init(id:$0.id,included:$0.captureIssue == nil,entry:$0.entry,choices:$0.conversations,detail:$0.detail,captureIssue:$0.captureIssue,canQueryConversation:$0.canQueryConversation)})
     }
     private func query(_ id: String) {
         guard resolving == nil, let resolve, let index = rows.firstIndex(where: { $0.id == id }) else { return }
@@ -266,6 +272,7 @@ struct SessionProfileEditor:View {
                 if !rows[index].choices.isEmpty && !rows[index].choices.contains(where: { $0.id == candidate.entry.conversationID }) {
                     rows[index].choices.append(.init(id: candidate.entry.conversationID, title: "현재 탭의 대화"))
                 }
+                rows[index].captureIssue = nil
                 rows[index].detail = "현재 탭의 대화 ID를 확인했습니다."
             } catch {
                 if !Task.isCancelled { rows[index].detail = error.localizedDescription }
@@ -297,6 +304,12 @@ struct SessionProfileEditor:View {
                         VStack(alignment:.leading,spacing:8) {
                             Toggle(row.entry.title.isEmpty ? row.entry.agent:row.entry.title,isOn:$row.included)
                                 .toggleStyle(.checkbox).font(.headline)
+                            if let issue = row.captureIssue {
+                                Label(issue, systemImage:"exclamationmark.triangle")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal:false,vertical:true)
+                            }
+                            if row.included || row.captureIssue == nil {
                             VStack(alignment:.leading,spacing:8) {
                                 HStack {
                                     Text(row.entry.agentTitle).font(.callout)
@@ -371,6 +384,7 @@ struct SessionProfileEditor:View {
                                 if let detail=row.detail {Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
                                 }
                             }.padding(.leading,20).disabled(!row.included || resolving == row.id)
+                            }
                             Divider()
                         }
                     }

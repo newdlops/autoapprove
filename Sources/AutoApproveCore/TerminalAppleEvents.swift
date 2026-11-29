@@ -448,12 +448,35 @@ public struct TerminalAppleEventReader {
     }
 }
 
+/// A tab address can be reused by another CLI within the same Terminal process.
+package struct TerminalMonitorTitles {
+    private struct Entry { let source: String; let value: String?; let at: TimeInterval }
+    private var entries: [String: Entry] = [:]
+    private let lifetime: TimeInterval = 300
+    package init() {}
+
+    package func plan(ttys: [String], sources: [String: String], fresh: Bool, deferred: Bool,
+                      now: TimeInterval) -> (read: Set<String>, cached: [String: String]) {
+        var read = Set<String>(), cached: [String: String] = [:]
+        for tty in ttys {
+            let entry = entries[tty].flatMap { $0.source == sources[tty] ? $0 : nil }
+            if fresh || (entry == nil && sources[tty] != nil) || (!deferred && (entry.map { now - $0.at >= lifetime } ?? true)) {
+                read.insert(tty)
+            } else if let entry, now - entry.at < lifetime {
+                cached[tty] = entry.value
+            }
+        }
+        return (read, cached)
+    }
+
+    package mutating func record(tty: String, source: String, value: String?, now: TimeInterval) {
+        entries[tty] = Entry(source: source, value: value, at: now)
+        if entries.count > 512 { entries = entries.filter { now - $0.value.at < lifetime } }
+    }
+}
+
 enum TerminalAppleEvents {
     private static let lock = NSLock()
-    private struct CachedTitle {
-        let value: String?
-        let at: TimeInterval
-    }
     private static var incompatiblePID: pid_t?
     private static var incompatiblePresentationPID: pid_t?
     private static var incompatibleTitlesPID: pid_t?
@@ -462,13 +485,8 @@ enum TerminalAppleEvents {
     private static var slowContentsBatchUntil: TimeInterval = 0
     private static var slowTitlesBatchPID: pid_t?
     private static var slowTitlesBatchUntil: TimeInterval = 0
-    private static var titleCachePID: pid_t?
-    private static var titlesByTTY: [String: CachedTitle] = [:]
-    // Titles only label the session list; approval and input always use fresh
-    // contents. A five-minute label refresh avoids optional Apple Events on the
-    // frequent monitor cadence, which can stall on busy Terminal. Newly seen
-    // or expired TTYs alone enter the title query set.
-    private static let titleCacheLifetime: TimeInterval = 300
+    private static var cacheOwner: TerminalProcessIdentity?
+    private static var titles = TerminalMonitorTitles()
 
     static func profileWindowMetadata(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil) throws -> TerminalWindowMetadata? {
         let owner=try suppliedOwner ?? TerminalProcessLookup.running()
@@ -549,7 +567,8 @@ enum TerminalAppleEvents {
 
     static func screens(ttys: [String], includeTitles: Bool = true, includeCursor: Bool = false,
                         purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
-                        deferTitles: Bool = false, observed: ((TerminalScreen) -> Void)? = nil) throws -> TerminalSnapshot? {
+                        deferTitles: Bool = false, titleSources: [String: String] = [:], observed: ((TerminalScreen) -> Void)? = nil,
+                        fallback: ((Set<String>) throws -> TerminalSnapshot)? = nil) throws -> TerminalSnapshot? {
         guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else {
             throw AppError.message("Terminal 앱을 먼저 실행해주세요.")
         }
@@ -558,8 +577,9 @@ enum TerminalAppleEvents {
         guard let owner = TerminalProcessLookup.identity(pid:pid) else { throw AutomationIPC.Failure.invalidated }
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        if titleCachePID != pid {
-            titleCachePID = pid; titlesByTTY.removeAll(keepingCapacity: true)
+        if cacheOwner != owner {
+            cacheOwner = owner; titles = TerminalMonitorTitles()
+            incompatiblePID = nil; incompatiblePresentationPID = nil; incompatibleContentsPID = nil; incompatibleTitlesPID = nil
             slowContentsBatchPID = nil; slowContentsBatchUntil = 0
             slowTitlesBatchPID = nil; slowTitlesBatchUntil = 0
         }
@@ -572,15 +592,25 @@ enum TerminalAppleEvents {
         let slowTitlesFallback = slowTitlesBatchPID == pid && now < slowTitlesBatchUntil
         let suppressTitleReads = !freshTitles && (deferTitles || slowContentsFallback || slowTitlesFallback)
         let batchContents = incompatibleContentsPID != pid && !slowContentsFallback
-        let uniqueTTYS = Set(ttys)
-        let titleTargets = includeTitles ? uniqueTTYS.filter {
-            freshTitles || (titlesByTTY[$0].map { now - $0.at >= titleCacheLifetime } ?? true)
-        } : []
-        let cachedTitles: [String: String?] = Dictionary(uniqueKeysWithValues: uniqueTTYS.compactMap { tty in
-            titlesByTTY[tty].map { (tty, $0.value) }
-        })
+        let plan = titles.plan(ttys: includeTitles ? ttys : [], sources: titleSources, fresh: freshTitles, deferred: suppressTitleReads, now: now)
         lock.unlock()
-        if unsupported { return nil }
+        func withTitles(_ input: TerminalSnapshot) -> TerminalSnapshot {
+            guard includeTitles else { return input }
+            var snapshot = input
+            let recordedAt = ProcessInfo.processInfo.systemUptime
+            lock.withLock {
+                for index in snapshot.screens.indices {
+                    let tty = snapshot.screens[index].tty
+                    if plan.read.contains(tty), let source = titleSources[tty], cacheOwner == owner {
+                        titles.record(tty: tty, source: source, value: snapshot.screens[index].title, now: recordedAt)
+                    } else if snapshot.screens[index].title == nil {
+                        snapshot.screens[index].title = plan.cached[tty]
+                    }
+                }
+            }
+            return snapshot
+        }
+        if unsupported { return try fallback.map { try withTitles($0(plan.read)) } }
         let reader = TerminalAppleEventReader(timeout:5,batchTitles: batchTitles, titleBatchUnavailable: {
             lock.lock(); incompatibleTitlesPID = pid; lock.unlock()
         }, batchContents: batchContents, contentsBatchUnavailable: {
@@ -612,35 +642,15 @@ enum TerminalAppleEvents {
             return value
         }
         do {
-            var snapshot = try reader.screens(ttys: ttys, includeTitles: includeTitles && !titleTargets.isEmpty && !suppressTitleReads,
-                titleTTYS: titleTargets, observed: observed,
-                presentation: includeCursor ? { TerminalCursorReader.snapshot(screen: $0, windowID: $1) } : nil)
-            guard includeTitles else { return snapshot }
-            let recordedAt = ProcessInfo.processInfo.systemUptime
-            lock.lock()
-            for index in snapshot.screens.indices {
-                let tty = snapshot.screens[index].tty
-                if let value = snapshot.screens[index].title {
-                    titlesByTTY[tty] = CachedTitle(value:value,at:recordedAt)
-                } else if titleTargets.contains(tty), !suppressTitleReads {
-                    // A failed optional title read stays cached for the same
-                    // lifetime; it must not trigger a slow retry on every
-                    // screen poll. Keep any older label while it expires.
-                    titlesByTTY[tty] = CachedTitle(value:cachedTitles[tty] ?? nil,at:recordedAt)
-                }
-                if !freshTitles { snapshot.screens[index].title = snapshot.screens[index].title ?? cachedTitles[tty] ?? nil }
-            }
-            if titlesByTTY.count > 512 {
-                titlesByTTY = titlesByTTY.filter { recordedAt - $0.value.at < titleCacheLifetime * 2 }
-            }
-            lock.unlock()
-            return snapshot
+            return try withTitles(reader.screens(ttys: ttys, includeTitles: !plan.read.isEmpty,
+                titleTTYS: Array(plan.read), observed: observed,
+                presentation: includeCursor ? { TerminalCursorReader.snapshot(screen: $0, windowID: $1) } : nil))
         }
         catch TerminalReadEventError.incompatible {
-            lock.lock()
-            if includeCursor { incompatiblePresentationPID = pid } else { incompatiblePID = pid }
-            lock.unlock()
-            return nil
+            lock.withLock {
+                if includeCursor { incompatiblePresentationPID = pid } else { incompatiblePID = pid }
+            }
+            return try fallback.map { try withTitles($0(plan.read)) }
         }
         catch TerminalReadEventError.timedOut { throw AutomationIPC.Failure.timeout }
     }

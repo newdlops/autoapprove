@@ -54,27 +54,8 @@ public enum TerminalDeviceInput {
           \(uniqueTab ? AutomationScript.terminalTypingGuard : AutomationScript.terminalSelectionGuard)
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
           if (!app.running()) return 'missingTarget';
-          function skipClosed(read) {try {return read();} catch(error) {if ([-1743,-1744].includes(Number(error.errorNumber || error.number))) throw error;return null;}}
-          \(AutomationScript.indexedTerminalTabs)
-          const indexed = indexedTerminalTabs(target.tty);
-          let groups;
-          if (indexed === null && app.windows.tabs && typeof app.windows.tabs.whose === 'function') {
-            try { groups = app.windows.tabs.whose({tty:target.tty})(); } catch (error) {
-              const code = Number(error.errorNumber || error.number);
-              if (code === -1728) return 'missingTarget';
-              if (code !== -1700 && code !== -1708) throw error;
-            }
-          }
-          let matches;
-          if (indexed !== null) { matches = indexed; }
-          else if (Array.isArray(groups) && groups.every(Array.isArray)) {
-            matches = [].concat(...groups);
-          } else {
-            matches = [];
-            for (const window of app.windows()) for (const tab of skipClosed(() => window.tabs()) || []) {
-              if (skipClosed(() => String(tab.tty())) === target.tty) matches.push(tab);
-            }
-          }
+          \(TerminalProfileScriptQueries.inputTabs)
+          const matches = inputTabs(target.tty, \(uniqueTab));
           if (!matches.length || (\(uniqueTab) && matches.length !== 1)) return 'missingTarget';
           for (const alias of matches.slice(1)) {
             if (String(alias.tty()) !== target.tty || normalize(alias.contents()) !== normalize(target.screen)) return 'screenChanged';

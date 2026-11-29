@@ -245,12 +245,19 @@ extension ApprovalTests {
         41 1 ttys901 41 42 Mon Sep 21 09:00:00 2026 /bin/zsh
         42 41 ttys901 42 42 Mon Sep 21 09:00:01 2026 /tmp/qa folder/codex
         """)
-        for name in ["-zsh","-bash","-sh","-fish","-dash","-ksh"] {
+        for name in ["-zsh","-bash","-sh","-fish","-dash","-ksh","-tcsh","-csh","/bin/csh","/bin/tcsh"] {
             var login=records[0];login.executable=name;login.foregroundGroup=login.processGroup
             try expect(SessionExitRecovery.isShell(login))
             let selected=ProcessDiscovery.sessions(records).first!
             let saved=SessionExitRecovery(session:selected,process:records[1],shell:login,conversationID:nil)
             try expectNotNil(saved.verifiedShell(in:[login]))
+        }
+        for shellName in ["/bin/csh", "-tcsh", "-zsh"] {
+            var shell=records[0]; shell.executable=shellName
+            var process=records[1]; process.executable="/tmp/Projects!/claude"
+            var agent=ProcessDiscovery.sessions(records).first!; agent.agent = .claude
+            let command=SessionExitRecovery(session:agent,process:process,shell:shell,conversationID:"00000000-0000-4000-8000-000000000061").command
+            try expect(command?.hasPrefix(shellName == "-zsh" ? "'/tmp/Projects!/claude'" : "'/tmp/Projects\\!/claude'") == true)
         }
         for name in ["--zsh","-python","/tmp/-zsh","-zsh command","-","-zsh\0ignored"] {
             var other=records[0];other.executable=name;try expectFalse(SessionExitRecovery.isShell(other))
@@ -259,6 +266,18 @@ extension ApprovalTests {
         let plan = SessionExitRecovery(session:session,process:records[1],shell:records[0],conversationID:"00000000-0000-4000-8000-000000000061")
         try expect(plan.command?.contains("'resume' '00000000-0000-4000-8000-000000000061'") == true)
         try expect(!plan.command!.contains("--last")); try expect(!plan.command!.contains("fork"))
+        var claude = session; claude.agent = .claude
+        for name in ["claude", "./x/claude", "claude\n", "/tmp/claude\u{0085}"] {
+            var process = records[1]; process.executable = name
+            let saved = SessionExitRecovery(session: claude, process: process, shell: records[0], conversationID: plan.conversationID)
+            if name == "claude" { try expect(saved.command?.hasPrefix("'claude' '--resume' ") == true) }
+            else { try expectNil(saved.command) }
+        }
+        let prior = try JSONEncoder().encode(plan)
+        var legacy = try JSONSerialization.jsonObject(with: prior) as! JSONObject
+        legacy["state"] = "unknown_future_value"
+        let migrated = try JSONDecoder().decode(SessionExitRecovery.self, from: JSONSerialization.data(withJSONObject: legacy))
+        try expectEqual(migrated.state, .review, "A single unknown persisted state must retain a non-launching recovery notice")
         try expectNil(plan.verifiedShell(in:records))
         var shell = records[0]; shell.foregroundGroup = 41
         try expectNotNil(plan.verifiedShell(in:[shell]))
@@ -267,10 +286,10 @@ extension ApprovalTests {
         shell.started = "changed"; try expectNil(plan.verifiedShell(in:[shell]))
         try expect(SessionExitRecovery.emptyShellPrompt("history\nqa% "))
         try expect(!SessionExitRecovery.emptyShellPrompt("qa% unfinished command"))
-        try expect(!SessionExitRecovery.emptyShellPrompt("❯ "))
-        try expect(SessionExitRecovery.restartShellPrompt("project on main\n❯ "))
-        try expect(!SessionExitRecovery.restartShellPrompt("project on main\n❯ echo pending"))
-        try expect(!SessionExitRecovery.restartShellPrompt("──────────\n❯ "))
+        try expect(SessionExitRecovery.emptyShellPrompt("❯ "))
+        try expect(SessionExitRecovery.emptyShellPrompt("project on main\n❯ "))
+        try expect(!SessionExitRecovery.emptyShellPrompt("project on main\n❯ echo pending"))
+        try expect(!SessionExitRecovery.emptyShellPrompt("──────────\n❯ "))
         try expectEqual(SessionExitRecovery.conversation(in:"To continue this session, run codex resume 00000000-0000-4000-8000-000000000061\nqa% "),"00000000-0000-4000-8000-000000000061")
         try expectNil(SessionExitRecovery.conversation(in:"Example: To continue this session, run codex resume 00000000-0000-4000-8000-000000000061"))
         var unknown = plan; unknown.conversationID = nil; try expectNil(unknown.command)
@@ -311,6 +330,7 @@ extension ApprovalTests {
     }
 
     @MainActor func testExitedRecoveryRestoresExactConversationAndNeverReplays() async throws {
+        try await checkRecoveryIntentAndReplacement()
         for outcome in ["sent", "uncertain", "foregroundChanged"] {
             let uncertain = outcome == "uncertain"
             let directory = URL(fileURLWithPath:"/private/tmp/aa-exit-"+UUID().uuidString)
@@ -366,6 +386,85 @@ extension ApprovalTests {
                 try expect(restored.snapshot.sessions.first {$0.id == next.id}?.automatic == true)
             }
             restored.stop()
+        }
+    }
+
+    @MainActor private func checkRecoveryIntentAndReplacement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-recovery-intent-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let conversation = UUID().uuidString.lowercased()
+        for scenario in ["userExit", "otherCLI", "sameConversation", "disabled", "reconnect", "codexOriginal", "codexOther", "codexUnknown"] {
+            let isCodex = scenario.hasPrefix("codex")
+            let cli = isCodex ? "codex" : "claude"
+            let records = ProcessDiscovery.parse("""
+            41 1 ttys901 41 42 Mon Sep 21 09:00:00 2026 /bin/zsh
+            42 41 ttys901 42 42 Mon Sep 21 09:00:01 2026 \(cli)
+            """)
+            let paths = AppPaths(directory: root.appendingPathComponent(scenario))
+            try paths.prepare()
+            let store = try AuditStore(path: paths.database)
+            let failed = SessionInterruption(id: "owned-failure", kind: .transport, detail: "fixture")
+            try store.set("interruption:" + records[1].key, String(decoding: try JSONEncoder().encode(failed), as: UTF8.self))
+            try store.set("automatic:" + records[1].key, "true")
+            let probe = ExitProbe()
+            probe.records = records
+            let adapter = ScreenHostAdapter(screens: { targets in TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: probe.screen) }) },
+                approve: { _,_,_ in .sent }, reveal: { _ in nil }, restart: { _,_,command in try probe.launch(command) })
+            let activity = NativeKeyboardActivity(idleSeconds: { 0.2 }, frontmostBundle: { scenario == "codexUnknown" ? nil : "com.apple.Terminal" }, inputTargetTTY: { _ in scenario == "codexOriginal" ? "/dev/ttys901" : "/dev/ttys902" })
+            let engine = try ApprovalEngine(paths:paths, claudeRegistryReader:{_ in []}, processReader:{probe.read()},
+                screenAdapters:[.terminal:adapter], nativeKeyboardActivity:isCodex ? activity : .inactive)
+            defer { engine.stop() }
+            var session = AgentSession(id:records[1].key,agent:isCodex ? .codex : .claude,pid:42,started:records[1].started,
+                tty:"/dev/ttys901",cwd:"/fixture",terminal:.terminal)
+            session.providerID = conversation; session.channel = .terminalScreen
+            engine.interruptionResumeDelays = scenario == "reconnect" ? [0.01] : [100]
+            engine.updateDiscovery([session], records:records, claudeRegistrations:[])
+            var shell = records[0]; shell.foregroundGroup = shell.processGroup
+            probe.records = [shell]
+            func status() -> String? { engine.snapshot.sessions.first(where: {$0.id == session.id})?.interruption?.recoveryStatus }
+            if scenario == "userExit" {
+                _ = engine.handleHook(["hook_event_name":"SessionEnd", "session_id":conversation, "reason":"prompt_input_exit",
+                    "agentPID":42, "agentStarted":records[1].started, "tty":session.tty, "requestID":UUID().uuidString])
+                // A still-live process snapshot after SessionEnd cannot rearm this failure.
+                engine.updateDiscovery([session], records:records, claudeRegistrations:[])
+            }
+            engine.updateDiscovery([], records:[shell], claudeRegistrations:[])
+            switch scenario {
+            case "userExit":
+                try expectEqual(status(), "review")
+            case "otherCLI", "sameConversation":
+                var replacement = records[1]; replacement.pid = 43; replacement.processGroup = 43
+                replacement.foregroundGroup = 43; replacement.started = "Mon Sep 21 09:00:10 2026"
+                var next = session; next.id = replacement.key; next.pid = 43; next.started = replacement.started
+                next.providerID = scenario == "sameConversation" ? conversation : UUID().uuidString
+                engine.updateDiscovery([next], records:[shell,replacement], claudeRegistrations:[])
+                try await Task.sleep(for: .milliseconds(100))
+                engine.updateDiscovery([], records:[shell], claudeRegistrations:[])
+                try expectEqual(status(),scenario == "sameConversation" ? "recovered" : "review")
+            case "disabled":
+                try engine.setAutomatic(session.id,enabled:false)
+                engine.updateDiscovery([],records:[shell], claudeRegistrations:[])
+                try expectEqual(status(), "cancelled")
+            case "reconnect":
+                let until = Date().addingTimeInterval(4)
+                while status() != "unavailable" && Date() < until {
+                    try await Task.sleep(for:.milliseconds(25)); engine.updateDiscovery([],records:[shell],claudeRegistrations:[])
+                }
+                try expectEqual(status(), "unavailable")
+                try expectFalse(engine.snapshot.sessions.first(where: {$0.id == session.id})!.automatic)
+                await engine.connectScreenHost(.terminal)
+                let deadline = Date().addingTimeInterval(5)
+                while probe.commands.isEmpty && Date() < deadline {
+                    engine.updateDiscovery([], records:[shell], claudeRegistrations:[])
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                try expectEqual(probe.commands.count,1)
+                try expect(probe.commands[0].hasPrefix("'claude' '--resume' "))
+            default:
+                try await Task.sleep(for:.milliseconds(100))
+                try expectEqual(status(), scenario == "codexOriginal" ? "review" : "scheduled")
+            }
+            if scenario != "reconnect" { try expect(probe.commands.isEmpty) }
         }
     }
 

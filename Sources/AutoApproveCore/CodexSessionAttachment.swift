@@ -88,7 +88,7 @@ public struct CodexSessionAttachment:Codable {
         }
         let mode=executionMode == .standalone ? ["--no-daemon"]:["--remote","unix://"]
         let arguments=try cli.terminalInvocation(mode+["resume",id])
-        return "cd -- "+HookInstaller.quote(context.session.cwd)+" && "+arguments.map(HookInstaller.quote).joined(separator:" ")
+        return SessionExitRecovery.commandLine("cd -- "+HookInstaller.quote(context.session.cwd)+" && "+arguments.map(HookInstaller.quote).joined(separator:" "), for: context.shell)
     }
     func command(nativeRuntimeRoot:String?) ->String? {
         guard let id=context.conversationID,UUID(uuidString:id) != nil,context.executable.hasPrefix("/"),home.hasPrefix("/"),context.session.cwd.hasPrefix("/"),
@@ -101,7 +101,7 @@ public struct CodexSessionAttachment:Codable {
         arguments.append(context.executable)
         arguments += executionMode == .standalone ? ["--no-daemon"]:["--remote","unix://"]
         arguments += ["resume",id]
-        return "cd -- "+HookInstaller.quote(context.session.cwd)+" && "+arguments.map(HookInstaller.quote).joined(separator:" ")
+        return SessionExitRecovery.commandLine("cd -- "+HookInstaller.quote(context.session.cwd)+" && "+arguments.map(HookInstaller.quote).joined(separator:" "), for: context.shell)
     }
 }
 

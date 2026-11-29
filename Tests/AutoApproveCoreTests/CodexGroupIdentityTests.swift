@@ -961,7 +961,7 @@ extension ApprovalTests {
                             function Application(){const windows=()=>[front,{tabs:()=>[tab]}];windows[0]=front;
                               return {running:()=>true,frontmost:()=>true,windows,doScript:()=>{throw Error('focus stolen')}};}
                             """)
-                            let result = context.evaluateScript(script)?.toString()
+                            let result = context.evaluateTerminalFixture(script)?.toString()
                             try expectNil(context.exception)
                             return result ?? ""
                         }

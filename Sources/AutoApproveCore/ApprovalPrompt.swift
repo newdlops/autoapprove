@@ -5,7 +5,6 @@ import CoreFoundation
 public struct ApprovalPrompt: Equatable, Sendable {
     public var summary: String
     public var answer: String
-    var isToolPermission = false
     public var fingerprint: String
     public var dialog: String
     public var identity: String { PromptDetector.fingerprint(dialog) }
@@ -95,7 +94,7 @@ public enum PromptDetector {
             if let ascii = $0.asciiValue { return ascii != 32 && (ascii < 9 || ascii > 13) }
             return !$0.isWhitespace
         }
-        return ApprovalPrompt(summary: String(context.suffix(4000)), answer: "1", isToolPermission: isToolPermission, fingerprint: fingerprint(screen),
+        return ApprovalPrompt(summary: String(context.suffix(4000)), answer: "1", fingerprint: fingerprint(screen),
             dialog: rawLines[start...].joined(separator: "\n"), requestIdentity: fingerprint(compactIdentity),
             hasRequestBoundary: requestStart != nil,
             fileEditDestination: agent == .claude ? claudeEditDestination(lines, start: requestStart, heading: promptIndex, selected: promptIndex + selectedYes) : nil)

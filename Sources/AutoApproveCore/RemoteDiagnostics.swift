@@ -86,7 +86,10 @@ public enum RemoteDiagnostics {
         #endif
         var node:JSONObject=["id":nodeID,"name":safe(name),"pid":Int(ProcessInfo.processInfo.processIdentifier),"osVersion":ProcessInfo.processInfo.operatingSystemVersionString,"architecture":architecture]
         if let version=RemoteWebVersion.current,let data=try? JSONEncoder().encode(version),let value=try? JSONSerialization.jsonObject(with:data){node["release"]=value}
-        return ["schemaVersion":1,"generatedAt":ISO8601DateFormatter().string(from:Date()),"node":node,
+        let knownHosts = Set(ScreenHost.allCases.map(\.title))
+        let gateway = AutomationIPC.shared.snapshot().byHost.filter { knownHosts.contains($0.key) }
+        let automationIPC = (try? JSONEncoder().encode(gateway)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+        return ["automationIPC":automationIPC,"schemaVersion":1,"generatedAt":ISO8601DateFormatter().string(from:Date()),"node":node,
                 "summary":["level":records==nil || targets==nil ? "unavailable":managed<active.count || reviews>0 || !errors.isEmpty ? "attention":"ok","title":"Codex \(active.count)개 · 관리형 연결 \(managed)개","managedSessions":managed,"standaloneSessions":0,"unverifiedSessions":active.count-managed,"historicalRecords":historical] as JSONObject,
                 "permissions":permissionRows,"servers":serverRows,"sessions":sessionRows,"attachments":planRows,"transitions":transitionRows,"events":eventRows,"checks":checks]
     }

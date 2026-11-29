@@ -1,7 +1,7 @@
 import Foundation
 import AutoApproveCore
 
-private actor AutomaticReplyProbe {
+actor AutomaticReplyProbe {
     struct Delivery {
         var thread: String
         var message: String
@@ -213,6 +213,31 @@ extension ApprovalTests {
         try await Task.sleep(for: .seconds(replyDelay + 0.4))
         try expectEqual(await probe.count, 2, "Repeated reads and app restart cannot resubmit queued answers")
         try expectEqual(try AuditStore(path: fixture.paths.database).history(result: .queued).total, 2)
+    }
+
+    func testQuestionWritersSerializeAndEditedDeliveredIDIsNotReplayed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = AutomaticReplyProbe()
+        let transport = CodexReplyTransport(prepare: { _, q in await probe.prepare(q, hold: q.id != "second") },
+            send: { target, message in await probe.send(target, message) })
+        let fixture = try AutomaticReplyFixture(root: root, name: "serialized", transport: transport, enabled: false)
+        defer { fixture.engine.stop() }
+        var second = fixture.question
+        second.id = "second"; second.title = "Second question?"
+        fixture.engine.updateCodexQuestions([.init(sessionID: fixture.session.id, questions: [fixture.question, second])])
+        let first = Task { try await fixture.engine.replyToQuestion(sessionID: fixture.session.id, questionID: fixture.question.id, answer: "Yes") }
+        try await waitForAutomaticReply { await probe.preparations == 1 }
+        let next = Task { try await fixture.engine.replyToQuestion(sessionID: fixture.session.id, questionID: second.id, answer: "No") }
+        try await Task.sleep(for: .milliseconds(70))
+        let preparations = await probe.preparations
+        await probe.release()
+        try await first.value; try await next.value
+        try expectEqual(preparations, 1)
+        try expectEqual(await probe.count, 2)
+        var edited = fixture.question; edited.title = "An edited delivered question?"
+        fixture.engine.updateCodexQuestions([.init(sessionID: fixture.session.id, questions: [edited, second])])
+        try expectEqual(fixture.engine.snapshot.sessions.first?.questions.first?.reply?.phase, .queued)
     }
 
     func testAutomaticQuestionReplyCancellationAndResume() async throws {

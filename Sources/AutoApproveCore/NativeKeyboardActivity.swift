@@ -98,6 +98,29 @@ public struct NativeKeyboardActivity:Sendable {
             try? await Task.sleep(for:.milliseconds(8))
         }
     }
+    /// A recent keyboard event counts as an exit signal only when the
+    /// foreground application and its verified input TTY match this session.
+    /// An unavailable focus sample leaves the existing recovery policy in force.
+    func recentExitInput(terminal: TerminalKind, tty: String) async -> Bool {
+        await waitForSample(terminal)
+        guard let bundle = frontmostBundle(), Self.keyboardHost(bundle, matches: terminal) else { return false }
+        let idle = idleSeconds()
+        guard idle.isFinite, (0..<5).contains(idle) else { return false }
+        let activeTTY: String?
+        if terminal == .iterm, sampler != nil {
+            let script = """
+            (() => {
+              const app = Application('com.googlecode.iterm2');
+              if (!app.running() || !app.frontmost()) return '';
+              const tty = app.currentWindow().currentSession().tty();
+              return app.frontmost() && app.currentWindow().currentSession().tty() === tty ? tty : '';
+            })()
+            """
+            activeTTY = try? AutomationScript.run(script, app: "iTerm2", denied: .automationDenied("iTerm2"), timeout: 0.8, readOnly: true)
+        } else { activeTTY = inputTargetTTY(terminal) }
+        return activeTTY == tty && frontmostBundle() == bundle
+    }
+
     public func hasPriority(terminal:TerminalKind,tty:String) -> Bool {
         if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) { return true }
         if let sampler, sampler.sample() == nil { return ![.pty,.claudeBackground,.unknown].contains(terminal) }

@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import os
 import AppKit
 
 enum TerminalProfileScriptQueries {
@@ -12,33 +13,65 @@ enum TerminalProfileScriptQueries {
       return real;
     }
     """
-    static let inventory = windowIDs + """
+    // Window order is only used to correlate two bulk reads. Every returned
+    // tab is resolved inside a window addressed by its immutable Apple Event ID.
+    static let addressedTabs = windowIDs + """
+
+    function tabAddresses(tty){
+      const rows=(ids,groups)=>groups.flatMap((tabs,i)=>ids[i]===null?[]:(tabs||[]).map(tty=>({tty,windowID:ids[i]})));
+      for(let attempt=0;attempt<2;attempt++){
+        const ids=app.windows.id(),real=realWindowIDs(ids);
+        let groups;
+        try{groups=app.windows.tabs.tty();}catch(error){
+          if(![-1700,-1708].includes(Number(error.errorNumber||error.number)))throw error;
+          if(tty===undefined)break;
+          groups=app.windows.tabs.whose({tty})().map(matches=>matches.map(()=>tty));
+        }
+        if(JSON.stringify(ids)!==JSON.stringify(app.windows.id()))continue;
+        if(Array.isArray(groups)&&groups.every(tabs=>tabs===null||Array.isArray(tabs))){
+          if(groups.length===ids.length)return rows(ids,groups);
+          if(groups.length===real.length)return rows(real,groups);
+        }
+      }
+      // Never fan out to unrelated windows on the approval/input path.
+      if(tty!==undefined)return [];
+      const ids=realWindowIDs(app.windows.id());
+      return rows(ids,ids.map(id=>app.windows.byId(id).tabs.tty()));
+    }
+    function tabsAt(row){
+      const window=app.windows.byId(row.windowID),matches=window.tabs.whose({tty:row.tty})();
+      return {window,matches};
+    }
+    """
+    static let inputTabs = addressedTabs + """
+
+    function inputTabs(tty,unique){
+      try{
+        const rows=tabAddresses(tty).filter(row=>row.tty===tty);
+        if(unique && rows.length!==1)return [];
+        return rows.flatMap(row=>tabsAt(row).matches);
+      }catch(error){
+        if(Number(error.errorNumber||error.number)===-1728)return [];
+        throw error;
+      }
+    }
+    """
+    static let inventory = addressedTabs + """
 
     function inventory(){
-      const ids=app.windows.id(),real=realWindowIDs(ids);
-      let groups=real.length===ids.length
-        ? app.windows.tabs.tty()
-        : real.map(id=>app.windows.byId(id).tabs.tty());
-      if(JSON.stringify(ids)!==JSON.stringify(app.windows.id())){
-        const current=realWindowIDs(app.windows.id());
-        if(current.length!==real.length||current.some(id=>!real.includes(id)))throw Error('Terminal 창·탭 구성이 바뀌었습니다.');
-        groups=real.map(id=>app.windows.byId(id).tabs.tty());
-      }
-      if(!Array.isArray(groups)||real.length!==groups.length||groups.some(tabs=>!Array.isArray(tabs)))
-        throw Error('Terminal 창·탭 구성이 바뀌었습니다.');
-      const rows=[],seen=new Set();
-      groups.forEach((tabs,index)=>tabs.forEach(tty=>{
-        if(typeof tty!=='string'||!/^\\/dev\\/ttys[0-9]+$/.test(tty)||seen.has(tty)||rows.length>=4095)
-          throw Error('Terminal 탭을 구분하지 못했습니다.');
-        seen.add(tty);rows.push({tty,windowID:real[index]});
-      }));return rows;
+      const rows=tabAddresses();
+      if(rows.length>4095||rows.some(({tty})=>typeof tty!=='string'||!/^\\/dev\\/ttys[0-9]+$/.test(tty)))
+        throw Error('Terminal 탭을 구분하지 못했습니다.');
+      return rows;
+    }
+    function uniqueRow(rows,tty){
+      const matches=rows.filter(row=>row.tty===tty);
+      return matches.length===1 ? matches[0] : null;
     }
     function exactTab(row){
-      const window=app.windows.byId(row.windowID);
-      if(!window.exists()||Number(window.id())!==row.windowID)throw Error('선택할 Terminal 창이 닫혔거나 바뀌었습니다.');
-      const tabs=window.tabs.whose({tty:row.tty})();
-      if(tabs.length!==1||tabs[0].tty()!==row.tty)throw Error('선택할 Terminal 탭이 닫혔거나 이동했습니다.');
-      return {window,tab:tabs[0]};
+      const {window,matches}=tabsAt(row);
+      if(matches.length!==1||matches[0].tty()!==row.tty)throw Error('선택할 Terminal 탭이 닫혔거나 이동했습니다.');
+      return {window,tab:matches[0]};
     }
     """
     static let matchingTab = """
@@ -65,6 +98,7 @@ public struct TerminalProfileTabSnapshot:Codable,Equatable,Sendable {
     public var tabLabel:String?
     public var windowTitle:String?
     public var selectedTTY:String?
+    var sourceProcess: TerminalProcessIdentity?
     var sourceWindowID: UInt32?
     public init(tty:String,windowID:UInt32,windowOrder:Int,tabOrder:Int,selected:Bool=false,settingsName:String?=nil,customTitle:String?=nil,selectedTTY:String?=nil) {
         self.tty=tty;self.windowID=windowID;self.windowOrder=windowOrder;self.tabOrder=tabOrder;self.selected=selected;self.settingsName=settingsName;self.customTitle=customTitle
@@ -190,7 +224,10 @@ public enum TerminalProfileTopology {
             var rows=try readRows(ttys,timeout:timeout)
             let windows=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
             let frames=TerminalProfileWindowPlacement.frames(windows,owner:owner.pid)
-            for index in rows.indices {rows[index].bounds=frames[rows[index].windowID]}
+            for index in rows.indices {
+                rows[index].bounds=frames[rows[index].windowID]
+                rows[index].sourceProcess=owner
+            }
             let captured=try reader.capture(rows)
             let final=try readRows(ttys,timeout:timeout)
             let verified=Dictionary(uniqueKeysWithValues:final.map { ($0.tty,$0) })
@@ -199,6 +236,7 @@ public enum TerminalProfileTopology {
                 return current.windowID==row.windowID && current.windowOrder==row.windowOrder && current.tabOrder==row.tabOrder && current.selectedTTY==row.selectedTTY &&
                     current.windowTitle==row.windowTitle && current.tabLabel==row.tabLabel
             }) else {throw AppError.message("읽는 동안 Terminal 창·탭 배치가 바뀌었습니다. 배치를 다시 읽어주세요.")}
+            guard TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
             return captured
         }
     }
@@ -218,15 +256,15 @@ public enum TerminalProfileTopology {
             throw AppError.message("Terminal 창·탭 구성이 바뀌었습니다. 현재 창을 다시 불러와주세요.")
         }
         // Saved window numbers refer to the full inventory even when only one row is being saved.
-        let windowIDs=nativeGroups.keys.sorted { nativeGroups[$0]![0].windowOrder < nativeGroups[$1]![0].windowOrder }
-        let groups=Dictionary(uniqueKeysWithValues:windowIDs.enumerated().map {($0.element,(UUID(),$0.offset))})
+        let groups = nativeGroups.mapValues { _ in UUID() }
         var result=candidates
         for index in result.indices {
             guard result[index].entry.host == .terminal,let tty=result[index].tty,let row=rows.first(where:{$0.tty==tty}),let group=groups[row.windowID] else {continue}
-            result[index].entry.terminalTab=try TerminalProfileTabLayout(window:group.0,windowOrder:group.1,tabOrder:row.tabOrder,selected:row.selected,settingsName:row.settingsName,customTitle:row.customTitle,bounds:row.bounds).validated()
+            result[index].entry.terminalTab=try TerminalProfileTabLayout(window:group,windowOrder:row.windowOrder,tabOrder:row.tabOrder,selected:row.selected,settingsName:row.settingsName,customTitle:row.customTitle,bounds:row.bounds).validated()
             if TerminalProfileLauncher.validTTY(row.tty) {
                 result[index].entry.terminalTab?.sourceWindowID = row.sourceWindowID ?? row.windowID
                 result[index].entry.terminalTab?.sourceTTY = row.tty
+                result[index].entry.terminalTab?.sourceProcess = row.sourceProcess
             }
         }
         return result.enumerated().sorted {left,right in
@@ -239,33 +277,130 @@ public enum TerminalProfileTopology {
 /// Freeze window numbers for one restore so opening a tab cannot renumber
 /// the destination of the next saved conversation.
 package struct TerminalProfileSlots: Decodable, Sendable {
-    struct Window: Decodable, Sendable { let id: UInt32; let ttys: [String] }
+    struct Window: Decodable, Equatable, Sendable { let id: UInt32; let ttys: [String] }
     let windows: [Window]
+    package var owner: TerminalProcessIdentity?
+    package var shellDirectories: [String: String] = [:]
+    // Each member's Apple Event window ID maps to the complete physical tab order.
+    // Unobserved or ambiguous strips have no entry.
+    private var physicalTabs: [UInt32: [String]] = [:]
+    private enum CodingKeys: String, CodingKey { case windows }
 
-    static func read() throws -> Self {
+    static func read(layouts: [TerminalProfileTabLayout] = []) throws -> Self {
         let script = """
         (() => {
           const app = Application('com.apple.Terminal');
           if (!app.running()) return JSON.stringify({windows:[]});
-          \(TerminalProfileScriptQueries.windowIDs)
-          const ids = realWindowIDs(app.windows.id());
-          return JSON.stringify({windows:ids.map(id => ({id, ttys:app.windows.byId(id).tabs.tty()}))});
+          \(TerminalProfileScriptQueries.inventory)
+          const ids=realWindowIDs(app.windows.id()),byID=new Map(ids.map(id=>[id,[]]));
+          for(const row of inventory()) {
+            if(!byID.has(row.windowID))throw Error('Terminal 창 구성이 바뀌었습니다.');
+            byID.get(row.windowID).push(row.tty);
+          }
+          return JSON.stringify({windows:ids.map(id=>({id,ttys:byID.get(id)}))});
         })();
         """
-        let text = try AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
-        return try JSONDecoder().decode(Self.self, from: Data(text.utf8))
+        func readWindows() throws -> Self {
+            let text = try AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
+            return try JSONDecoder().decode(Self.self, from: Data(text.utf8))
+        }
+        let owner = try? TerminalProcessLookup.running()
+        var result = try readWindows()
+        result.owner = owner
+        guard !result.windows.isEmpty else { return result }
+        guard let owner, TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
+        let candidateOrders = Set(layouts.filter { result.originalWindow(for: $0) == nil }.map(\.windowOrder))
+        let hasSiblings = Set(layouts.map(\.window)).count < layouts.count
+        guard !candidateOrders.isEmpty || hasSiblings,
+              let reader = try? TerminalNativeTabReader.terminal(owner: owner),
+              let visible = try? reader.layoutWindows(),
+              let after = try? readWindows(), result.windows == after.windows else { return result }
+        result.resolvePhysicalTabs(standalone: visible.standalone, groups: visible.groups)
+        let candidateTTYs = Set(candidateOrders.filter(result.windows.indices.contains).flatMap { result.physicalTabs[result.windows[$0].id] ?? [] })
+        guard !candidateTTYs.isEmpty, let records = try? ProcessDiscovery.read() else { return result }
+        let byTTY = Dictionary(grouping: records, by: \.tty)
+        var shells: [String: Int32] = [:]
+        for tty in candidateTTYs where TerminalProfileLauncher.validTTY(tty) {
+            let device = String(tty.dropFirst(5))
+            if let shell = SessionExitRecovery.foregroundShell(in: byTTY[device] ?? [], tty: device) { shells[tty] = shell.pid }
+        }
+        let directories = ProcessDiscovery.workingDirectories(pids: Array(shells.values))
+        result.shellDirectories = shells.compactMapValues { directories[$0] }
+        return result
     }
 
-    package func destination(_ layout: TerminalProfileTabLayout, anchor: String?) -> (tty: String?, anchor: String?, windowID: UInt32?) {
-        // Native tabs can have separate scripting window IDs within one visible window.
-        if let id = layout.sourceWindowID, let tty = layout.sourceTTY,
-           windows.contains(where: { $0.id == id && $0.ttys.contains(tty) }) { return (tty, anchor, id) }
-        let window: Window?
-        if let anchor { window = windows.first { $0.ttys.contains(anchor) } }
-        else { window = windows.indices.contains(layout.windowOrder) ? windows[layout.windowOrder] : nil }
-        guard let window else { return (nil, anchor, nil) }
-        let tty = window.ttys.indices.contains(layout.tabOrder) ? window.ttys[layout.tabOrder] : nil
-        return (tty, anchor ?? window.ttys.last, window.id)
+    /// AppKit exposes the active scripting window ID for a tab strip. Every
+    /// inactive AX radio button also points at that active ID. Only a unique
+    /// unaccounted slot can identify the other window without selecting a tab.
+    package mutating func resolvePhysicalTabs(standalone: Set<UInt32>, groups: [UInt32: TerminalNativeTabGroup]) {
+        physicalTabs.removeAll(keepingCapacity: true)
+        var remaining: [Window] = []
+        let visible = standalone.union(groups.keys)
+        for window in windows {
+            if standalone.contains(window.id) || groups[window.id]?.tabs.count == 1 {
+                physicalTabs[window.id] = window.ttys
+            } else { remaining.append(window) }
+        }
+        guard remaining.count == 2,
+              let active = remaining.first(where: { groups[$0.id]?.tabs.count == 2 }),
+              let hidden = remaining.first(where: { !visible.contains($0.id) }),
+              let group = groups[active.id], group.isValid,
+              let selected = group.tabs.firstIndex(of: group.selected),
+              visible.isSubset(of: Set(windows.map(\.id))),
+              active.ttys.count == 1, hidden.ttys.count == 1 else { return }
+        let ordered = selected == 0 ? active.ttys + hidden.ttys : hidden.ttys + active.ttys
+        physicalTabs[active.id] = ordered
+        physicalTabs[hidden.id] = ordered
+    }
+
+    private func uniqueWindow(for tty: String) -> Window? {
+        let matches = windows.filter { $0.ttys.contains(tty) }
+        guard matches.count == 1, matches[0].ttys.filter({ $0 == tty }).count == 1 else { return nil }
+        return matches[0]
+    }
+
+    private func originalWindow(for layout: TerminalProfileTabLayout) -> Window? {
+        guard let owner, layout.sourceProcess == owner, let id = layout.sourceWindowID, let tty = layout.sourceTTY else { return nil }
+        return windows.first { $0.id == id && $0.ttys.contains(tty) }
+    }
+
+    static func sameDirectory(_ observed: String?, _ saved: String) -> Bool {
+        guard let observed, observed.hasPrefix("/"), saved.hasPrefix("/") else { return false }
+        return observed == saved || URL(fileURLWithPath: observed).resolvingSymlinksInPath().standardizedFileURL.path
+            == URL(fileURLWithPath: saved).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    package func destination(_ layout: TerminalProfileTabLayout, anchor: String?, savedDirectories: [Int: String],
+                             siblings: [TerminalProfileTabLayout] = []) -> (tty: String?, anchor: String?, windowID: UInt32?, requiredDirectory: String?) {
+        let original = originalWindow(for: layout)
+        if anchor == nil, let original { return (layout.sourceTTY, nil, original.id, nil) }
+        // If a saved sibling survived, start in its window even when this entry's own tab disappeared.
+        let groupAnchor = anchor ?? siblings.first(where: { originalWindow(for: $0) != nil })?.sourceTTY
+        let window: Window
+        let tabs: [String]
+        if let groupAnchor {
+            guard let anchored = uniqueWindow(for: groupAnchor) else { return (nil, groupAnchor, nil, nil) }
+            window = anchored
+            tabs = physicalTabs[anchored.id] ?? []
+            if let original, let tty = layout.sourceTTY, original.id == anchored.id || physicalTabs[original.id]?.contains(groupAnchor) == true {
+                return (tty, groupAnchor, original.id, nil)
+            }
+        } else {
+            guard windows.indices.contains(layout.windowOrder), !savedDirectories.isEmpty else { return (nil, nil, nil, nil) }
+            window = windows[layout.windowOrder]
+            guard let complete = physicalTabs[window.id], !complete.isEmpty,
+                  complete.allSatisfy({ shellDirectories[$0] != nil && uniqueWindow(for: $0) != nil }),
+                  savedDirectories.allSatisfy({ slot, cwd in
+                      complete.indices.contains(slot) && Self.sameDirectory(shellDirectories[complete[slot]], cwd)
+                  }) else { return (nil, nil, nil, nil) }
+            tabs = complete
+        }
+        guard tabs.indices.contains(layout.tabOrder), tabs[layout.tabOrder] != groupAnchor,
+              let target = uniqueWindow(for: tabs[layout.tabOrder]), let cwd = savedDirectories[layout.tabOrder],
+              Self.sameDirectory(shellDirectories[tabs[layout.tabOrder]], cwd) else {
+            return (nil, groupAnchor ?? window.ttys.last, window.id, nil)
+        }
+        return (tabs[layout.tabOrder], groupAnchor ?? window.ttys.last, target.id, cwd)
     }
 }
 
@@ -281,7 +416,7 @@ public enum TerminalProfileTabOpener {
           const app=Application('com.apple.Terminal'),wanted=\(wanted),settings=\(settings);
           if(settings!==null&&!app.settingsSets.byName(settings).exists())throw Error('저장한 Terminal 설정 프로필이 없습니다.');
           \(TerminalProfileScriptQueries.inventory)
-          const rows=inventory(),anchor=rows.find(row=>row.tty===wanted),ttys=rows.map(row=>row.tty);
+          const rows=inventory(),anchor=uniqueRow(rows,wanted),ttys=rows.map(row=>row.tty);
           if(!anchor)throw Error('원래 Terminal 탭이 닫혔거나 이동했습니다.');
           const {window,tab}=exactTab(anchor);
           \(select ? "window.miniaturized=false;window.selectedTab=tab;window.index=1;app.activate();" : "")
@@ -293,23 +428,16 @@ public enum TerminalProfileTabOpener {
         let target=try AutomationScript.literal(["anchor":anchorTTY,"windowID":windowID,"previous":previousTTYs] as JSONObject)
         return """
         (()=>{
-          ObjC.import('Foundation');
-          const app=Application('com.apple.Terminal'),target=\(target),previous=new Set(target.previous),deadline=Date.now()+5000;
+          const app=Application('com.apple.Terminal'),target=\(target),previous=new Set(target.previous);
           \(TerminalProfileScriptQueries.inventory)
-          for(let attempt=0;attempt<200&&Date.now()<deadline;attempt++){
-            const all=inventory();
-            const anchor=all.filter(item=>item.tty===target.anchor),ttys=all.map(item=>item.tty);
-            if(anchor.length!==1||anchor[0].windowID!==target.windowID\(profile ? "" : "||!target.previous.every(tty=>ttys.includes(tty))"))throw Error('원래 탭 구성이 바뀌었습니다.');
-            const added=all.filter(item=>!previous.has(item.tty));
-            if(added.length>1)throw Error('새 탭이 여러 개여서 입력 대상을 확인하지 못했습니다.');
-            if(added.length===1){
-              const {window,tab}=exactTab(added[0]),processes=tab.processes();
-              if(!tab.busy()&&processes.length&&processes.every(p=>/^(?:-?(?:zsh|bash|sh|fish|tcsh|csh|dash|ksh)|login)$/.test(String(p).trim().split(/\\s+/)[0].split('/').pop()))){
-                return JSON.stringify({tty:tab.tty(),windowID:Number(window.id())});
-              }
-            }
-            $.NSThread.sleepForTimeInterval(0.025);
-          }throw Error('같은 창의 새 탭을 확인하지 못했습니다. 개별 창으로 열지 않았습니다.');
+          const all=inventory();
+          const anchor=uniqueRow(all,target.anchor),ttys=all.map(item=>item.tty);
+          if(!anchor||anchor.windowID!==target.windowID\(profile ? "" : "||!target.previous.every(tty=>ttys.includes(tty))"))throw Error('원래 탭 구성이 바뀌었습니다.');
+          const added=all.filter(item=>!previous.has(item.tty));
+          if(added.length>1)throw Error('새 탭이 여러 개여서 입력 대상을 확인하지 못했습니다.');
+          if(!added.length)return 'null';
+          const {window,tab}=exactTab(added[0]);
+          return JSON.stringify({tty:tab.tty(),windowID:Number(window.id())});
         })();
         """
     }
@@ -336,7 +464,7 @@ public enum TerminalProfileTabOpener {
             let owner = try TerminalProcessLookup.running()
             let reader = try TerminalNativeTabReader.terminal(owner: owner)
             func run(_ body: String) throws -> String {
-                try AutomationScript.run(body, app: "Terminal", denied: .permissionDenied, timeout: 6)
+                try AutomationScript.run(body, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
             }
             let initial: Prepared
             var before: Set<UInt32>
@@ -356,9 +484,23 @@ public enum TerminalProfileTabOpener {
                     do {
                         let windows = try reader.displayedWindows()
                         before = Set(windows.keys)
-                        try reader.newTab(in: initial.windowID, windows: windows) {
-                            remember(Pending(owner: owner, initial: initial, windows: before))
-                            posted = true
+                        // The mutation owns an input slot. Verification and settling
+                        // happen after releasing it so approvals can run independently.
+                        let state = Pending(owner: owner, initial: initial, windows: before)
+                        let postedAction = OSAllocatedUnfairLock(initialState: false)
+                        defer {
+                            if postedAction.withLock({ $0 }) { remember(state); posted = true }
+                        }
+                        do {
+                            try AutomationIPC.shared.runInput(host: "Terminal", budget: 6, admissionWait: 5) {
+                                try reader.newTab(in: initial.windowID, windows: windows) {
+                                    postedAction.withLock { $0 = true }
+                                }
+                            }
+                        } catch let error as AutomationIPC.Failure {
+                            // A timed-out worker may still be inside the final AX call.
+                            postedAction.withLock { $0 = true }
+                            throw error
                         }
                         break
                     } catch {
@@ -368,9 +510,12 @@ public enum TerminalProfileTabOpener {
                     }
                 }
             }
-            let reply = try run(confirmationScript(anchorTTY: anchorTTY, windowID: initial.windowID, previousTTYs: initial.ttys, profile: true))
             struct Added: Decodable { let tty: String; let windowID: UInt32 }
-            let added = try JSONDecoder().decode(Added.self, from: Data(reply.utf8))
+            let query = try confirmationScript(anchorTTY: anchorTTY, windowID: initial.windowID, previousTTYs: initial.ttys, profile: true)
+            // Once the tty is known, the launcher waits for its shell using the kernel.
+            let added: Added = try TerminalProfileLaunchObservation.wait(timeout: 5, message: "같은 창의 새 탭을 확인하지 못했습니다.") {
+                try JSONDecoder().decode(Added?.self, from: Data(run(query).utf8))
+            }
             guard TerminalProfileLauncher.validTTY(added.tty), !initial.ttys.contains(added.tty),
                   TerminalProcessLookup.identity(pid: owner.pid) == owner else {
                 throw AppError.message("새 Terminal 탭의 장치가 바뀌었습니다.")
@@ -384,9 +529,7 @@ public enum TerminalProfileTabOpener {
             opened(added.tty, added.windowID)
             return added.tty
         } catch {
-            var details = ["command_delivery": "not_started"]
-            details[posted ? "tab_creation" : "delivery"] = posted ? "unknown" : "not_started"
-            throw RemoteHTTPError(409, error.localizedDescription, diagnostics: details)
+            throw TerminalProfileLaunchFailure(.notSent, posted ? .unknown : .unchanged, error.localizedDescription)
         }
     }
 
@@ -438,8 +581,8 @@ public enum TerminalProfileTabOpener {
             }
             stage="기존 창·탭 연결 확인"
             let initial=try JSONDecoder().decode(Prepared.self,from:Data(environment.run(prepareScript(anchorTTY:anchorTTY,settingsName:settingsName)).utf8))
-            guard initial.tty==anchorTTY,initial.windowID>0,initial.ttys.contains(anchorTTY),initial.ttys.count<4096,
-                  Set(initial.ttys).count==initial.ttys.count,
+            guard initial.tty==anchorTTY,initial.windowID>0,initial.ttys.count<4096,
+                  initial.ttys.filter({$0==anchorTTY}).count==1,
                   let metadata=try environment.metadata(anchorTTY),metadata.windowID==initial.windowID,
                   metadata.tty==anchorTTY,metadata.ownerPID>0,metadata.ownerBundleID=="com.apple.Terminal",metadata.selected,!metadata.minimized,
                   environment.ownerBundle(metadata.ownerPID)=="com.apple.Terminal",

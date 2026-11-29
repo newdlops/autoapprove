@@ -68,6 +68,39 @@ extension ApprovalTests {
         try expectEqual(gate.reads.count, 1)
     }
 
+    func testHookDiscoveryProtectsNewClaudeSessionDuringRefresh() async throws {
+        let records = observationRecords, gate = ObservationReadGate(blocking: 1), single = ObservationReadGate(blocking: 0)
+        let added = ProcessDiscovery.parse("""
+        70370 1 ?? 70370 0 Sat Sep 19 16:55:10 2026 /fixture/ClaudeCode.app/Contents/MacOS/claude
+        70371 70370 ttys099 70371 70371 Sat Sep 19 16:55:12 2026 claude
+        """)
+        let worker = added[1]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { _ in [] },
+            processReader: { try gate.enter([]) == 0 ? records : records + added }, isolateByDefault: true,
+            singleProcessReader: { pid in _ = try single.enter([String(pid)]); return added.filter { $0.pid == pid } })
+        defer { gate.release(0); engine.stop() }
+        let stale = Task { await engine.refresh() }
+        try await gate.waitForReads(1)
+        _ = engine.handleHook(["hook_event_name":"SessionStart", "session_id":"fixture", "requestID":"start",
+                               "agentPID":worker.pid, "agentStarted":worker.started, "tty":"/dev/ttys099", "cwd":"/tmp"])
+        gate.release(0)
+        await stale.value
+        let session = engine.snapshot.sessions.first { $0.id == worker.key }
+        try expect(session?.channel == .hook && session?.phase != .ended)
+        try expect(engine.snapshot.sessions.contains { $0.id == records[0].key })
+        let inventoryReads = gate.reads.count, processReads = single.reads.count
+        for index in 0..<3 {
+            _ = engine.handleHook(["hook_event_name":"PostToolUse", "session_id":"fixture", "requestID":"after-\(index)",
+                                   "agentPID":worker.pid, "agentStarted":worker.started, "tool_name":"Read"])
+        }
+        try expectEqual(gate.reads.count, inventoryReads, "A known worker must not rescan the process inventory")
+        try expectEqual(Array(single.reads.dropFirst(processReads)), Array(repeating: [String(worker.pid)], count: 3))
+        engine.updateDiscovery(ProcessDiscovery.sessions(records), records: records, claudeRegistrations: [])
+        try expectEqual(engine.snapshot.sessions.first { $0.id == worker.key }?.phase, .ended)
+    }
+
     func testSelectedRefreshRunsAcrossHostsAndKeepsQueuedTabs() async throws {
         let slow = ObservationReadGate(blocking: 1), fast = ObservationReadGate(blocking: 0)
         let records = observationRecords, directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

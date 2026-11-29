@@ -314,3 +314,163 @@ extension ApprovalTests {
         }
     }
 }
+
+extension ApprovalTests {
+    func testGatewayRecoveryProbeAndAsyncInput() async throws {
+        let host = "Terminal"
+        let gate = AutomationIPC(cooldown: 0.05, healthProbe: { _ in })
+        let entered = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+        defer { finish.signal() }
+        let monitoring = Task { try await gate.read(host: host, purpose: .monitor) {
+            entered.signal()
+            guard finish.wait(timeout: .now() + 4) == .success else { throw AppError.message("Monitor fixture did not finish") }
+        } }
+        while entered.wait(timeout: .now()) != .success { try await Task.sleep(for: .milliseconds(2)) }
+        let queuedAt = ProcessInfo.processInfo.systemUptime
+        let writes = Task {
+            try await withThrowingTaskGroup(of: Int.self) { group in
+                for i in 0..<16 { group.addTask { try await gate.input(host: host, budget: 1) { i } } }
+                var results = Set<Int>()
+                for try await value in group { results.insert(value) }
+                return results
+            }
+        }
+        try await Task.sleep(for: .milliseconds(70))
+        try expectEqual(try await gate.read(host:"iTerm2") { 1 }, 1)
+        try expect(ProcessInfo.processInfo.systemUptime - queuedAt < 1, "Queued writes must leave the cooperative executor available")
+        try await Task.sleep(for: .seconds(2))
+        finish.signal()
+        try await monitoring.value
+        try expectEqual(try await writes.value, Set(0..<16))
+        let response = gate.snapshot().byHost[host]?["input"]
+        try expectEqual(response?.admitted,16)
+        try expectEqual(response?.rejected,0)
+        try expect((response?.p95MS ?? 0) >= 1800)
+        try expectThrows(try gate.runInput(host:host,budget:1) {
+            try gate.run(host:host,readOnly:false,budget:0.01) { Thread.sleep(forTimeInterval:0.03) }
+        })
+        do {
+            _ = try await gate.read(host:host) { true }
+            throw AppError.message("Monitor unexpectedly passed an open circuit")
+        } catch let refusal as AutomationIPC.ReadNotStarted { try expectEqual(refusal.reason,.open) }
+        try await Task.sleep(for:.milliseconds(65))
+        try expectEqual(try await gate.input(host:host,budget:1) { 42 },42)
+        try expectEqual(gate.snapshot().byHost[host]?["recovery"]?.admitted,1)
+
+        let unresponsive = AutomationIPC(cooldown:0.05,healthProbe:{ _ in throw AutomationIPC.Failure.timeout })
+        try expectThrows(try unresponsive.runInput(host:host,budget:1) { throw NSError(domain:NSOSStatusErrorDomain,code:-1712) })
+        try await Task.sleep(for:.milliseconds(65))
+        do {
+            _ = try await unresponsive.input(host:host,budget:1) { throw AppError.message("Input sent without a successful recovery read") }
+            throw AppError.message("Failed recovery read accepted")
+        } catch is AutomationIPC.InputNotStarted {}
+        try expectEqual(unresponsive.snapshot().byHost[host]?["recovery"]?.timeouts,1)
+        try expectEqual(unresponsive.snapshot().byHost[host]?["input"]?.rejected,1)
+        try expectEqual(unresponsive.snapshot().byHost[host]?["input"]?.admitted,1)
+        try expect(unresponsive.cooldownRemaining(host)>0)
+
+        for expired in [false,true] {
+            let cancelGate = AutomationIPC(cooldown: 3)
+            let started = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
+            defer { release.signal() }
+            let read = Task { try await cancelGate.read(host:host,budget:expired ? 0.15 : 3,purpose:.monitor) {
+                started.signal(); _ = release.wait(timeout:.now()+2)
+            } }
+            while started.wait(timeout:.now()) != .success { try await Task.sleep(for:.milliseconds(2)) }
+            let queued = Task { try await cancelGate.input(host:host,budget:1) { throw AppError.message("A cancelled queued input started") } }
+            try await Task.sleep(for:.milliseconds(25))
+            queued.cancel()
+            do { try await queued.value; throw AppError.message("A cancelled queued input returned") }
+            catch let refusal as AutomationIPC.InputNotStarted { try expectEqual(refusal.reason,.invalidated) }
+            read.cancel()
+            do { try await read.value; throw AppError.message("A cancelled read returned") } catch is CancellationError {}
+            try expectEqual(cancelGate.cooldownRemaining(host),0)
+            if expired { try await Task.sleep(for:.milliseconds(175)) }
+            release.signal()
+            while cancelGate.snapshot().inFlight > 0 { try await Task.sleep(for:.milliseconds(2)) }
+            if expired {
+                try expect((0...1).contains(cancelGate.cooldownRemaining(host)))
+                try expectEqual(cancelGate.snapshot().byHost[host]?["monitor"]?.timeouts,1)
+            } else {
+                try expectEqual(try await cancelGate.input(host:host,budget:1) { 1 },1)
+            }
+        }
+    }
+}
+
+extension ApprovalTests {
+    @MainActor func testUnsentMonitorKeepsScheduledApprovalAndDelayedMonitorKeepsViewer() async throws {
+        final class Probe: @unchecked Sendable {
+            let lock = NSLock()
+            var writes = 0, admissions = 0
+            var withheld: AutomationIPC.Failure?
+            let raw = "Would you like to run the following command?\n\n  $ pwd\n\n› 1. Yes\n  2. No\n\nEnter to confirm or esc to cancel"
+            func monitor(_ targets: [ScreenTarget]) throws -> TerminalSnapshot {
+                let failure = lock.withLock { admissions += 1; return withheld }
+                if let failure {
+                    if failure == .open { throw AutomationIPC.ReadNotStarted(failure) }
+                    throw failure
+                }
+                return frames(targets)
+            }
+            func frames(_ targets: [ScreenTarget]) -> TerminalSnapshot {
+                .init(screens: targets.map { .init(tty: $0.tty, contents: raw) })
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let record = ProcessDiscovery.parse("997111 1 ttys833 997111 997111 Wed Oct 28 12:00:00 2026 codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+            tty: "/dev/" + record.tty, cwd: root.path, terminal: .terminal)
+        session.channel = .terminalScreen
+        let probe = Probe()
+        var adapter = ScreenHostAdapter(screens: { probe.frames($0) }, approve: { _,_,_ in
+            probe.lock.withLock { probe.writes += 1 }
+            return .sent
+        }, reveal: { _ in nil })
+        adapter.monitorScreens = { targets, _ in try probe.monitor(targets) }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [record] },
+            screenAdapters: [.terminal: adapter], nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.automaticConfirmationDelay = 0.4
+        engine.updateDiscovery([session], records: [record])
+        try engine.setAutomatic(session.id, enabled: true)
+        await engine.connectScreenHost(.terminal)
+        let requestID = engine.snapshot.sessions.first?.pendingRequestID
+        probe.lock.withLock { probe.withheld = .open }
+        await engine.refreshScreenHost(.terminal)
+        try expect(engine.snapshot.health.terminalConnected)
+        try expectEqual(engine.snapshot.sessions.first?.pendingRequestID, requestID)
+        let deadline = Date().addingTimeInterval(5)
+        while probe.lock.withLock({ probe.writes == 0 }), Date() < deadline { try await Task.sleep(for: .milliseconds(40)) }
+        try expectEqual(probe.lock.withLock { probe.writes }, 1, "Refusing an unsent poll must leave the existing approval armed")
+        engine.receiveHostScreen(sessionID: session.id, raw: probe.raw, host: .terminal)
+        try expectEqual(engine.snapshot.sessions.first?.pendingRequestID, requestID, "Cohort restoration must retain the monitor's original request")
+        let first = try await engine.remoteTerminal(sessionID: session.id, realtime: true, textOnly: true)
+        try await Task.sleep(for: .milliseconds(280))
+        probe.lock.withLock { probe.withheld = .timeout }
+        await engine.refreshScreenHost(.terminal)
+        try expect(engine.snapshot.health.terminal.contains("재확인"))
+        let next = try await engine.remoteTerminal(sessionID: session.id, realtime: true, textOnly: true)
+        try expectEqual(first.revision, next.revision, "A delayed monitor must preserve the independent viewer frame")
+        try expectEqual(probe.lock.withLock { probe.writes }, 1, "The same prompt from a restored cohort cannot dispatch again")
+    }
+
+    func testTerminalMonitorTitleOwnershipAndExpiry() throws {
+        let tty = "/dev/ttys721", a = ["/dev/ttys721": "21:first"], b = ["/dev/ttys721": "21:reused"]
+        var titles = TerminalMonitorTitles()
+        try expectEqual(titles.plan(ttys: [tty], sources: a, fresh: false, deferred: true, now: 1).read, [tty])
+        titles.record(tty: tty, source: a[tty]!, value: "First", now: 2)
+        let cached = titles.plan(ttys: [tty], sources: a, fresh: false, deferred: true, now: 3)
+        try expectEqual(cached.cached[tty], "First")
+        try expect(cached.read.isEmpty)
+        let new = titles.plan(ttys: [tty], sources: b, fresh: false, deferred: true, now: 4)
+        try expectEqual(new.read, [tty]); try expect(new.cached.isEmpty)
+        titles.record(tty: tty, source: b[tty]!, value: nil, now: 5)
+        try expect(titles.plan(ttys: [tty], sources: b, fresh: false, deferred: false, now: 6).cached.isEmpty)
+        titles.record(tty: tty, source: b[tty]!, value: "Second", now: 7)
+        let expired = titles.plan(ttys: [tty], sources: b, fresh: false, deferred: true, now: 308)
+        try expect(expired.cached.isEmpty && expired.read.isEmpty)
+        try expectEqual(titles.plan(ttys: [tty], sources: b, fresh: true, deferred: true, now: 308).read, [tty])
+    }
+}

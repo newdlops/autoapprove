@@ -455,7 +455,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     public var codexProgressTimeout:TimeInterval=CodexProgressRecovery.timeout
     public var codexProgressWaitSeconds:TimeInterval=20
     /// Only immutable parsing results are reused. Policies, reservations and delivery checks stay live.
-    private var screenAnalyses: [String: ScreenAnalysis] = [:]
+    private var screenAnalyses: [String: (raw: String, analysis: ScreenAnalysis)] = [:]
     private var screenAnalysisCacheBytes = 0
     private let screenAnalysisCacheScreenLimit = 512 * 1_024
     private let screenAnalysisCacheTotalLimit = 8 * 1_024 * 1_024
@@ -530,7 +530,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 #if DEBUG
     func observedExitLaunch(_ id:String) async ->CodexSessionLaunch? {await exitLaunchReads[id]?.value}
 #endif
-    private var exitRecoveryTasks: [String: UUID] = [:]
+    private var exitRecoveryTasks: [String: SessionExitRecovery.Attempt] = [:]
     private var conversationReads = Set<String>()
     /// Retained for source compatibility. Enabled keep-awake now lasts for the app lifetime.
     public var keepAwakeGrace: TimeInterval = 120
@@ -874,7 +874,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
            let values = try? JSONDecoder().decode([SessionExitRecovery].self,from:Data(saved.utf8)) {
             for var value in values.suffix(100) where value.session.interruption?.needsAttention == true &&
                 Date().timeIntervalSince(value.session.interruption?.date ?? .distantPast) < 7 * 86400 {
-                if value.state == "launching" { value.state = "review"; value.session.interruption?.recoveryStatus = "review" }
+                if value.state == .launching { value.transition(to: .review, detail: "이전 복구 입력의 결과를 확인해주세요.") }
                 restoreNotificationReceipts(&value.session)
                 value.session.phase = .ended; value.session.channel = .none; value.session.automatic = false
                 sessions[value.session.id] = value.session; exitRecoveries[value.session.id] = value
@@ -1020,6 +1020,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
     public func stop() {
+        exitRecoveryTasks.values.forEach { $0.cancel() }
         invalidateHostIPC()
         backgroundJobMonitor?.cancel(); backgroundJobMonitor = nil; jobSnapshots.removeAll(); jobExitObservers.removeAll()
         groupClearTask?.cancel(); groupClearTask = nil
@@ -1355,6 +1356,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         result.entry.conversationID = uuid.uuidString.lowercased()
         result.entry.providerHome = last.providerHome
         result.entry.executionSettings = settings
+        result.captureIssue = nil
         result.detail = nil
         return result
     }
@@ -1376,7 +1378,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let exactLayout = mode == .captureLayout || mode == .validateLayout
         let savedSlots = savedEntries.filter { $0.host == .terminal && $0.terminalTab != nil }
         let allowScreenIdentity = exactLayout || mode == .validateWithScreen
-        let allowObservedTitle = allowScreenIdentity || mode == .restore
+        let allowObservedTitle = allowScreenIdentity
         guard !remoteInputStopped else {throw AppError.message("앱이 종료 중입니다.")}
         let epoch = observationEpoch
         let targets = snapshot.sessions.filter {
@@ -1400,14 +1402,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var layoutNamedBindings=Set<String>()
         var explicitCodexBindings:[String:String]=[:]
         var profileRevisions:[String:UUID]=[:]
+        func unresolved(_ candidate: TerminalProfileCandidate, _ message: String) throws -> TerminalProfileCandidate {
+            if mode == .restore { throw AppError.message(message) }
+            return candidate.requiringReview(message)
+        }
         for session in targets {
             try Task.checkCancellation()
-            guard let identity=identities[session.id], identity.session.tty==session.tty, identity.session.cwd==session.cwd else {
-                throw AppError.message("세션 목록이 바뀌었습니다. 현재 창을 다시 불러와주세요.")
-            }
             let title=String(session.displayedTerminalTitle.components(separatedBy:.newlines).joined(separator:" ").unicodeScalars.filter {!CharacterSet.controlCharacters.contains($0)}.map(String.init).joined().prefix(256))
-            var entry=TerminalProfileEntry(title:title,agent:session.agent.rawValue,cwd:session.cwd,conversationID:"",
-                providerHome:identity.inheritsClaudeConfigHome ? nil : identity.providerHome,host:session.terminal == .iterm ? .iterm:.terminal)
+            var entry=TerminalProfileEntry(title:title,agent:session.agent.rawValue,cwd:session.cwd,conversationID:"",host:session.terminal == .iterm ? .iterm:.terminal)
+            guard let identity=identities[session.id], identity.session.tty==session.tty, identity.session.cwd==session.cwd else {
+                result.append(try unresolved(.init(id:session.id,entry:entry), "대화 ID 확인 중 원래 세션이 종료되었거나 변경되었습니다."))
+                continue
+            }
+            entry.providerHome = identity.inheritsClaudeConfigHome ? nil : identity.providerHome
             var choices:[CodexProfileConversation]=[],detail:String?
             if let id=identity.conversationID.flatMap(UUID.init(uuidString:)) {entry.conversationID=id.uuidString.lowercased()}
             if session.agent == .codex {
@@ -1428,7 +1435,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             } catch {detail="현재 대화를 확인하지 못했습니다: "+error.localizedDescription}
                         }
                         let title = allowObservedTitle ? session.terminalTitle : tabTitles[session.id]
-                        if collectChoices || (entry.conversationID.isEmpty && (allowObservedTitle || title != nil || !savedSlots.isEmpty)) {
+                        if collectChoices || (entry.conversationID.isEmpty && (allowObservedTitle || mode == .restore || title != nil || !savedSlots.isEmpty)) {
                             let conversations:[CodexQueueConversation]
                             if let cached=conversationLists[target.home]?[session.cwd] {conversations=cached}
                             else {
@@ -1459,7 +1466,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                    let proof = profileConversations[session.id], proof.matches(session, home: entry.providerHome),
                    remoteCanRead(session) {
                     if !entry.conversationID.isEmpty, UUID(uuidString: entry.conversationID) != proof.id {
-                        throw AppError.message("저장할 대화와 탭의 대화 이름이 다릅니다. 현재 탭을 다시 조회해주세요.")
+                        let row = TerminalProfileCandidate(id: session.id, entry: entry, tty: session.terminal == .terminal ? session.tty : nil, canQueryConversation: true)
+                        result.append(try unresolved(row, "저장할 대화와 탭의 대화 이름이 다릅니다. 현재 탭의 대화 ID를 다시 확인해주세요."))
+                        continue
                     }
                     entry.conversationID = proof.id.uuidString.lowercased()
                     profileRevisions[session.id] = proof.revision
@@ -1482,23 +1491,47 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var locatedTTYs = Set<String>()
         // Native macOS tab groups can span multiple Apple Event windows. Include siblings
         // even when saving one selected row so the window and tab ordinals keep their meaning.
-        let inventoryTTYs = Array(Set(snapshot.sessions.filter {
+        let inventory = snapshot.sessions.filter {
             $0.terminal == .terminal && $0.agent != .shell && $0.pid > 0 && $0.phase != .ended && !isBackgroundGroupSession($0)
-        }.map(\.tty))).sorted()
+        }
+        let inventoryTTYs = Array(Set(inventory.map(\.tty))).sorted()
         let needsSavedSlot = result.contains { candidate in
             candidate.tty != nil && savedSlots.contains { $0.cwd == candidate.entry.cwd && $0.agent == candidate.entry.agent }
         }
         if !terminalTTYs.isEmpty && (exactLayout || needsSavedSlot) {
             let layout: [TerminalProfileTabSnapshot]
-            if exactLayout { layout = try await terminalProfileLayoutReader(inventoryTTYs) }
-            else { layout = (try? await terminalProfileLayoutReader(inventoryTTYs)) ?? [] }
+            var departed = Set<String>()
+            if exactLayout {
+                do { layout = try await terminalProfileLayoutReader(inventoryTTYs) }
+                catch {
+                    try Task.checkCancellation()
+                    let inventoryPIDs = Set(inventory.map(\.pid))
+                    let records = try await Task.detached(priority:.userInitiated) { ProcessDiscovery.index(try reader(inventoryPIDs)) }.value
+                    for session in inventory where records[session.pid]?.key != session.id || sessions[session.id]?.phase == .ended {
+                        departed.insert(session.id)
+                    }
+                    guard !departed.isEmpty else { throw error }
+                    let remaining = Set(inventory.filter { !departed.contains($0.id) }.map(\.tty))
+                    layout = try await terminalProfileLayoutReader(remaining.sorted())
+                }
+            } else { layout = (try? await terminalProfileLayoutReader(inventoryTTYs)) ?? [] }
             if !layout.isEmpty || exactLayout {
+                let found = Set(layout.map(\.tty))
+                for index in result.indices {
+                    let candidate = result[index]
+                    if let tty = candidate.tty, !found.contains(tty),
+                       departed.contains(candidate.id) || sessions[candidate.id]?.phase == .ended || sessions[candidate.id] == nil {
+                        result[index] = try unresolved(candidate, "배치를 읽는 동안 세션이 종료되었습니다.")
+                        result[index].tty = nil
+                        result[index].canQueryConversation = false
+                    }
+                }
                 let positioned = try TerminalProfileTopology.apply(layout, to:result)
                 if exactLayout { result = positioned }
                 let positions = Dictionary(uniqueKeysWithValues: positioned.map { ($0.id,$0.entry) })
                 for index in result.indices {
                     let candidate = result[index]
-                    guard let tty = candidate.tty, let position = positions[candidate.id]?.terminalTab else { continue }
+                    guard candidate.captureIssue == nil, let tty = candidate.tty, let position = positions[candidate.id]?.terminalTab else { continue }
                     let entry = candidate.entry
                     let title = position.customTitle
                     if entry.agent == "codex", (exactLayout || !savedSlots.isEmpty), let home = entry.providerHome, conversationLists[home]?[entry.cwd] == nil,
@@ -1526,14 +1559,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         // Keep independent process/turn evidence authoritative.
                         let approvalOnly = explicitCodexBindings.removeValue(forKey:candidate.id) != nil
                         if !approvalOnly, !entry.conversationID.isEmpty, UUID(uuidString:entry.conversationID) != UUID(uuidString:bound.id) {
-                            throw AppError.message("\(tty)의 현재 대화 ID와 탭 제목이 가리키는 대화가 다릅니다. 해당 탭의 대화를 다시 확인해주세요.")
+                            result[index] = try unresolved(candidate, "\(tty)의 현재 대화 ID와 탭 제목이 가리키는 대화가 다릅니다. 해당 탭의 대화를 다시 확인해주세요.")
+                            continue
                         }
                         result[index].entry.conversationID = bound.id
                         result[index].detail = nil
                         namedCodexBindings[candidate.id] = name.precomposedStringWithCanonicalMapping
                         layoutNamedBindings.insert(candidate.id)
                     } else if let title, !title.isEmpty, namedCodexBindings[candidate.id] != nil {
-                        throw AppError.message("대화를 확인하는 동안 Terminal 탭 제목이 바뀌었습니다. 다시 저장해주세요.")
+                        result[index] = try unresolved(candidate, "대화를 확인하는 동안 Terminal 탭 제목이 바뀌었습니다. 이 탭의 대화 ID를 다시 확인해주세요.")
+                        continue
                     } else if entry.agent == "codex", prior != nil, entry.conversationID.isEmpty || profileRevisions[candidate.id] != nil,
                               let session = targetsByID[candidate.id], remoteCanRead(session) {
                         // The old UUID is only historical. Query the live process on the located TTY.
@@ -1576,7 +1611,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let fresh=try await Task.detached(priority:.userInitiated) {ProcessDiscovery.index(try reader(pids))}.value
         try Task.checkCancellation()
         guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
-        for candidate in result {
+        func validate(_ candidate: TerminalProfileCandidate) throws {
             func changed(_ evidence: String) -> AppError {
                 .message("\(candidate.tty ?? candidate.entry.title)에서 확인한 정보가 바뀌었습니다(\(evidence)). 현재 세션을 다시 불러와주세요.")
             }
@@ -1603,6 +1638,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                CodexProfileConversationBinding.terminalName(current.terminalTitle,cwd:current.cwd) != name {
                 throw changed("대화 제목")
             }
+        }
+        for index in result.indices where result[index].captureIssue == nil {
+            do { try validate(result[index]) }
+            catch { result[index] = try unresolved(result[index], error.localizedDescription) }
         }
         return result
     }
@@ -1777,7 +1816,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[key]?.channel = .none; sessions[key]?.automatic = false
             if sessions[key]?.queuedQuestions?.isEmpty == false { invalidateDuplicateQuestionIDs() }
             sessions[key]?.queuedQuestions = []; sessions[key]?.codexQuestionsError = nil
-            clearScreen(key); capacityStates.removeValue(forKey: key)
+            clearScreen(key, keepRemote: false); capacityStates.removeValue(forKey: key)
         }
         ptyAutomatic[id] = false
         synchronizePTYContainers(); publish()
@@ -2570,9 +2609,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let adapterInput = codexStatusQuery && kind == .submit && host != .terminal
                     ? RemoteTerminalInput(kind: .message, text: input.text)
                     : input
-                let result = try await Task.detached {
-                    try adapter.dispatchInput(host) { try write(target, observed.raw, session.agent, adapterInput) }
-                }.value
+                let result = try await adapter.dispatchInput(host) { try write(target, observed.raw, session.agent, adapterInput) }
                 sent = result == .sent
             } else if let peerID = session.bridgeID, let peer = peers[peerID], let terminalID = session.terminalID {
                 let actionID = UUID().uuidString
@@ -2637,7 +2674,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let http = error as? RemoteHTTPError
         var diagnostics = http?.diagnostics ?? [:]
         diagnostics["delivery"] = "not_started"
-        if TerminalAppleEvents.isTransientReadFailure(error) || error is AutomationIPC.Failure || http?.status == 503 {
+        if TerminalAppleEvents.isTransientReadFailure(error) || error is AutomationIPC.ReadNotStarted || error is AutomationIPC.Failure || http?.status == 503 {
             diagnostics["retryable"] = "true"
         }
         return RemoteHTTPError(http?.status ?? 409, error.localizedDescription, diagnostics:diagnostics)
@@ -2645,6 +2682,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func sendOriginalTerminalMessage(_ original: AgentSession, object: JSONObject,
                                             codexStatusQuery: Bool = false, textOnly: Bool = false, backgroundOnly: Bool = false,
+                                            questionAuthorization: (@MainActor () throws -> Void)? = nil,
                                             preflight: ((RemoteTerminalFrame) async throws -> Void)? = nil) async throws -> JSONObject {
         var outcome = "not_started"
         do {
@@ -2675,8 +2713,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 var input: JSONObject = ["sessionID": original.id, "revision": frame.revision, "text": text]
                 var submitSeparately = false
-                if codexStatusQuery, frame.keys.contains("submit") {
-                    // Status queries require the exact empty-composer frame at dispatch.
+                if (codexStatusQuery || questionAuthorization != nil), frame.keys.contains("submit") {
+                    // A checked submit binds the write to the exact empty composer.
                     input["kind"] = "submit"
                 } else if frame.keys.contains("message"), let stream = frame.streamID {
                     input["kind"] = "message"; input["relay"] = true; input["streamID"] = stream
@@ -2690,10 +2728,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 do {
                     do { try await preflight?(frame) }
                     catch { throw Self.beforeTerminalWrite(error) }
-                    if codexStatusQuery, !submitSeparately {
-                        _ = try await remoteInput(input, automaticAuthorization: nil, codexStatusQuery: true, backgroundOnly: backgroundOnly)
-                    } else if backgroundOnly {
-                        _ = try await remoteInput(input, automaticAuthorization: nil, backgroundOnly: true)
+                    let statusSubmit = codexStatusQuery && !submitSeparately
+                    if statusSubmit || backgroundOnly || questionAuthorization != nil {
+                        _ = try await remoteInput(input, automaticAuthorization: questionAuthorization,
+                            authorizationSource: "Codex 질문 응답", codexStatusQuery: statusSubmit, backgroundOnly: backgroundOnly)
                     } else { _ = try await remoteInput(input) }
                     if submitSeparately {
                         textWasSent = true; outcome = "unknown"
@@ -2711,8 +2749,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             }
                         }
                         let enter: JSONObject = ["sessionID": original.id, "revision": next.revision, "streamID": next.streamID!, "relay": true, "kind": "enter"]
-                        if backgroundOnly { _ = try await remoteInput(enter, automaticAuthorization: nil, backgroundOnly: true) }
-                        else { _ = try await remoteInput(enter) }
+                        if backgroundOnly || questionAuthorization != nil {
+                            _ = try await remoteInput(enter, automaticAuthorization: questionAuthorization,
+                                authorizationSource: "Codex 질문 응답", backgroundOnly: backgroundOnly)
+                        } else { _ = try await remoteInput(enter) }
                     }
                     return ["ok": true, "transport": "terminal", "message": "같은 원본 터미널에 메시지를 전달했습니다."]
                 } catch let error as RemoteHTTPError {
@@ -5214,7 +5254,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             } catch {
                 try Task.checkCancellation()
                 guard let host = ScreenHost(kind: before.session.terminal), [.terminal, .iterm].contains(host),
-                      (error as? AutomationIPC.Failure) == .busy || TerminalAppleEvents.isTransientReadFailure(error) else { throw error }
+                      (error as? AutomationIPC.Failure) == .busy || error is AutomationIPC.ReadNotStarted || TerminalAppleEvents.isTransientReadFailure(error) else { throw error }
                 let delay = AutomationIPC.shared.readRetryDelay(host.title)
                 guard !retried else {
                     throw RemoteHTTPError(503, "\(host.title) 응답이 지연되어 구성원의 현재 화면을 읽지 못했습니다. 잠시 후 get_group_member_terminal로 다시 조회해주세요.",
@@ -6108,8 +6148,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         restartTerminalOwners[slot] = id
         let wasAutomatic = current.automatic
         let command:String
-        do {command=try codexContext.map{try $0.terminalInvocation(Array(plan.arguments.dropFirst())).map(HookInstaller.quote).joined(separator:" ")}
-            ?? plan.command(cwd:nil,environment:environment)}
+        do {
+            let quoted = try codexContext.map { try $0.terminalInvocation(Array(plan.arguments.dropFirst())).map(HookInstaller.quote).joined(separator:" ") }
+                ?? plan.command(cwd:nil,environment:environment)
+            command = SessionExitRecovery.commandLine(quoted, for: shell)
+        }
         catch {return fail(error.localizedDescription)}
         if process.isForeground {
             let job = records.filter { $0.tty == process.tty && $0.processGroup == process.processGroup }.map(\.pid)
@@ -6182,7 +6225,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 reason = "원래 탭의 화면을 읽지 못했습니다."
                 continue
             }
-            guard SessionExitRecovery.restartShellPrompt(prompt) else {
+            guard SessionExitRecovery.emptyShellPrompt(prompt) else {
                 reason = "셸은 돌아왔지만 빈 프롬프트를 확인하지 못했습니다."
                 continue
             }
@@ -6734,12 +6777,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             guard (try? groupMailbox().claimSubmitEnter(messageID, conversation: conversation, prompt: text, manualQuestion: manualQuestion)) == true else { return nil }
         }
         do {
-            let result = try await Task.detached {
-                try adapter.dispatchInput(host) {
-                    if let checked = adapter.checkedTypeLine { return try checked(target, "", frame.contents) }
-                    return try type(target, "")
-                }
-            }.value
+            let result = try await adapter.dispatchInput(host) {
+                if let checked = adapter.checkedTypeLine { return try checked(target, "", frame.contents) }
+                return try type(target, "")
+            }
             if result == .screenChanged, let messageID, let conversation = live?.conversationID {
                 try groupMailbox().releaseSubmitEnter(messageID, conversation: conversation, prompt: text)
             }
@@ -6790,12 +6831,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             catch { throw Self.beforeTerminalWrite(error) }
             let delivered: TerminalDelivery
             do {
-                delivered = try await Task.detached {
-                    try adapter.dispatchInput(host) {
-                        if let expected, let checked = adapter.checkedTypeLine { return try checked(target, text, expected) }
-                        return try type(target, text)
-                    }
-                }.value
+                delivered = try await adapter.dispatchInput(host) {
+                    if let expected, let checked = adapter.checkedTypeLine { return try checked(target, text, expected) }
+                    return try type(target, text)
+                }
             } catch let error as AutomationIPC.InputNotStarted {
                 throw RemoteHTTPError(409,error.localizedDescription,diagnostics:["delivery":"not_started","retryable":"true"])
             }
@@ -8414,7 +8453,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         claudeParents = next
         for parent in Set(found.values) where screens[parent] != nil {
             if sessions[parent]?.channel != .hook {
-                clearScreen(parent)
+                clearScreen(parent, keepRemote: false)
                 sessions[parent]?.setPhase(.unknown, detail: "메인·백그라운드 상태를 함께 확인합니다.")
             } else { screens.removeValue(forKey: parent) }
         }
@@ -8933,6 +8972,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func performDiscovery(epoch: UInt64) async {
         var publishedDiscovery = false
+        let began = Date()
+        let initialLive = retainedDiscoverySessionIDs ?? []
         do {
             let reader = discoveryReader, registry = claudeRegistryReader
             let (discovered, found) = try await Task.detached(priority: .utility) {
@@ -8977,7 +9018,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     sessions[target.id]?.channel = ApprovalChannel.none
                 }
             }
-            updateDiscovery(found, records: discovered, directories: workingDirectoriesBySession, claudeRegistrations: claudeRegistrations, agyIDs: agyIDs)
+            // Hooks can discover a process after this snapshot was taken. Keep its
+            // freshly verified identity and ancestry until the next observation.
+            let recent = sessions.values.filter {
+                $0.agent == .claude && $0.phase != .ended && !liveIDs.contains($0.id)
+                    && ((!initialLive.contains($0.id) && retainedDiscoverySessionIDs?.contains($0.id) == true)
+                        || ($0.channel == .hook && $0.lastActivity >= began))
+            }
+            var current = found, currentRecords = discovered, currentRegistrations = claudeRegistrations
+            if !recent.isEmpty {
+                let known = ProcessDiscovery.index(records)
+                let fresh = ProcessDiscovery.index(recent.flatMap { ProcessDiscovery.ancestors(of: $0.pid, byPID: known) })
+                let pids = Set(recent.map(\.pid))
+                current.removeAll { pids.contains($0.pid) }
+                current.append(contentsOf: recent)
+                currentRecords.removeAll { fresh[$0.pid] != nil }
+                currentRecords.append(contentsOf: fresh.values)
+                let keys = Set(recent.map(\.id))
+                currentRegistrations += claudeRegistryReader(fresh.values.filter { keys.contains($0.key) }).filter { keys.contains($0.processID) }
+            }
+            updateDiscovery(current, records: currentRecords, directories: workingDirectoriesBySession, claudeRegistrations: currentRegistrations, agyIDs: agyIDs)
             publishedDiscovery = true
         } catch {
             guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return }
@@ -9307,7 +9367,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     if let previous = previousByID[question.id] {
                         let sameRequest = previous.isSameRequest(as: question)
-                        question.reply = sameRequest ? previous.reply : nil
+                        if sameRequest { question.reply = previous.reply }
+                        else if let receipt = savedReply(question.id), !receipt.canRetry { question.reply = receipt }
                         if sameRequest { question.automation = previous.automation }
                     } else {
                         question.reply = savedReply(question.id)
@@ -9662,9 +9723,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
         throw AppError.message("Codex 응답 경로를 확인하지 못했습니다.")
     }
 
+    /// Modal and history questions share a writer per session. This is separate
+    /// from their durable request receipts: different calls can have identical text.
+    private func reserveQuestionWriter(_ sessionID: String) async throws -> @MainActor () -> Void {
+        let key = "autoQuestionWriter:" + sessionID
+        let signal = remoteTerminalChanges[sessionID] ?? RemoteTerminalChangeSignal()
+        remoteTerminalChanges[sessionID] = signal
+        while !replyingQuestions.insert(key).inserted {
+            let observation = signal.observe()
+            try Task.checkCancellation()
+            await observation.waitForChange()
+        }
+        return { self.replyingQuestions.remove(key); signal.notify() }
+    }
+
     /// Queuing acknowledges receipt, not delivery to the running turn.
     /// Uncertain submissions are not retried, including after an app restart.
     private func sendQuestionReply(sessionID: String, questionID: String, answer: String, automaticToken: UUID? = nil) async throws {
+        let release = try await reserveQuestionWriter(sessionID)
+        defer { release() }
+        try Task.checkCancellation()
         guard let session = sessions[sessionID], session.agent == .codex, session.phase != .ended,
               let question = session.questions.first(where: { $0.id == questionID }),
               question.reply == nil || question.reply?.canRetry == true,
@@ -9715,7 +9793,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let frame = try await remoteTerminal(sessionID: sessionID, realtime: true, textOnly: background)
                 launched = true
                 _ = try await sendOriginalTerminalMessage(session, object: ["text": message, "revision": frame.revision],
-                    textOnly: background, backgroundOnly: background, preflight: { _ in
+                    textOnly: background, backgroundOnly: background, questionAuthorization: {
+                        try Task.checkCancellation()
+                        guard !self.remoteInputStopped, let current = self.sessions[sessionID], current.phase != .ended,
+                              current.questions.contains(where: { $0.isSameRequest(as: question) }) else { throw CancellationError() }
+                        if let automaticToken {
+                            guard !self.snapshot.paused, current.canApprove, self.effectiveAutomatic(sessionID), !self.codexAccountContinuationHeld(sessionID),
+                                  self.automaticQuestionReplies[questionID]?.token == automaticToken,
+                                  self.questionAutomationOverrides[questionID] == nil else { throw CancellationError() }
+                        }
+                    }, preflight: { frame in
+                    guard CodexStatusIdentity.canQuery(frame.screen) else {
+                        throw RemoteHTTPError(409, "원래 Codex 입력창이 비어 있어야 답변을 보낼 수 있습니다. 작성 중인 내용을 확인해주세요.")
+                    }
                     let verified = try await self.prepareQuestionReply(session, question: question, automaticToken: automaticToken)
                     guard verified.threadID == question.threadID,
                           self.sessions[sessionID]?.questions.contains(where: { $0.isSameRequest(as: question) }) == true else {
@@ -9840,7 +9930,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[key]?.queuedQuestions = []; sessions[key]?.codexQuestionsError = nil
             agyEvents.removeValue(forKey: key)
             claudeWorkIDs.removeValue(forKey: key)
-            clearScreen(key); capacityStates.removeValue(forKey: key)
+            clearScreen(key, keepRemote: false); capacityStates.removeValue(forKey: key)
             if newlyEnded, sessions[key]?.interruption != nil { persistInterruption(key); saveExitRecoveries() }
         }
         let registrations = claudeRegistrations ?? claudeRegistryReader(records)
@@ -9950,7 +10040,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             readableQuestionSessions.remove(member)
             capacityStates.removeValue(forKey: member)
-            exitRecoveryTasks.removeValue(forKey: member)
+            exitRecoveryTasks.removeValue(forKey: member)?.cancel()
             exitRecoveries.removeValue(forKey: member)
             exitLaunchReads.removeValue(forKey: member)?.cancel()
             remoteInputUntil.removeValue(forKey: member)
@@ -9970,7 +10060,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // Keep this minimal receipt even if SQLite is unavailable. Losing
             // it must never turn an unknown paste into a second write.
             if let safetyReceipt { systemSafetyStates[member] = safetyReceipt; sessions[member]?.systemSafety = safetyReceipt.notice }
-            clearScreen(member)
+            clearScreen(member, keepRemote: false)
             remoteStreams.removeValue(forKey: member)
             if let session = sessions[member], session.phase != .ended {
                 automationNeedsFreshScreen.insert(member)
@@ -10023,11 +10113,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for member in groupIDs(target) { screens[member]?.scheduledID = nil }
         if !enabled {
             for member in groupIDs(target) {
+                automationRuntime.cancelScreenApprovals(member)
                 cancelCodexProgressCheck(member);codexProgressTrackers.removeValue(forKey:member)
                 if sessions[member]?.codexProgressRecovery?.phase != .review {sessions[member]?.codexProgressRecovery=nil}
                 cancelTerminalChoice(member)
                 cancelCapacityResume(member)
                 capacityStates.removeValue(forKey: member)
+                exitRecoveryTasks[member]?.cancel()
                 exitRecoveries[member]?.automaticCancelled = true
             }
             saveExitRecoveries()
@@ -10050,8 +10142,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for (host,adapter) in screenAdapters where adapter.usesHostIPC { AutomationIPC.shared.invalidate(host.title) }
     }
     public func setPaused(_ paused: Bool) throws {
-        if paused { invalidateHostIPC() }
-        if paused {cohortExecutionTasks.values.forEach{$0.cancel()}}
+        if paused {
+            for id in sessions.keys { automationRuntime.cancelScreenApprovals(id) }
+            invalidateHostIPC()
+            cohortExecutionTasks.values.forEach{$0.cancel()}
+            exitRecoveryTasks.values.forEach { $0.cancel() }
+        }
         snapshot.paused = paused; revision &+= 1
         if paused {
             for id in Array(codexProgressJobs.keys) {cancelCodexProgressCheck(id)}
@@ -10133,6 +10229,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         requestScreenRefresh(host)
     }
     public func disconnectScreenHost(_ host: ScreenHost) {
+        for id in sessions.keys where sessions[id]?.channel == host.channel { automationRuntime.cancelScreenApprovals(id) }
         if screenAdapters[host]?.usesHostIPC == true { AutomationIPC.shared.invalidate(host.title) }
         screenConnections[host]?.connectID = nil
         screenConnections[host]?.enabled = false; revision &+= 1
@@ -10152,7 +10249,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         do { try store.set(Self.enabledKey(host), "false") }
         catch { updateHealth(host) { $0.status = "연결은 해제했지만 설정을 저장하지 못했습니다: \(error.localizedDescription)" } }
         for id in Array(sessions.keys) where sessions[id]?.channel == host.channel {
-            sessions[id]?.channel = .none; sessions[id]?.setPhase(.unknown, detail: "\(host.title) 연결이 해제되어 현재 상태를 확인할 수 없습니다."); clearScreen(id)
+            sessions[id]?.channel = .none; sessions[id]?.setPhase(.unknown, detail: "\(host.title) 연결이 해제되어 현재 상태를 확인할 수 없습니다."); clearScreen(id, keepRemote: false)
             capacityStates.removeValue(forKey: id)
         }
         publish()
@@ -10182,7 +10279,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     requests.allSatisfy { active.targets[$0.key] == $0.value && active.epochs[$0.key] == epochs[$0.key] } &&
                     (!targets.isEmpty || active.targets.isEmpty)
                 let result = await active.task.value
-                if covered && !(active.monitoring && !monitoring && result == nil) { return result }
+                if covered && !active.task.isCancelled && !(active.monitoring && !monitoring && result == nil) { return result }
                 continue
             }
             let task = Task {
@@ -10193,7 +10290,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             hostScreenReads[host] = HostScreenRead(connectionID: connectionID, selectedOnly: selectedOnly, monitoring: monitoring,
                                                   targets: requests, epochs: epochs, task: task)
-            return await task.value
+            return await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
         }
         return nil
     }
@@ -10206,7 +10303,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[id]?.channel = .none
             screenReadSucceeded.remove(id)
         }
-        clearScreen(id, preserveSummary: true)
+        clearScreen(id, keepRemote: true, preserveSummary: true)
     }
 
     private func performScreenRead(_ host: ScreenHost, connection: ScreenConnection, adapter: ScreenHostAdapter,
@@ -10225,8 +10322,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         let title = host.title
         if !targets.isEmpty { nativeKeyboardActivity.prepare(host.kind) }
+        let readStartedAt = Date()
         do {
-            let readStartedAt = Date()
             let readStartedUptime = ProcessInfo.processInfo.systemUptime
             var sharedScreens: [String: TerminalScreen] = [:]
             var sharedDates: [String: Date] = [:]
@@ -10258,15 +10355,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     sharedDates[target.id] = observed.observedAt
                 }
             }
-            let requests = targets.filter { sharedDates[$0.id] == nil }.map { ScreenTarget(tty: $0.tty, handle: $0.screenHandle) }
+            let requests = targets.filter { sharedDates[$0.id] == nil }.map {
+                ScreenTarget(tty: $0.tty, handle: $0.screenHandle, sourcePID: $0.pid, sourceStarted: $0.started)
+            }
             let reusedScreens = sharedScreens, reusedDates = sharedDates
             var cached: [String: (analysis: ScreenAnalysis?, raw: String, observedAt: Date?)] = [:]
             cached.reserveCapacity(targets.count)
             for target in targets {
                 if let previous = remoteObservedScreens[target.id] {
-                    cached[target.id] = (screenAnalyses[target.id], previous.raw, previous.observedAt)
+                    cached[target.id] = (screenAnalyses[target.id].flatMap { ScreenTextEquality.identical($0.raw, previous.raw) ? $0.analysis : nil }, previous.raw, previous.observedAt)
                 } else if let previous = remoteMonitorFrames[target.id] {
-                    cached[target.id] = (screenAnalyses[target.id], previous.raw, nil)
+                    cached[target.id] = (nil, previous.raw, nil)
                 }
             }
             let analysisTargets = targets.map { (id: $0.id, tty: $0.tty, agent: $0.agent) }
@@ -10321,6 +10420,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                       let current = sessions[target.id], current.phase != .ended,
                       current.pid == target.pid, current.started == target.started,
                       current.tty == target.tty, current.terminal == host.kind, current.screenHandle == target.screenHandle else { return false }
+                if let latest = remoteObservedScreens[target.id]?.observedAt, latest > (reusedDates[target.id] ?? readStartedAt) { return false }
                 if let at = reusedDates[target.id] {
                     guard !userInputHasPriority(target.id),
                           remoteFrames[target.id]?.frame.observedAt == at,
@@ -10332,6 +10432,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     guard let id = ptySessionBindings[target.id], (try? managedPTY.terminal(id).isRunning) == true else { return false }
                 }
                 return true
+            }
+            if adapter.usesHostIPC {
+                let remaining = AutomationIPC.shared.cooldownRemaining(host.title)
+                if remaining > 0 { screenConnections[host]?.retryAfter = Date().addingTimeInterval(remaining) }
             }
             if hadTargets && targets.isEmpty { return nil }
             screenConnections[host]?.admissionMisses = 0
@@ -10425,7 +10529,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             sessionProjectionChanged = true
                         }
                         let contentsUnchanged = unchangedObservedAt[target.id].map { $0 == remoteObservedScreens[target.id]?.observedAt } ?? false
-                        receiveScreen(sessionID: target.id, raw: screen.contents, generation: "\(host.rawValue):\(target.id)", source: host.channel, at: reusedDates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
+                        receiveScreen(sessionID: target.id, raw: screen.contents, generation: approvalGeneration(target.id, host), source: host.channel, at: reusedDates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
                     }
                 }
                 if sessionProjectionChanged { publish() }
@@ -10434,16 +10538,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
         } catch {
             guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return nil }
             guard screenConnections[host]?.enabled == true, screenConnections[host]?.connectID == connection.connectID else { return nil }
-            if case AutomationIPC.Failure.busy = error {
-                screenConnections[host]?.admissionMisses = min(connection.admissionMisses + 1, 2)
-                screenConnections[host]?.retryAfter = Date().addingTimeInterval(0.25)
+            let reason = (error as? AutomationIPC.ReadNotStarted)?.reason ?? (error as? AutomationIPC.Failure)
+            if error is AutomationIPC.ReadNotStarted || reason == .open || reason == .busy {
+                screenConnections[host]?.admissionMisses = reason == .busy ? min(connection.admissionMisses + 1, 2) : 0
+                screenConnections[host]?.retryAfter = Date().addingTimeInterval(AutomationIPC.shared.readRetryDelay(host.title))
                 return nil
             }
             if TerminalAppleEvents.isTransientReadFailure(error) {
-                if hostTargets != nil, adapter.usesHostIPC { screenConnections[host]?.batchSize.timedOut(count: targets.count) }
                 let now = ProcessInfo.processInfo.systemUptime
-                let retryDelay = adapter.usesHostIPC ? max(1, AutomationIPC.shared.readRetryDelay(host.title)) : 1
-                screenConnections[host]?.retryAfter = Date().addingTimeInterval(retryDelay)
                 func recentlyConfirmed(_ id: String) -> Bool {
                     screenReadSucceeded.contains(id) && lastConfirmedScreenRead[id].map { now - $0 < 20 } == true
                 }
@@ -10451,8 +10553,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     guard let live = sessions[target.id], live.pid == target.pid, live.started == target.started,
                           live.tty == target.tty, live.terminal == host.kind, live.phase != .ended,
                           (automationEpochs[target.id] ?? automationDefaultEpoch) == automationRuntime.epoch(target.id) else { return false }
+                    if let latest = remoteObservedScreens[target.id]?.observedAt, latest > readStartedAt { return false }
                     return true
                 }
+                if hostTargets != nil, adapter.usesHostIPC { screenConnections[host]?.batchSize.timedOut(count: targets.count) }
+                let retryDelay = adapter.usesHostIPC ? max(1, AutomationIPC.shared.readRetryDelay(host.title)) : 1
+                screenConnections[host]?.retryAfter = Date().addingTimeInterval(retryDelay)
+                if !targets.isEmpty, relevant.isEmpty { return nil }
                 // After a scheduling gap, allow one fresh read of the same verified
                 // process before dropping its channel. Old frames cannot drive input.
                 let firstMiss = Set(relevant.compactMap { target -> String? in
@@ -10574,6 +10681,32 @@ private struct ScreenAnalysisStorageKey: Hashable {
     public func handleHook(_ payload: JSONObject, deferApproval: Bool = false) -> JSONObject {
         handleHook(payload, deferApproval: deferApproval, prepared: nil)
     }
+
+    /// Resolve previously unseen workers with the CLI-only inventory. Steady-state
+    /// hooks verify just the sending process and the owner whose policy they use.
+    private func verifyClaudeHookSource(_ id: String, pid: Int32, verifyOwner: Bool) -> Bool {
+        func live(_ key: String, _ pid: Int32) -> Bool {
+            guard let rows = try? singleProcessReader(pid) else { return false }
+            return rows.contains { $0.pid == pid && $0.key == key && $0.agent == .claude }
+        }
+        if sessions[id] == nil || sessions[id]?.phase == .ended || !records.contains(where: { $0.key == id }) {
+            guard let snapshot = try? discoveryReader(), snapshot.contains(where: { $0.key == id && $0.agent == .claude }) else { return false }
+            updateDiscovery(ProcessDiscovery.sessions(snapshot), records: snapshot)
+        } else {
+            guard live(id, pid) else { return false }
+            if verifyOwner { reconcileClaudeParents(registrations: claudeRegistryReader(records)) }
+        }
+        guard verifyOwner, claudeParents[id] != nil else { return true }
+        guard let owner = ownerID(id), let parent = sessions[owner] else { return false }
+        if live(owner, parent.pid) { return true }
+        // A missing owner invalidates inherited approval; reconcile the exceptional
+        // exit so manual child requests and the session list see the same policy.
+        if let snapshot = try? discoveryReader() {
+            updateDiscovery(ProcessDiscovery.sessions(snapshot), records: snapshot)
+        }
+        return false
+    }
+
     private func handleHook(_ payload: JSONObject, deferApproval: Bool, prepared: ClaudeHookRequest?) -> JSONObject {
         guard let event = payload["hook_event_name"] as? String,
               let providerID = payload["session_id"] as? String, !providerID.isEmpty,
@@ -10584,9 +10717,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // A new child may call its hook before the polling loop has discovered it.
         var lineageVerified = true
         if pid > 0, !records.contains(where: { $0.key == key }) || claudeParents[key] != nil || sessions[key]?.terminal == .claudeBackground {
-            if let current = try? processReader(), current.contains(where: { $0.key == key }) {
-                updateDiscovery(ProcessDiscovery.sessions(current), records: current)
-            } else if claudeParents[key] != nil { lineageVerified = false }
+            let verified = verifyClaudeHookSource(key, pid: pid, verifyOwner: true)
+            lineageVerified = verified || (claudeParents[key] == nil && sessions[key]?.terminal != .claudeBackground)
         } else {
             reconcileClaudeParents(registrations: claudeRegistryReader(records))
         }
@@ -10603,7 +10735,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         session.providerID = providerID; session.lastActivity = Date()
         // A hook owns this session now; any queued screen approval is obsolete.
-        clearScreen(key)
+        clearScreen(key, keepRemote: false)
         session.channel = event == "SessionEnd" ? .none : .hook
         session.detail = "Claude의 권한 요청을 직접 받습니다. 네트워크 확인 등 일부 요청은 터미널에서 처리합니다."
         if !lineageVerified { session.detail = "메인 세션의 실행 상태를 확인하지 못해 백그라운드 자동 승인을 멈췄습니다." }
@@ -10734,7 +10866,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 log(AuditEvent(sessionID: key, summary: summary, outcome: "터미널에서 확인", source: "Claude 훅", tool: tool, request: request), session: session)
             }
         case "SessionEnd":
-            sessions[key] = session; prepareExitRecovery(key); session = sessions[key] ?? session
+            sessions[key] = session
+            prepareExitRecovery(key, userEnded: SessionExitRecovery.userEndedClaudeSession(reason: payload["reason"] as? String))
+            session = sessions[key] ?? session
             session.setPhase(.ended, detail: "Claude 세션 종료 이벤트를 받았습니다."); session.automatic = false; session.pendingSummary = nil; session.pendingInTerminal = false
         case "StopFailure":
             let failure = payload["error"] as? String ?? "unknown"
@@ -11056,11 +11190,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             throw AppError.message("이 요청은 이미 처리되었거나 연결이 끝났습니다. 현재 요청을 확인해주세요.")
         }
         // A click cannot target a reused PID/TTY or a stale parent association.
-        let current = try processReader()
-        guard current.contains(where: { $0.key == sessionID && $0.agent == .claude }) else {
+        guard let session = sessions[sessionID], verifyClaudeHookSource(sessionID, pid: session.pid, verifyOwner: automatically) else {
+            if automatically, sessions[sessionID]?.phase != .ended, !effectiveAutomatic(sessionID) { return }
             throw AppError.message("질문을 보낸 Claude 실행이 종료되었습니다.")
         }
-        updateDiscovery(ProcessDiscovery.sessions(current), records: current)
         guard sessions[sessionID]?.phase != .ended, liveClaudeHooks[requestID]?.receipt.response == nil else {
             throw AppError.message("요청 상태가 변경되어 응답하지 않았습니다.")
         }
@@ -11115,9 +11248,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             throw RemoteHTTPError(409, "질문이 이미 처리되었거나 Claude 연결이 끝났습니다.")
         }
         let values = try WebQuestionField.answers(answers, for: fields)
-        let current = try processReader()
-        guard current.contains(where: { $0.key == sessionID && $0.agent == .claude }) else { throw RemoteHTTPError(409, "질문을 보낸 Claude 실행이 종료되었습니다.") }
-        updateDiscovery(ProcessDiscovery.sessions(current), records: current)
+        guard let session = sessions[sessionID], verifyClaudeHookSource(sessionID, pid: session.pid, verifyOwner: false) else { throw RemoteHTTPError(409, "질문을 보낸 Claude 실행이 종료되었습니다.") }
         guard sessions[sessionID]?.phase != .ended, liveClaudeHooks[requestID]?.receipt.response == nil else { throw RemoteHTTPError(409, "질문 상태가 변경되었습니다.") }
         var input = pending.request.payload["tool_input"] as? JSONObject ?? [:]
         input["answers"] = values
@@ -11385,7 +11516,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                    let receipt = params["success"] as? NSNumber, CFGetTypeID(receipt) == CFBooleanGetTypeID() {
                     pendingActions.removeValue(forKey: id)
                     let succeeded = receipt.boolValue
-                    if !succeeded { retryUnsentApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation) }
+                    if !succeeded { retryUnsentApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, delivery: .screenChanged) }
                     if succeeded { watchDeliveredApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, requestIdentity: action.requestIdentity) }
                     var event = action.event
                     event.outcome = succeeded ? "승인 입력 전달" : "입력 미전달 · 새 화면 확인"
@@ -11439,7 +11570,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             } else if session.channel != .hook {
                 let attached = match["streamAttached"] as? Bool == true
                 if !attached {
-                    clearScreen(id)
+                    clearScreen(id, keepRemote: false)
                     sessions[id]?.setPhase(.unknown, detail: "현재 CLI 출력에 연결되지 않아 작업 상태를 확인할 수 없습니다.")
                 }
                 sessions[id]?.channel = attached ? .vscodeScreen : .none
@@ -11471,13 +11602,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for id in Array(sessions.keys) where sessions[id]?.bridgeID == peerID {
             sessions[id]?.bridgeID = nil; sessions[id]?.terminalID = nil
             if sessions[id]?.channel == .vscodeScreen { sessions[id]?.channel = .none; sessions[id]?.setPhase(.unknown, detail: "VS Code 연결이 끊겨 현재 상태를 확인할 수 없습니다.") }
-            clearScreen(id)
+            clearScreen(id, keepRemote: false)
         }
         snapshot.health.vscode = bridges.isEmpty ? "확장 연결 대기" : "연결됨 · \(bridges.count)개 창"
         publish()
     }
 
-    private func clearScreen(_ id: String, keepRemote: Bool = false, preserveSummary:Bool = false) {
+    private func clearScreen(_ id: String, keepRemote: Bool, preserveSummary:Bool = false) {
         groupReadScreens.removeValue(forKey: id)
         cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
@@ -11510,7 +11641,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func removeScreenAnalysis(_ sessionID: String) {
         if let analysis = screenAnalyses.removeValue(forKey: sessionID) {
-            screenAnalysisCacheBytes = max(0, screenAnalysisCacheBytes - analysis.sourceByteCount)
+            screenAnalysisCacheBytes = max(0, screenAnalysisCacheBytes - analysis.analysis.sourceByteCount)
         }
     }
 
@@ -11531,6 +11662,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
             date.timeIntervalSince(value.frame.observedAt) >= 10 ? id : nil
         }
         for id in expired { remoteFrames.removeValue(forKey: id) }
+    }
+
+    private func approvalGeneration(_ sessionID: String, _ host: ScreenHost) -> String { "\(host.rawValue):\(sessionID)" }
+
+    package func receiveHostScreen(sessionID: String, raw: String, host: ScreenHost, at now: Date = Date()) {
+        if let latest = remoteObservedScreens[sessionID]?.observedAt, latest > now { return }
+        receiveScreen(sessionID: sessionID, raw: raw, generation: approvalGeneration(sessionID, host), source: host.channel, at: now)
     }
 
     public func receiveScreen(sessionID: String, raw: String, generation: String, source: ApprovalChannel? = nil, at now: Date = Date(), appearance: TerminalAppearance? = nil, cursor: TerminalCursor? = nil, display: TerminalTextSnapshot? = nil) {
@@ -11581,8 +11719,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard !hasBackgroundChildren(sessionID), claudeParents[sessionID] == nil else { return }
         let analysis: ScreenAnalysis
         if let precomputed { analysis = precomputed }
-        else if let cached = screenAnalyses[sessionID], cached.agent == session.agent,
-                let previousFrame, ScreenTextEquality.identical(previousFrame.raw, raw) { analysis = cached }
+        else if let cached = screenAnalyses[sessionID], cached.analysis.agent == session.agent, ScreenTextEquality.identical(cached.raw, raw) { analysis = cached.analysis }
         else {
             analysis = ScreenAnalysis(raw: raw, agent: session.agent)
         }
@@ -11593,7 +11730,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if screenBytes <= screenAnalysisCacheScreenLimit,
            screenAnalyses.count < 32,
            screenAnalysisCacheBytes + screenBytes <= screenAnalysisCacheTotalLimit {
-            screenAnalyses[sessionID] = analysis
+            screenAnalyses[sessionID] = (raw, analysis)
             screenAnalysisCacheBytes += screenBytes
         }
         if session.agent == .claude {
@@ -11849,6 +11986,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     try authorize()
                     try await Task.sleep(for: .seconds(1))
                 }
+                let release = try await self.reserveQuestionWriter(id)
+                defer { release() }
+                try authorize()
                 guard !self.automaticInputBusy(id) else { retry = true; return }
                 let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: background)
                 try authorize()
@@ -13350,7 +13490,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if let path=context.launch.path {environment["PATH"]=path}
                 guard let cli=try CodexOfficialExecutable.resolve(home:home,userHome:context.launch.userHome,executable:context.launch.executable,environment:environment) else{throw AppError.message("공식 Codex CLI를 찾지 못했습니다.")}
                 let args=try cli.terminalInvocation(["--remote","unix://","resume",entry.conversationID])
-                return "cd -- "+HookInstaller.quote(entry.cwd)+" && "+args.map(HookInstaller.quote).joined(separator:" ")
+                return SessionExitRecovery.commandLine("cd -- "+HookInstaller.quote(entry.cwd)+" && "+args.map(HookInstaller.quote).joined(separator:" "), for: shell)
             }.value
             let delivery=try await Task.detached(priority:.utility){try restart(target,frame,command)}.value
             guard delivery == .sent else{throw RemoteHTTPError(409,"화면이 바뀌어 복원 명령을 전달하지 않았습니다.",diagnostics:["delivery":"not_started"])}
@@ -13374,7 +13514,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                       let live=sessions[current.id],live.pid==current.pid,live.started==current.started,
                       live.tty==current.tty,live.phase != .ended else{throw AppError.message("자동 승인 설정을 복원하기 전에 원래 터미널 연결이 바뀌었습니다.")}
                 sessions[current.id]?.channel=host.channel
-                receiveScreen(sessionID:current.id,raw:frame.screen,generation:remoteGeneration(current,host:host),source:host.channel)
+                receiveHostScreen(sessionID:current.id,raw:frame.screen,host:host,at:frame.observedAt)
                 try setAutomatic(current.id,enabled:original.session.automatic)
             }
         })
@@ -13962,7 +14102,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 if state.phase == .ready || state.phase == .needsTab {
                     let raw=try await screen(target)
-                    if state.pausedGoal != nil,CodexGoalScreen.ready(raw) {self.receiveScreen(sessionID:id,raw:raw,generation:"goal-attachment-pause",source:.terminalScreen)}
+                    if state.pausedGoal != nil,CodexGoalScreen.ready(raw) {self.receiveHostScreen(sessionID:id,raw:raw,host:host)}
                     let current=try await Task.detached(priority:.utility){try reader()}.value
                     guard (sessions[id]?.phase == .idle || state.pausedGoal != nil || sessionIDs?.contains(id)==true && sessions[id]?.phase == .unknown),sessions[id]?.needsReview == false,
                           let process=current.first(where:{$0.key==id}),!CodexSessionAttachment.hasIndependentChildWork(process:process,records:current,authorizedToolHosts:state.authorizedToolHosts ?? []),
@@ -14081,7 +14221,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     guard current.contains(where:{$0.key==id && $0.isForeground}),let goal=try CodexSessionAttachment.goalIfPresent(home:home,threadID:thread),goal.status == .paused,goal.instanceID==before.instanceID,goal.createdAt==before.createdAt,goal.objective==before.objective,goal.tokenBudget==before.tokenBudget else{return nil}
                     let raw=try await screen(target)
                     guard CodexGoalScreen.ready(raw) else{return nil}
-                    self.receiveScreen(sessionID:id,raw:raw,generation:"goal-attachment-pause",source:.terminalScreen)
+                    self.receiveHostScreen(sessionID:id,raw:raw,host:host)
                     return goal
                 })
                 _ = try await services.advance(state,save:{try self.saveCodexSessionAttachment($0)})
@@ -14943,7 +15083,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return
         }
         if state.stop.continuationText == CodexCapacityStop.goalResumeText,
-           deferBlockedGoalToLeader(session, reason: screenAnalyses[id]?.blockedGoalReason ?? state.stop.error, at: .now) {
+           deferBlockedGoalToLeader(session, reason: screenAnalyses[id]?.analysis.blockedGoalReason ?? state.stop.error, at: .now) {
             publish()
             return
         }
@@ -14983,12 +15123,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let delivery: ResumeDelivery
             if let adapter, let host = ScreenHost(channel: state.channel) {
                 let submitOnly = state.submitOnly, stop = state.stop
-                delivery = try await Task.detached {
-                    try adapter.dispatchInput(host) {
-                        if submitOnly { return try adapter.completeResume?(target, stop) ?? .typed }
-                        return try adapter.resume(target, region, text)
-                    }
-                }.value
+                delivery = try await adapter.dispatchInput(host) {
+                    if submitOnly { return try adapter.completeResume?(target, stop) ?? .typed }
+                    return try adapter.resume(target, region, text)
+                }
             } else { delivery = try await resumeBridgeSession(session,stop:state.stop,submitOnly:state.submitOnly,automationEpoch:automationEpoch) }
             switch delivery {
             case .sent: event.outcome = "이어서 진행 요청 전달"
@@ -15098,6 +15236,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func rememberExitContext(_ session: AgentSession, records: [ProcessRecord], byPID: inout [Int32:ProcessRecord]?) {
         guard session.automatic, session.phase != .ended else { return }
+        if let ended = exitRecoveries[session.id], ended.state != .ready,
+           ended.session.interruption?.id == session.interruption?.id { return }
         if byPID == nil { byPID = ProcessDiscovery.index(records) }
         guard let byPID,
               // A fresh process snapshot can briefly contain both sides of PID
@@ -15145,21 +15285,47 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func prepareExitRecovery(_ id: String) {
+    private func transitionExit(_ id: String, to state: SessionExitRecovery.State, after delay: TimeInterval? = nil, detail: String? = nil) {
+        guard var context = exitRecoveries[id], let current = sessions[id] else { return }
+        context.session = current
+        context.transition(to: state, after: delay, detail: detail)
+        exitRecoveries[id] = context
+        sessions[id]?.interruption = context.session.interruption
+    }
+
+    private func prepareExitRecovery(_ id: String, userEnded: Bool = false) {
         guard let session = sessions[id], let error = session.interruption, error.needsAttention else { return }
         sessions[id]?.interruption?.processEnded = true
-        let eligible = session.automatic && error.kind.retryable && error.resumeUncertain != true && capacityStates[id]?.phase != .cancelled
         if var context = exitRecoveries[id] {
-            context.session = sessions[id] ?? session
+            // A late SessionEnd can disarm an earlier discovery-based plan. A
+            // second discovery must not rearm the same user-terminated turn.
+            guard context.state == .ready || userEnded && (context.state.pending || context.state == .unavailable) else { return }
+            context.automaticAtExit = context.automaticAtExit ?? session.automatic
             context.conversationID = context.conversationID ?? SessionExitRecovery.conversation(in:remoteObservedScreens[id]?.raw ?? "")
-            context.state = eligible ? "scheduled" : "review"
-            context.deadline = Date().addingTimeInterval(recoveryDelays(for: error.kind).first ?? 5)
             exitRecoveries[id] = context
-            sessions[id]?.interruption?.recoveryStatus = context.state
-            sessions[id]?.interruption?.recoveryDetail = eligible ? "원본 셸과 같은 대화를 확인한 뒤 자동 복구합니다." : "자동 복구가 꺼졌거나 입력 결과 확인이 필요합니다."
+            let eligible = context.mayResumeAutomatically && !userEnded && error.resumeUncertain != true && capacityStates[id]?.phase != .cancelled
+            let detail: String
+            if userEnded { detail = "사용자가 Claude 세션을 종료하거나 전환했습니다. 자동으로 다시 열지 않습니다." }
+            else { detail = eligible ? "원본 셸과 같은 대화를 확인한 뒤 자동 복구합니다." : "자동 복구가 꺼졌거나 입력 결과 확인이 필요합니다." }
+            transitionExit(id, to: eligible ? .scheduled : .review, after: eligible ? recoveryDelays(for: error.kind).first ?? 5 : nil, detail: detail)
+            if eligible && session.agent == .codex {
+                let token = SessionExitRecovery.Attempt(), keyboard = nativeKeyboardActivity, tty = session.tty, terminal = session.terminal
+                exitRecoveryTasks[id] = token
+                Task { [weak self] in
+                    let targeted = await Task.detached(priority: .userInitiated) {
+                        await keyboard.recentExitInput(terminal: terminal, tty: tty)
+                    }.value
+                    guard let self, exitRecoveryTasks[id] === token else { return }
+                    exitRecoveryTasks.removeValue(forKey: id)
+                    if targeted, exitRecoveries[id]?.state.pending == true {
+                        transitionExit(id, to: .review, detail: "종료 직전에 이 탭에 사용자 입력이 있었습니다. 같은 대화를 다시 열지 확인해주세요.")
+                        persistInterruption(id); saveExitRecoveries(); publish()
+                    }
+                }
+            }
         } else {
-            sessions[id]?.interruption?.recoveryStatus = "unavailable"
-            sessions[id]?.interruption?.recoveryDetail = "원본 셸을 확인할 수 없습니다. Mac에서 같은 대화를 다시 열어주세요."
+            sessions[id]?.interruption?.recoveryStatus = (userEnded ? SessionExitRecovery.State.review : .unavailable).status
+            sessions[id]?.interruption?.recoveryDetail = userEnded ? "사용자가 Claude 세션을 종료하거나 전환했습니다." : "원본 셸을 확인할 수 없습니다. Mac에서 같은 대화를 다시 열어주세요."
         }
         persistInterruption(id); saveExitRecoveries()
     }
@@ -15183,80 +15349,95 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func advanceExitRecovery(_ id: String, records: [ProcessRecord], byPID: inout [Int32: ProcessRecord]?) {
         guard let context = exitRecoveries[id], sessions[id]?.interruption?.needsAttention == true else { return }
-        // A connection that was unavailable at exit can return later. Recheck the
-        // original shell/conversation then; never require another app restart.
-        if context.state == "unavailable", context.automaticCancelled != true,
-           sessions[id]?.automatic == true, !snapshot.paused, !remoteInputStopped,
-           let host = ScreenHost(kind: context.session.terminal), screenConnections[host]?.enabled == true,
-           screenAdapters[host]?.restart != nil {
-            exitRecoveries[id]?.state = "scheduled"
-            exitRecoveries[id]?.deadline = Date().addingTimeInterval(30)
-            sessions[id]?.interruption?.recoveryStatus = "scheduled"
-            persistInterruption(id); saveExitRecoveries(); publish()
-            return
+        guard context.state.pending || context.state == .unavailable || context.state == .awaiting else { return }
+        let afterLaunch = context.state == .awaiting
+        if afterLaunch, Date().timeIntervalSince(context.deadline ?? .distantPast) > 120 {
+            transitionExit(id, to: .review, detail: "복구 명령은 전달했지만 같은 대화의 실행을 확인하지 못했습니다. Mac의 원본 터미널을 확인해주세요.")
+            persistInterruption(id); saveExitRecoveries(); return
         }
-        if context.state == "awaiting" {
-            if Date().timeIntervalSince(context.deadline ?? .distantPast) > 120 {
-                sessions[id]?.interruption?.recoveryStatus = "review"
-                sessions[id]?.interruption?.recoveryDetail = "복구 명령은 전달했지만 같은 대화의 실행을 확인하지 못했습니다. Mac의 원본 터미널을 확인해주세요."
+        let candidates = context.replacementProcesses(in: records, byPID: &byPID)
+        if !candidates.isEmpty {
+            if !afterLaunch || candidates.count != 1 || candidates.first?.agent != context.session.agent {
+                // Stop scheduling synchronously, even if this foreground job
+                // exits while the exact conversation lookup is suspended.
+                transitionExit(id, to: .review, detail: "원본 셸에서 다른 CLI 작업이 시작되어 이전 복구 예약을 종료했습니다.")
+                persistInterruption(id); saveExitRecoveries()
             }
-            if byPID == nil { byPID = ProcessDiscovery.index(records) }
-            guard let byPID else { return }
-            let candidates = records.filter { process in
-                process.agent == context.session.agent && process.tty == context.shell.tty && process.key != id &&
-                ProcessDiscovery.ancestors(of: process.parent, byPID: byPID).contains { $0.pid == context.shell.pid && $0.started == context.shell.started }
-            }
-            guard candidates.count == 1, let process = candidates.first, let next = sessions[process.key],
+            guard candidates.count == 1, let process = candidates.first, process.agent == context.session.agent,
+                  let next = sessions[process.key], let expected = context.conversationID,
                   conversationReads.insert(id).inserted else { return }
             Task { [weak self] in
                 guard let self else { return }; defer { conversationReads.remove(id) }
-                let conversation = next.agent == .codex ? questionThreadBySession[next.id] : next.providerID
+                let known = next.agent == .codex ? questionThreadBySession[next.id] : next.providerID
                 let actual: String?
-                if let conversation { actual = conversation } else { actual = await currentPTYConversation(next,records:records) }
-                guard let actual, actual.lowercased() == context.conversationID?.lowercased(),
-                      sessions[next.id]?.phase != .ended, !snapshot.paused, !remoteInputStopped,
-                      exitRecoveries[id]?.state == "awaiting",
-                      exitRecoveries[id]?.conversationID == context.conversationID else { return }
+                if let known { actual = known } else { actual = await currentPTYConversation(next,records:records) }
+                guard !Task.isCancelled, !remoteInputStopped, !afterLaunch || !snapshot.paused,
+                      let actual, let current = sessions[next.id], current.phase != .ended,
+                      exitRecoveries[id]?.state == (afterLaunch ? .awaiting : .review),
+                      exitRecoveries[id]?.conversationID == expected else { return }
+                guard actual.lowercased() == expected.lowercased() else {
+                    if afterLaunch {
+                        transitionExit(id, to: .review, detail: "원본 셸에서 다른 대화가 열렸습니다. 이전 대화의 복구 결과를 확인해주세요.")
+                        persistInterruption(id); saveExitRecoveries(); publish()
+                    }
+                    return
+                }
                 sessions[id]?.interruption?.resumedSessionID = next.id
                 sessions[id]?.interruption?.recoveredAt = Date()
                 sessions[id]?.interruption?.resumeUncertain = false
-                sessions[id]?.interruption?.recoveryStatus = "recovered"
-                if exitRecoveries[id]?.automaticCancelled != true {
+                transitionExit(id, to: .recovered, detail: "원본 셸에서 같은 대화의 실행을 확인했습니다.")
+                if afterLaunch, exitRecoveries[id]?.mayResumeAutomatically == true {
                     sessions[next.id]?.automatic = true
                     try? store.set("automatic:\(next.id)","true")
                 }
                 persistInterruption(id); exitRecoveries.removeValue(forKey:id)
-                exitLaunchReads.removeValue(forKey:id)?.cancel();saveExitRecoveries(); publish()
+                exitLaunchReads.removeValue(forKey:id)?.cancel(); saveExitRecoveries(); publish()
             }
             return
         }
-        guard context.state == "scheduled", !snapshot.paused, !remoteInputStopped,
-              !userInputHasPriority(id), Date() >= (context.deadline ?? .distantPast),
+        guard !afterLaunch, context.mayResumeAutomatically, !snapshot.paused, !remoteInputStopped else { return }
+        if context.state == .unavailable {
+            guard let host = ScreenHost(kind: context.session.terminal), screenConnections[host]?.enabled == true,
+                  screenAdapters[host]?.restart != nil else { return }
+            transitionExit(id, to: .scheduled, after: 0, detail: "연결된 원본 셸에서 같은 대화를 다시 확인합니다.")
+            persistInterruption(id); saveExitRecoveries()
+        }
+        guard !userInputHasPriority(id), Date() >= (exitRecoveries[id]?.deadline ?? .distantPast),
               exitRecoveryTasks[id] == nil else { return }
-        let token = UUID(), scheduledRevision = revision
+        let token = SessionExitRecovery.Attempt(), scheduledRevision = revision
         exitRecoveryTasks[id] = token
         Task { [weak self] in
             guard let self else { return }
-            defer { if exitRecoveryTasks[id] == token { exitRecoveryTasks.removeValue(forKey: id) } }
+            defer { if exitRecoveryTasks[id] === token { exitRecoveryTasks.removeValue(forKey: id) } }
             await restartExitedSession(id, token: token, scheduledRevision: scheduledRevision)
         }
     }
 
-    private func restartExitedSession(_ id: String, token: UUID, scheduledRevision: UInt64) async {
-        func owns(_ phase: String) -> Bool {
-            exitRecoveryTasks[id] == token && exitRecoveries[id]?.state == phase
+    private func restartExitedSession(_ id: String, token: SessionExitRecovery.Attempt, scheduledRevision: UInt64) async {
+        func owns(_ phase: SessionExitRecovery.State) -> Bool {
+            exitRecoveryTasks[id] === token && exitRecoveries[id]?.state == phase
         }
         func mayLaunch() -> Bool {
-            owns("scheduled") && revision == scheduledRevision && !snapshot.paused && !remoteInputStopped
+            exitRecoveryTasks[id] === token && exitRecoveries[id]?.state.pending == true && exitRecoveries[id]?.mayResumeAutomatically == true && revision == scheduledRevision && !snapshot.paused && !remoteInputStopped
                 && !userInputHasPriority(id) && sessions[id]?.phase == .ended
                 && sessions[id]?.interruption?.needsAttention == true
         }
         guard mayLaunch(), var context = exitRecoveries[id] else { return }
         guard let host = ScreenHost(kind:context.session.terminal),
               screenConnections[host]?.enabled == true, let adapter = screenAdapters[host], let restart = adapter.restart else {
-            sessions[id]?.interruption?.recoveryStatus = "unavailable"
-            sessions[id]?.interruption?.recoveryDetail = "이 원본 터미널은 종료 후 자동 복구 입력을 지원하지 않습니다. Mac에서 같은 대화를 다시 열어주세요."
-            exitRecoveries[id]?.state = "unavailable"; persistInterruption(id); saveExitRecoveries(); publish(); return
+            transitionExit(id, to: .unavailable, detail: "원본 터미널이 연결되면 같은 대화를 다시 확인합니다.")
+            persistInterruption(id); saveExitRecoveries(); publish(); return
+        }
+        func observeBusyShell(_ live: [ProcessRecord]) {
+            var index: [Int32: ProcessRecord]?
+            if !context.replacementProcesses(in: live, byPID: &index).isEmpty {
+                advanceExitRecovery(id, records: live, byPID: &index)
+            } else if context.state == .waitingForShell {
+                transitionExit(id, to: .review, detail: "원본 셸이 닫혔거나 다른 작업이 계속되어 복구 예약을 종료했습니다.")
+            } else {
+                transitionExit(id, to: .waitingForShell, after: 30, detail: "원본 셸이 다른 작업 중입니다. 한 번 더 확인합니다.")
+            }
+            persistInterruption(id); saveExitRecoveries(); publish()
         }
         let scopedReader = terminalProcessReader, original = context.session
         @Sendable func reader() throws -> [ProcessRecord] { try scopedReader(original.tty, original.pid) }
@@ -15265,8 +15446,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let live = try await Task.detached { try reader() }.value
             guard mayLaunch() else { return }
             guard let shell = context.verifiedShell(in:live) else {
-                sessions[id]?.interruption?.recoveryDetail = "원본 셸이 닫혔거나 다른 작업 중입니다. 원본 셸이 돌아오면 다시 확인합니다."
-                exitRecoveries[id]?.deadline = Date().addingTimeInterval(30); publish(); return
+                observeBusyShell(live); return
             }
             let target = ScreenTarget(tty:context.session.tty,handle:context.session.screenHandle,jobPIDs:[shell.pid],sourcePID:shell.pid,sourceStarted:shell.started)
             let first = try await adapter.readForValidation([target], host: host).screens.first(where:{$0.tty == target.tty})?.contents
@@ -15276,11 +15456,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 sessions[id]?.interruption?.recoveryDetail = "원본 셸의 빈 입력창을 기다리고 있습니다."; publish(); return
             }
             context.conversationID = context.conversationID ?? SessionExitRecovery.conversation(in:first)
-            guard let conversation=context.conversationID,UUID(uuidString:conversation) != nil,
-                  context.session.agent == .codex || context.command != nil else {
-                exitRecoveries[id]?.state = "unavailable"
-                sessions[id]?.interruption?.recoveryStatus = "unavailable"
-                sessions[id]?.interruption?.recoveryDetail = "정확한 대화 ID를 확인하지 못했습니다. Mac에서 원래 대화를 선택해주세요."
+            guard let conversation=context.conversationID,UUID(uuidString:conversation) != nil else {
+                transitionExit(id, to: .review, detail: "정확한 대화 ID를 확인하지 못했습니다. Mac에서 원래 대화를 선택해주세요.")
                 persistInterruption(id); saveExitRecoveries(); publish(); return
             }
             let command:String,launchContext:CodexCLIContext?
@@ -15290,76 +15467,90 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     guard mayLaunch() else{return}
                 }
                 guard let saved=context.codexLaunch else {
-                    exitRecoveries[id]?.state="review"
-                    sessions[id]?.interruption?.recoveryStatus="review"
-                    sessions[id]?.interruption?.recoveryDetail="원래 Codex의 로그인 홈을 확인하지 못했습니다. 원본 로그인 홈에서 같은 대화를 다시 열어주세요."
+                    transitionExit(id, to: .review, detail: "원래 Codex의 로그인 홈을 확인하지 못했습니다. 원본 로그인 홈에서 같은 대화를 다시 열어주세요.")
                     persistInterruption(id);saveExitRecoveries();publish();return
                 }
                 let official=try await Task.detached(priority:.utility) {try saved.officialContext()}.value
                 guard mayLaunch() else{return}
-                command=try official.terminalInvocation(["resume",conversation,CodexCapacityStop.resumeText]).map(HookInstaller.quote).joined(separator:" ")
+                command=SessionExitRecovery.commandLine(try official.terminalInvocation(["resume",conversation,CodexCapacityStop.resumeText]).map(HookInstaller.quote).joined(separator:" "), for: shell)
                 launchContext=official
             } else {
-                guard let planned=context.command else {throw AppError.message("복구 명령을 확인하지 못했습니다.")}
+                guard let planned = context.command else {
+                    transitionExit(id, to: .review, detail: "원래 CLI의 실행 명령을 확인하지 못했습니다. 같은 셸에서 다시 열어주세요.")
+                    persistInterruption(id); saveExitRecoveries(); publish(); return
+                }
                 command=planned;launchContext=nil
             }
             try await Task.sleep(for:.seconds(1))
             guard mayLaunch() else { return }
             let fresh = try await Task.detached { try reader() }.value
-            guard mayLaunch(), context.verifiedShell(in:fresh) != nil else { return }
+            guard mayLaunch() else { return }
+            guard context.verifiedShell(in:fresh) != nil else { observeBusyShell(fresh); return }
             let screen = try await adapter.readForValidation([target], host: host).screens.first(where:{$0.tty == target.tty})?.contents
             guard mayLaunch() else { return }
             guard screen == first else { exitRecoveries[id]?.deadline = Date().addingTimeInterval(30); return }
-            context.state = "launching"; context.deadline = Date(); context.attempts += 1; exitRecoveries[id] = context
+            context.attempts += 1; exitRecoveries[id] = context
             sessions[id]?.interruption?.resumeUncertain = true
-            sessions[id]?.interruption?.recoveryStatus = "sending"
-            sessions[id]?.interruption?.recoveryDetail = "원본 터미널에서 같은 대화를 여는 중입니다."
-            guard persistInterruption(id), saveExitRecoveries() else { exitRecoveries[id]?.state = "review"; return }
+            transitionExit(id, to: .launching, after: 0, detail: "원본 터미널에서 같은 대화를 여는 중입니다.")
+            guard persistInterruption(id), saveExitRecoveries() else { transitionExit(id, to: .review); return }
             let event = AuditEvent(sessionID:id,summary:"오류 종료 · 같은 대화 복구",outcome:"복구 명령 전달 · 결과 미확인",source:host.title,context:AuditContext(session:context.session))
-            guard log(event) else { exitRecoveries[id]?.state = "review"; return }
+            guard log(event) else { transitionExit(id, to: .review); return }
             publish()
             launched = true
             let expected = context
             let delivery = try await adapter.restartInput(host) {
-                guard try expected.verifiedShell(in: reader())?.key == shell.key else { return .agentMissing }
+                let live = try reader()
+                guard expected.verifiedShell(in: live)?.key == shell.key else {
+                    throw SessionExitRecovery.OriginalShellChanged(records: live)
+                }
                 try launchContext?.verifyUnchanged()
+                guard token.mayWrite else { return .inputHeld }
                 return try restart(target,first,command)
             }
-            guard owns("launching") else { return }
+            guard owns(.launching) else { return }
             if delivery == .sent {
-                exitRecoveries[id]?.state = "awaiting"; exitRecoveries[id]?.conversationID = context.conversationID
-                sessions[id]?.interruption?.recoveryStatus = "awaiting"
-                sessions[id]?.interruption?.recoveryDetail = "같은 대화의 실행을 확인하고 있습니다. 복구 명령은 다시 보내지 않습니다."
+                transitionExit(id, to: .awaiting, after: 0, detail: "같은 대화의 실행을 확인하고 있습니다. 복구 명령은 다시 보내지 않습니다.")
             } else {
-                exitRecoveries[id]?.state = "scheduled"
                 let delays = recoveryDelays(for: sessions[id]?.interruption?.kind ?? .transport)
                 let delay = delays.isEmpty ? 30 : delays[min(context.attempts - 1, delays.count - 1)]
-                exitRecoveries[id]?.deadline = Date().addingTimeInterval(delay)
                 sessions[id]?.interruption?.resumeUncertain = false
-                sessions[id]?.interruption?.recoveryStatus = exitRecoveries[id]?.state
-                sessions[id]?.interruption?.recoveryDetail = "복구 명령이 전달되지 않았습니다. 원본 셸을 다시 확인합니다."
+                if exitRecoveries[id]?.automaticCancelled == true {
+                    transitionExit(id, to: .cancelled, detail: "같은 대화의 자동 복구를 취소했습니다.")
+                } else {
+                    transitionExit(id, to: .scheduled, after: delay, detail: "복구 명령이 전달되지 않았습니다. 원본 셸을 다시 확인합니다.")
+                }
             }
         } catch {
-            guard launched ? owns("launching") : mayLaunch() else { return }
+            guard launched ? owns(.launching) : mayLaunch() else { return }
+            if let changed = error as? SessionExitRecovery.OriginalShellChanged {
+                sessions[id]?.interruption?.resumeUncertain = false
+                if exitRecoveries[id]?.automaticCancelled == true {
+                    transitionExit(id, to: .cancelled, detail: "같은 대화의 자동 복구를 취소했습니다.")
+                    persistInterruption(id); saveExitRecoveries(); publish()
+                } else {
+                    transitionExit(id, to: .scheduled)
+                    observeBusyShell(changed.records)
+                }
+                return
+            }
             let rejected = error as? AutomationIPC.InputNotStarted
             if rejected != nil, launched {
                 sessions[id]?.interruption?.resumeUncertain = false
                 exitRecoveries[id]?.attempts = max(0, context.attempts - 1)
             }
             let uncertain = sessions[id]?.interruption?.resumeUncertain == true
-            exitRecoveries[id]?.state = uncertain ? "review" : "scheduled"
-            exitRecoveries[id]?.deadline = Date().addingTimeInterval(rejected?.reason == .busy ? 1 : 30)
-            sessions[id]?.interruption?.recoveryStatus = uncertain ? "review" : "scheduled"
-            sessions[id]?.interruption?.recoveryDetail = uncertain ? "복구 입력의 결과를 확인하지 못했습니다. 같은 명령을 다시 보내지 않습니다." : "원본 터미널 연결을 다시 확인합니다. \(error.localizedDescription)"
+            if !uncertain && exitRecoveries[id]?.automaticCancelled == true {
+                transitionExit(id, to: .cancelled, detail: "같은 대화의 자동 복구를 취소했습니다.")
+            } else {
+                transitionExit(id, to: uncertain ? .review : .scheduled, after: uncertain ? nil : rejected?.reason == .busy ? 1 : 30, detail: uncertain ? "복구 입력의 결과를 확인하지 못했습니다. 같은 명령을 다시 보내지 않습니다." : "원본 터미널 연결을 다시 확인합니다. \(error.localizedDescription)")
+            }
         }
         persistInterruption(id); saveExitRecoveries(); publish()
     }
 
     public func cancelCapacityResume(_ id: String) {
-        if exitRecoveries[id]?.state == "scheduled" {
-            exitRecoveries[id]?.state = "cancelled"
-            sessions[id]?.interruption?.recoveryStatus = "cancelled"
-            sessions[id]?.interruption?.recoveryDetail = "같은 대화의 자동 복구를 취소했습니다."
+        if let state = exitRecoveries[id]?.state, state.pending || state == .unavailable {
+            transitionExit(id, to: .cancelled, detail: "같은 대화의 자동 복구를 취소했습니다.")
             persistInterruption(id); saveExitRecoveries(); publish(); return
         }
         guard let state = capacityStates[id], state.phase == .waiting || state.phase == .unavailable else { return }
@@ -15587,9 +15778,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return presented
         }
         if let recovery = exitRecoveries[id], sessions[id]?.phase == .ended,
-           sessions[id]?.interruption?.needsAttention == true, recovery.state != "ready" {
-            let phase = snapshot.paused && recovery.state == "scheduled" ? CapacityResume.Phase.paused :
-                CapacityResume.Phase(rawValue: sessions[id]?.interruption?.recoveryStatus ?? recovery.state) ?? .review
+           sessions[id]?.interruption?.needsAttention == true, recovery.state != .ready {
+            let phase = snapshot.paused && recovery.state.pending ? CapacityResume.Phase.paused :
+                CapacityResume.Phase(rawValue: sessions[id]?.interruption?.recoveryStatus ?? recovery.state.status) ?? .review
             var presented = CapacityResume(phase: phase, attempt: max(1, recovery.attempts), limit: 0,
                 deadline: phase == .scheduled ? recovery.deadline : nil)
             presented.reason = sessions[id]?.interruption?.kind.title
@@ -15598,17 +15789,32 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return nil
     }
 
-    private func retryUnsentApproval(_ id: String, dispatchID: UUID, generation: String, inputHeld: Bool = false) {
+    private func retryUnsentApproval(_ id: String, dispatchID: UUID, generation: String, delivery: TerminalDelivery?) {
         guard let state = screens[id], state.generation == generation, state.dispatchID == dispatchID else { return }
+        let failure: String?
+        switch delivery {
+        case .missingTarget: failure = "원래 탭을 찾을 수 없습니다."
+        case .agentMissing: failure = "원래 CLI 프로세스를 확인할 수 없습니다."
+        case .screenChanged: failure = "승인창 원문이 일치하지 않습니다."
+        case .inputHeld, nil: failure = nil
+        case .sent: return
+        }
+        if let failure {
+            screens[id]?.validationFailures += 1
+            if state.validationFailures + 1 >= 5 {
+                requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: state.prompt.requestIdentity,
+                    detail: "승인 입력을 5회 전달하지 못했습니다. " + failure + " 터미널에서 확인해주세요.")
+                return
+            }
+        }
         screens[id]?.dispatchID = nil
-        if !inputHeld { screens[id]?.validationFailures += 1 }
-        let delay = inputHeld ? 1.5 : min(4, 0.25 * pow(2, Double(min(state.validationFailures, 4))))
+        let delay = failure == nil ? 1.5 : min(4, 0.25 * pow(2, Double(min(state.validationFailures, 4))))
         screens[id]?.retryAfter = Date().addingTimeInterval(delay)
         screens[id]?.attempted = false
         screens[id]?.reviewDetail = nil
         if state.isCurrent {
             sessions[id]?.pendingInTerminal = false
-            sessions[id]?.activityDetail = inputHeld ? "원래 탭의 사용자 입력이 끝나기를 기다리고 있습니다." : "화면이 바뀌어 승인 요청을 다시 확인하고 있습니다."
+            sessions[id]?.activityDetail = failure ?? (delivery == .inputHeld ? "원래 탭의 사용자 입력이 끝나기를 기다리고 있습니다." : "터미널 연결이 비면 다시 시도합니다.")
         }
     }
 
@@ -16172,7 +16378,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let scheduledID = UUID()
         screens[id]?.scheduledID = scheduledID
         let reader = terminalProcessReader
-        automationRuntime.launch(id) { [weak self] epoch in
+        automationRuntime.launch(id, screenApproval: true) { [weak self] epoch in
             if let retryAfter = state.retryAfter {
                 let delay = retryAfter.timeIntervalSinceNow
                 if delay > 0 { do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return } }
@@ -16244,9 +16450,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         delivery = navigation.delivery; navigatedChild = navigation
                         if self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
                     } else {
-                        delivery = try await Task.detached {
-                            try adapter.dispatchApproval(host, target: target, screen: raw, agent: kind)
-                        }.value
+                        delivery = try await adapter.dispatchApproval(host, target: target, screen: raw, agent: kind)
                     }
                     if Task.isCancelled || self.automationRuntime.epoch(id) != epoch {
                         event.outcome = delivery == .sent ? "초기화 전 승인 입력 전달" : "초기화 전 입력 미전달 · 새 화면 확인 (\(delivery.rawValue))"
@@ -16256,7 +16460,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         self.requireApprovalReview(id, dispatchID: scheduledID, generation: state.generation,
                             requestIdentity: current.prompt.requestIdentity, detail: "하위 승인창을 연 Codex 프로세스를 확인하지 못했습니다. 원래 터미널을 확인해주세요.")
                     } else if delivery != .sent {
-                        self.retryUnsentApproval(id, dispatchID: scheduledID, generation: state.generation, inputHeld: delivery == .inputHeld)
+                        self.retryUnsentApproval(id, dispatchID: scheduledID, generation: state.generation, delivery: delivery)
                     }
                     if delivery == .screenChanged {
                         await self.refreshRejectedApproval(session,target:target,generation:state.generation,
@@ -16276,8 +16480,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     }
                     self.log(event)
                 } catch is AutomationIPC.InputNotStarted {
-                    if childDialog, self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
-                    self.retryUnsentApproval(id,dispatchID:scheduledID,generation:state.generation)
+                    if childDialog, self.screens[id]?.dispatchID == scheduledID { self.clearChildApprovalReceipt(id) }
+                    self.retryUnsentApproval(id,dispatchID:scheduledID,generation:state.generation,delivery:nil)
                     event.outcome = "승인 입력 미전달 · 연결이 비면 자동 재시도"
                     self.log(event)
                 } catch {

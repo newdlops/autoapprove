@@ -125,14 +125,15 @@ extension ApprovalTests {
         let context = JSContext()!
         // JavaScriptCore mock of iTerm2.sdef: sessions report scrollback plus the visible rows, padded with a space.
         context.evaluateScript("""
-        var writes = [], selected = [], activated = 0, job = '42';
+        var writes = [], selected = [], activated = 0, job = '42', active = false, inputTTY = '/dev/ttys042';
+        const ObjC={import:()=>{}}, $={CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
         var screen = 'old scrollback \\nWould you like to run the following command? \\n \\n  $ npm test \\n \\n› 1. Yes, proceed (y) \\n  2. No (esc) \\n \\nPress enter to confirm or esc to cancel \\n \\n';
         var target = {tty: () => '/dev/ttys042', rows: () => 9, contents: () => screen, name: () => 'codex',
           variable: (options) => options.named === 'jobPid' ? job : '', write: (options) => writes.push(options.text), select: () => selected.push('session')};
         var tab = {sessions: () => [{tty: () => { throw Error('closed session (-1728)'); }}, {tty: () => '/dev/ttys001', contents: () => { throw Error('must not read unrelated session'); }}, target],
           select: () => selected.push('tab')};
         var window = {tabs: () => [tab], miniaturized: true, select: () => selected.push('window'), bounds: () => ({x: 10, y: 20, width: 800, height: 600})};
-        function Application(id) { return {running: () => true, windows: () => [{tabs: () => { throw Error('closed window (-1728)'); }}, window], activate: () => { activated++; }}; }
+        function Application(id) { return {frontmost:()=>active,currentWindow:()=>({currentSession:()=>({tty:()=>inputTTY})}),running: () => true, windows: () => [{tabs: () => { throw Error('closed window (-1728)'); }}, window], activate: () => { activated++; }}; }
         """)
         let value = context.evaluateScript(try ITermAdapter.screenScript(ttys: ["/dev/ttys042"]))
         try expectNil(context.exception)
@@ -148,14 +149,19 @@ extension ApprovalTests {
             context.evaluateScript(try ITermAdapter.approvalScript(target: ScreenTarget(tty: tty, jobPIDs: pids), expectedScreen: visible, agent: .codex))?.toString()
         }
         try expectEqual(try approve(), "sent")
-        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "1")
+        try expectEqual(context.evaluateScript("writes.join(',')")?.toString(), "")
+        context.evaluateScript("active = true")
+        try expectEqual(try approve(), "inputHeld", "Typing in this iTerm session takes precedence")
+        context.evaluateScript("inputTTY = '/dev/other'")
+        try expectEqual(try approve(), "sent")
+        context.evaluateScript("active = false")
         try expectEqual(try approve([7]), "agentMissing", "A different foreground job must not receive the answer")
         context.evaluateScript("job = ''")
         try expectEqual(try approve([7]), "sent", "Without a reported job the dialog check still applies")
         try expectEqual(try approve(tty: "/dev/other"), "missingTarget")
         context.evaluateScript("screen = screen.replace('npm test', 'rm -rf build')")
         try expectEqual(try approve(), "screenChanged")
-        try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 2)
+        try expectEqual(context.evaluateScript("writes.length")?.toInt32(), 3)
         let bounds = context.evaluateScript(try ITermAdapter.revealScript(tty: "/dev/ttys042"))
         try expectNil(context.exception)
         let frame = try JSONDecoder().decode(TerminalWindowBounds.self, from: Data(bounds!.toString().utf8))
@@ -226,7 +232,8 @@ extension ApprovalTests {
         try expectEqual(engine.snapshot.sessions.first { $0.id == orca.id }?.channel, ApprovalChannel.none, "Connecting iTerm2 does not connect Orca")
         try expect(engine.snapshot.health.screen(.iterm).connected); try expectFalse(engine.snapshot.health.terminalRequested)
         await engine.connectScreenHost(.orca)
-        try expectEqual(requests.targets(.orca), [ScreenTarget(tty: "/dev/orca-fixture", handle: "term_fixture")], "Orca reads the pane named by the agent's handle")
+        let expectedTarget = ScreenTarget(tty: orca.tty, handle: orca.orcaHandle, sourcePID: orca.pid, sourceStarted: orca.started)
+        try expectEqual(requests.targets(.orca), [expectedTarget], "Orca reads the original process's named pane")
         try expectEqual(engine.snapshot.sessions.first { $0.id == orca.id }?.channel, .orcaScreen)
         let restarted = try ApprovalEngine(paths: paths, terminalReader: { _ in TerminalSnapshot() }, screenAdapters: adapters)
         try expect(restarted.snapshot.health.screen(.iterm).requested && restarted.snapshot.health.screen(.orca).requested, "Connections restore after restart")

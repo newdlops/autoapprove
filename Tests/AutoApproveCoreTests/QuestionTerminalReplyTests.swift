@@ -4,6 +4,21 @@ import AutoApproveCore
 private final class TerminalReplyProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var sent: [String] = []
+    var contents = "검사 원본\n› Ask Codex to do anything\n  ? for shortcuts"
+    var pauseBeforeWrite = false
+    private var prepares = 0
+    private var waiting = false
+    private let gate = DispatchSemaphore(value: 0)
+    func prepared() { lock.withLock { prepares += 1 } }
+    var checkingProcess: Bool { lock.withLock { waiting } }
+    func readProcesses() {
+        let block = lock.withLock { () -> Bool in
+            guard pauseBeforeWrite, prepares >= 2, !waiting else { return false }
+            waiting = true; return true
+        }
+        if block { _ = gate.wait(timeout: .now() + 5) }
+    }
+    func resume() { gate.signal() }
     var decline = false
     var uncertain = false
     var messages: [String] { lock.lock(); defer { lock.unlock() }; return sent }
@@ -23,10 +38,10 @@ extension ApprovalTests {
         session.channel = .itermScreen
         let thread = "00000000-0000-4000-8000-000000000001"
         let target = CodexReplyTarget(executable: "", home: "/fixture", threadID: thread, queueAvailable: false)
-        let transport = CodexReplyTransport(prepare: { _,_ in target }, send: { _,_ in throw AppError.message("An unavailable queue must never receive a submission") }, prepareMessage: { _ in target })
-        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot(screens: [TerminalScreen(tty: "/dev/ttys099", contents: "검사 원본\n› ")]) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { _,_,_,input in try probe.input(input) })
+        let transport = CodexReplyTransport(prepare: { _,_ in probe.prepared(); return target }, send: { _,_ in throw AppError.message("An unavailable queue must never receive a submission") }, prepareMessage: { _ in target })
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot(screens: [TerminalScreen(tty: "/dev/ttys099", contents: probe.contents)]) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { _,_,_,input in try probe.input(input) })
         let queue = CodexQueueTransport(list: { _ in throw AppError.message("Unavailable queue read") }, delete: { _,_ in throw AppError.message("Unavailable queue delete") }, conversations: { _,_ in throw AppError.message("Unavailable conversation read") })
-        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), questionTransport: transport, processReader: { [record] }, screenAdapters: [.iterm: adapter], codexQueue: queue)
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), questionTransport: transport, processReader: { probe.readProcesses(); return [record] }, screenAdapters: [.iterm: adapter], codexQueue: queue, nativeKeyboardActivity: .inactive)
         engine.updateDiscovery([session], records: [record]); await engine.connectScreenHost(.iterm)
         let question = QueuedQuestion(id: "choice-without-server", threadID: thread, title: "어떤 화면을 점검할까요?", options: ["모바일 화면", "데스크톱 화면", "두 화면 모두"])
         engine.updateCodexQuestions([CodexQuestionUpdate(sessionID: session.id, questions: [question])])
@@ -69,6 +84,37 @@ extension ApprovalTests {
                 do { try await engine.replyToQuestion(sessionID: session.id, questionID: question.id, answer: "중복") } catch {}
                 try expectEqual(probe.messages.count, 1)
             }
+        }
+    }
+
+    @MainActor func testQuestionFallbackProtectsDraftAndPauseDuringProcessRead() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for draft in [true, false] {
+            let probe = TerminalReplyProbe()
+            if draft { probe.contents = "검사 원본\n› user draft\n  ? for shortcuts" }
+            else { probe.pauseBeforeWrite = true }
+            let (engine, session, base) = try await terminalReplyFixture(root.appendingPathComponent(String(draft)), probe: probe)
+            defer { probe.resume(); engine.stop() }
+            var question = base
+            question.id = "fresh-binary"; question.title = "Show the result?"; question.options = ["Yes", "No"]
+            engine.updateCodexQuestions([.init(sessionID: session.id, questions: [], threadID: question.threadID)])
+            engine.automaticConfirmationDelay = 0.03
+            try engine.setAutomatic(session.id, enabled: true)
+            engine.updateCodexQuestions([CodexQuestionUpdate(sessionID: session.id, questions: [question])])
+            let deadline = Date().addingTimeInterval(4)
+            if draft {
+                while engine.snapshot.sessions.first?.questions.first?.reply?.phase != .failed && Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try expectEqual(engine.snapshot.sessions.first?.questions.first?.reply?.phase, .failed)
+            } else {
+                while !probe.checkingProcess && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+                try expect(probe.checkingProcess, "The reply must reach final original-process validation")
+                try engine.setPaused(true); probe.resume()
+                try await Task.sleep(for: .milliseconds(180))
+            }
+            try expect(probe.messages.isEmpty)
         }
     }
 

@@ -6,19 +6,24 @@ import Foundation
     private(set) var epochs: [String: UInt64] = [:]
     private(set) var defaultEpoch: UInt64 = 0
     private var nextEpoch: UInt64 = 0
-    private var tasks: [String: [UUID: Task<Void, Never>]] = [:]
+    private var tasks: [String: [UUID: (task: Task<Void, Never>, screenApproval: Bool)]] = [:]
 
     func epoch(_ id: String) -> UInt64 { epochs[id] ?? defaultEpoch }
     var sessionIDs: Set<String> { Set(tasks.keys).union(epochs.keys) }
 
-    func launch(_ id: String, operation: @escaping @MainActor (UInt64) async -> Void) {
+    func launch(_ id: String, screenApproval: Bool = false, operation: @escaping @MainActor (UInt64) async -> Void) {
         let token = UUID(), epoch = epoch(id)
         let task = Task { @MainActor [weak self] in
             defer { self?.finish(id, token: token) }
             guard !Task.isCancelled, self?.epoch(id) == epoch else { return }
             await operation(epoch)
         }
-        tasks[id, default: [:]][token] = task
+        tasks[id, default: [:]][token] = (task, screenApproval)
+    }
+
+    func cancelScreenApprovals(_ id: String) {
+        guard let pending = tasks[id] else { return }
+        for job in pending.values where job.screenApproval { job.task.cancel() }
     }
 
     private func finish(_ id: String, token: UUID) {
@@ -30,7 +35,7 @@ import Foundation
         nextEpoch &+= 1
         epochs[id] = nextEpoch
         let pending = tasks.removeValue(forKey: id) ?? [:]
-        pending.values.forEach { $0.cancel() }
+        pending.values.forEach { $0.task.cancel() }
         return pending.count
     }
 
@@ -41,7 +46,7 @@ import Foundation
         epochs.removeAll()
         let pending = tasks; tasks.removeAll()
         var count = 0
-        for group in pending.values { count += group.count; group.values.forEach { $0.cancel() } }
+        for group in pending.values { count += group.count; group.values.forEach { $0.task.cancel() } }
         return count
     }
     func stop() { resetAll() }

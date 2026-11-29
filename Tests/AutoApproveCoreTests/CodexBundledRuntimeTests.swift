@@ -148,6 +148,14 @@ extension ApprovalTests {
     }
 
     func testProfileLaunchAttestsNewerServerAfterStart() async throws {
+        let opened = CodexProfileLaunchBatch(), entryID = UUID()
+        let cached = CodexProfileLaunchBatch.Location(tty:"/dev/ttys023",windowID:43,requiredDirectory:"/tmp/original")
+        opened.openedTabs.withLock { $0[entryID] = cached }
+        let unchanged = try JSONDecoder().decode(TerminalProfileSlots.self,from:Data(#"{"windows":[{"id":43,"ttys":["/dev/ttys023"]}]}"#.utf8))
+        let closed = try JSONDecoder().decode(TerminalProfileSlots.self,from:Data(#"{"windows":[{"id":43,"ttys":["/dev/ttys028"]}]}"#.utf8))
+        try expectEqual(try await opened.reusableLocation(for:entryID,inventory:{unchanged})?.requiredDirectory, "/tmp/original")
+        try expectNil(try await opened.reusableLocation(for:entryID,inventory:{closed}))
+        try expectNil(try await opened.reusableLocation(for:entryID,inventory:{ throw AppError.message("Expired tab must have been discarded") }))
         let f=try BundledRuntimeFixture(),runtime=try CodexBundledRuntime.inspect(root:f.root.path,release:f.release),calls=BundledLaunchCalls()
         let cliPath=f.root.appendingPathComponent("managed-codex")
         try Data("#!/bin/sh\nprintf 'codex-cli 0.169.0\\n'\n".utf8).write(to:cliPath)
