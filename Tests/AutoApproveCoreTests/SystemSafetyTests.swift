@@ -436,6 +436,54 @@ extension ApprovalTests {
 }
 
 extension ApprovalTests {
+    @MainActor func testClaudeBashSudoMentions() throws {
+        let paths = AppPaths(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: paths.directory) }
+        let engine = try safetyHookEngine(paths, probe: SafetyProbe())
+        defer { engine.stop() }
+        try engine.setAutomatic(safetyClaude.key, enabled: true)
+        let ordinary = [
+            "grep -n sudo README.md | head -5",
+            "rg -n 'uses sudo here' scripts",
+            "python3 tools/report.py # reads the sudo examples",
+            "cat <<'TEXT' > report.txt\nExample: sudo id\nTEXT",
+            "bash -c 'grep -n sudo README.md'",
+            "python3 - <<'PY'\nfrom pathlib import Path\nline = Path('sample.txt').read_text()\nif ' sudo ' in line:\n    print('found sudo example')\nPY",
+            #"python3 -c 'print("sample sudo output")'"#,
+            "python3 - <<'PY'\nfrom pathlib import Path\ntext = Path('sample').read_text()\nhits = text.count(' sudo ')\nprint(hits)\nPath('report').write_text('found sudo example')\nPY"
+        ]
+        for command in ordinary {
+            let now = Date()
+            let pre = safetyHook(now, event: "PreToolUse", command: command)
+            let initial = try engine.handleClaudeHook(pre, at: now)
+            let response = (initial["autoapproveBridge"] as? JSONObject)?["response"] as? JSONObject
+            try expectNil((response?["hookSpecificOutput"] as? JSONObject)?["permissionDecision"], command)
+            var permission = pre
+            permission["hook_event_name"] = "PermissionRequest"
+            permission["requestID"] = UUID().uuidString
+            _ = try engine.handleClaudeHook(permission, at: now)
+            let resolved = try engine.handleClaudeHook(permission, at: now.addingTimeInterval(5))
+            let answer = (resolved["autoapproveBridge"] as? JSONObject)?["response"] as? JSONObject
+            let output = answer?["hookSpecificOutput"] as? JSONObject
+            try expectEqual((output?["decision"] as? JSONObject)?["behavior"] as? String, "allow", command)
+            try engine.acknowledgeClaudeHook(permission, at: now.addingTimeInterval(5))
+        }
+        for command in [
+            "sudo id", "env LC_ALL=C /usr/bin/sudo id", "cat README; sudo id",
+            "rg --pre sudo README", "grep -n sudo README | sh", "bash -c 'true; sudo id'",
+            "bash <<'SH'\n sudo id\nSH", "cat <<TEXT\n$( sudo id )\nTEXT",
+            #"python3 -c 'import os; os.system(" sudo id")'"#,
+            "python3 - <<'PY'\ninvoke(' sudo id')\nPY",
+            "python3 - <<'PY'\nfrom os import system as print\nprint(' sudo id')\nPY",
+            "sh <<< ' sudo id'", "rg 'mentions sudo"
+        ] {
+            try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": command])?.rule, .privileged, command)
+        }
+        try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": "echo 'uses sudo' > /etc/test.conf"])?.rule, .systemFile)
+        try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": "grep sudo README; rm /System/Library/fixture"])?.rule, .osPath)
+        try expectEqual(SystemCommandRisk.detect("Would you like to use sudo here?")?.rule, .privileged)
+    }
+
     @MainActor func testFileDeletionAndOriginalReview() async throws {
         let cwd = "/Users/fixture/project"
         try checkDeletionGuardTable()

@@ -73,6 +73,95 @@ struct GuardShellWord {
     var hasExpansion: Bool { parts.contains { if case .expansion = $0 { return true }; return false } }
 }
 
+extension GuardShell {
+    /// Used only with the complete Bash tool input. Rendered prompts and tool
+    /// descriptions do not preserve the shell's argument or heredoc boundaries.
+    static func sudoIsOnlyData(in source: String, depth: Int = 0) -> Bool {
+        guard depth < 8, !source.contains("<<<") else { return false }
+        let parsed = commands(source)
+        guard !parsed.contains(where: { command in
+            command.incomplete || command.substitutions.contains(where: mentionsSudo)
+        }) else { return false }
+
+        // A shell comment has already been removed by the lexer. If data flows
+        // into another command, also check its consumer (e.g. a pipe into sh).
+        guard parsed.contains(where: { command in
+            command.words.contains { mentionsSudo($0.text) } || command.documents.contains(where: mentionsSudo)
+        }) else { return true }
+
+        for (index, command) in parsed.enumerated() {
+            guard let first = command.words.first else { continue }
+            let executable = first.text
+            let name = (executable as NSString).lastPathComponent
+            guard !first.hasExpansion, executable == name || executable == "/usr/bin/" + name ||
+                    executable == "/bin/" + name || executable == "/opt/homebrew/bin/" + name else { return false }
+            let args = command.words.dropFirst().map(\.text)
+            let readsPipeline = index > 0 && parsed[index - 1].end == .pipe
+            switch name {
+            case "cat", "head", "tail", "wc", "ls", "echo", "printf", "tee", "grep", "fgrep", "cd":
+                continue
+            case "rg":
+                guard !args.contains(where: { $0 == "--pre" || $0.hasPrefix("--pre=") }),
+                      !command.words.contains(where: \.hasExpansion) else { return false }
+            case "sh", "bash", "zsh", "dash":
+                guard !readsPipeline else { return false }
+                if args.count == 2, ["-c", "-lc"].contains(args[0]),
+                   command.documents.isEmpty, command.words.last?.hasExpansion == false {
+                    guard mentionsSudo(args[1]), sudoIsOnlyData(in: args[1], depth: depth + 1) else { return false }
+                } else if (args.isEmpty || args == ["-s"]), command.documents.count == 1 {
+                    let body = command.documents[0]
+                    guard mentionsSudo(body), sudoIsOnlyData(in: body, depth: depth + 1) else { return false }
+                } else { return false }
+            default:
+                guard !readsPipeline, name.range(of: #"^python(?:[23](?:\.\d+)*)?$"#, options: .regularExpression) != nil else { return false }
+                let program: String
+                if args.count == 2, args[0] == "-c", command.documents.isEmpty, command.words.last?.hasExpansion == false {
+                    program = args[1]
+                } else if (args.isEmpty || args == ["-"]), command.documents.count == 1 {
+                    program = command.documents[0]
+                } else { return false }
+                guard mentionsSudo(program), pythonSudoIsOnlyText(program) else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func mentionsSudo(_ text: String) -> Bool {
+        text.range(of: "sudo", options: .caseInsensitive) != nil
+    }
+
+    private static func pythonSudoIsOnlyText(_ program: String) -> Bool {
+        // A standalone comment can be discarded once multiline strings and
+        // escaped newlines are ruled out. For actual code, prove the whole
+        // snippet uses ordinary text operations: a familiar call such as print
+        // could otherwise have been rebound to a process launcher elsewhere.
+        guard !program.contains("'''"), !program.contains("\"\"\""), !program.contains("\\\n") else { return false }
+        let lines = program.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard lines.contains(where: mentionsSudo) else { return true }
+        return lines.allSatisfy { line in
+            pythonTextStatement.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+        }
+    }
+
+    private static let pythonTextStatement: NSRegularExpression = {
+        let literal = #"(?:'[^'\\]*'|"[^"\\]*")"#
+        let name = #"[A-Za-z_]\w*"#
+        let path = #"(?:pathlib\.)?Path\(\s*"# + literal + #"\s*\)"#
+        let value = "(?:" + literal + "|" + name + ")"
+        let read = path + #"\.read_text\(\s*\)"#
+        let expression = "(?:" + [value, read, name + #"\.(?:count|find|startswith|endswith)\(\s*"# + literal + #"\s*\)"#].joined(separator: "|") + ")"
+        let statements = [
+            "import pathlib", "from pathlib import Path", #"else\s*:|pass"#,
+            #"(?!(?:print|Path|pathlib|__\w*)\b)"# + name + #"\s*=\s*"# + expression,
+            #"print\(\s*"# + expression + #"\s*\)"#,
+            #"(?:if|elif)\s+"# + value + #"\s+(?:not\s+)?in\s+"# + name + #"\s*:"#,
+            path + #"\.write_text\(\s*"# + value + #"\s*\)"#
+        ]
+        return try! NSRegularExpression(pattern: "^(?:" + statements.joined(separator: "|") + ")$")
+    }()
+}
+
 enum GuardShell {
     enum End: Equatable { case sequence, and, or, pipe, background, openGroup, closeGroup }
     struct Command {

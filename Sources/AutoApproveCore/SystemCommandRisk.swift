@@ -103,7 +103,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         detect(text, cwd: cwd, inspectOperands: true)
     }
 
-    static func detect(_ text: String, cwd: String, inspectOperands: Bool, verifiedCommand: String? = nil) -> SystemCommandRisk? {
+    static func detect(_ text: String, cwd: String, inspectOperands: Bool, verifiedCommand: String? = nil, claudeBash: Bool = false) -> SystemCommandRisk? {
         let text = text.precomposedStringWithCanonicalMapping
         var compactValue: String?
         func compact() -> String {
@@ -155,7 +155,8 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         if matches(command, #"(?i)\b(?:spctl|csrutil|tccutil)\s+(?:(?:authenticated-root)\s+)?(?:--master-disable|--global-disable|disable|reset)\b|\b(?:security|dscl)\s+(?:add-|delete-|authorizationdb|create|passwd)|\bchmod\s+(?:-\S+\s+)*(?:777|666)\b|with\s+administrator\s+privileges"#) {
             return Self(.security, target: command)
         }
-        if matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#) {
+        if matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#),
+           !claudeBash || !GuardShell.sudoIsOnlyData(in: command) {
             return Self(.privileged, target: command)
         }
         if matches(command, #"(?i)\bdefaults\s+(?:write|delete)\b"#), !writesProjectPlist(command, cwd: cwd) {
@@ -257,7 +258,9 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             }
             if let risk = FileDeletionCommand.patchRisk(patch, cwd: directory) { return risk }
         }
-        if let command = input["command"] as? String { return detect(command, cwd: directory) }
+        if let command = input["command"] as? String {
+            return detect(command, cwd: directory, inspectOperands: true, claudeBash: tool == "Bash")
+        }
         if ["exec_command", "run_command", "shell"].contains(name),
            let command = (input["cmd"] ?? input["CommandLine"]) as? String { return detect(command, cwd: directory) }
         if ["Write", "Edit", "MultiEdit", "write_file", "edit_file", "mcp__filesystem__write_file", "mcp__filesystem__edit_file"].contains(tool),

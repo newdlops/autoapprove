@@ -735,6 +735,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Screen parsing: fused Cocoa suffix preserves long trailing blanks and old fence context", tests.testCocoaFusedTrailingBlanksKeepCurrentRequestsAndFenceContext),
             ("Screen parsing: large Cocoa menus preserve normalized fence semantics", tests.testLargeCocoaMenuKeepsNormalizedFenceSemantics),
             ("System safety: mutations, escaped paths and readonly boundaries", tests.testSystemRiskMutationsAndReadOnlyBoundaries),
+            ("Claude Bash distinguishes sudo mentions from administrator commands", tests.testClaudeBashSudoMentions),
             ("System safety: candidate search preserves Unicode case folding and barriers", tests.testSystemRiskCandidateSearchPreservesCaseFoldingAndUnicodeBarriers),
             ("System safety: byte compaction preserves control paths and late candidates", tests.testSystemRiskByteCompactionKeepsControlPathsAndLateCandidates),
             ("System safety: local installers are bounded and never executed", tests.testSystemRiskLocalInstallerIsBoundedAndNeverExecuted),
