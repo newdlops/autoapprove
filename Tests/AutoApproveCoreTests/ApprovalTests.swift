@@ -725,6 +725,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Native typing: background child approvals retry unsent input and advance to the named sibling",tests.testBackgroundChildOverlayRetriesOnlyBeforeInput),
             ("Native typing: hidden Terminal confirms the selected Codex child approval without opening its thread",tests.testTerminalChildOverlayConfirmsSelectedOptionWithoutFocus),
             ("Native typing: local input yields without disabling automation",tests.testNativeTypingYieldsApprovalWithoutDisablingAutomation),
+            ("Native typing: a bundle-less emulator releases a covered approval without a repaint", tests.testUnbundledForegroundAppReleasesCoveredApproval),
             ("Native typing: input during process validation cancels dispatch",tests.testNativeTypingCancelsApprovalDuringProcessValidation),
             ("Native typing: new work and stable idle release the old receipt",tests.testAnsweredPermissionRetiresOnlyAfterRealResolution),
             ("Local socket: fragmented Unicode, large lines, buffered order and permissions", tests.testLocalSocketFragmentedUnicodeAndBufferedOrdering),

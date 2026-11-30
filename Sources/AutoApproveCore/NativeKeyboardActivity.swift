@@ -7,9 +7,23 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
         let idle: TimeInterval
         let flags: CGEventFlags
         let bundle: String?
-        let hiddenBundles: Set<String>
-        package init(idle: TimeInterval, flags: CGEventFlags, bundle: String?, hiddenBundles: Set<String> = []) {
-            self.idle = idle; self.flags = flags; self.bundle = bundle; self.hiddenBundles = hiddenBundles
+        let backgroundBundles: Set<String>
+        package init(idle: TimeInterval, flags: CGEventFlags, bundle: String?, backgroundBundles: Set<String> = []) {
+            self.idle = idle; self.flags = flags; self.bundle = bundle; self.backgroundBundles = backgroundBundles
+        }
+
+        /// A foreground GUI process can have a PID without a bundle ID (e.g. a
+        /// standalone emulator). Only release hosts whose every instance is behind it.
+        package static func withoutBundle(frontPID: pid_t?, instances: (String) -> [(pid: pid_t, active: Bool, hidden: Bool)]) -> Self {
+            let background = [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID].filter { bundle in
+                let apps = instances(bundle)
+                return !apps.isEmpty && apps.allSatisfy { app in
+                    guard !app.active, app.pid > 0 else { return false }
+                    if let frontPID, frontPID > 0 { return app.pid != frontPID }
+                    return app.hidden
+                }
+            }
+            return .init(idle: 0, flags: [], bundle: nil, backgroundBundles: Set(background))
         }
     }
     private let lock = NSLock()
@@ -37,7 +51,7 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
                     let value = autoreleasepool(invoking:query)
                     let keep = lock.withLock {
                         if clock()-lastDemand > 2 { active = false; latest = nil; return false }
-                        latest = value.bundle != nil || !value.hiddenBundles.isEmpty ? (value,began) : nil
+                        latest = value.bundle != nil || !value.backgroundBundles.isEmpty ? (value,began) : nil
                         return true
                     }
                     if !keep { return }
@@ -62,15 +76,18 @@ public struct NativeKeyboardActivity:Sendable {
     public static let inactive = Self(idleSeconds:{.infinity},frontmostBundle:{nil})
     public static let live: Self = {
         let sampler = KeyboardActivitySampler {
-            let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            guard let bundle else {
-                // During a Space or focus transition the frontmost app may be
-                // unknown. AppKit can still confirm that a terminal is hidden.
-                let hidden = [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID].filter { id in
-                    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: id)
-                    return !apps.isEmpty && apps.allSatisfy { $0.isHidden && !$0.isActive }
+            let workspace = NSWorkspace.shared
+            let front = workspace.frontmostApplication
+            guard let bundle = front?.bundleIdentifier, !bundle.isEmpty else {
+                let frontPID = front?.processIdentifier ?? {
+                    let active = workspace.runningApplications.filter { $0.isActive && !$0.isTerminated }
+                    return active.count == 1 ? active[0].processIdentifier : nil
+                }()
+                return .withoutBundle(frontPID: frontPID) { id in
+                    NSRunningApplication.runningApplications(withBundleIdentifier: id).map {
+                        ($0.processIdentifier, $0.isActive, $0.isHidden)
+                    }
                 }
-                return .init(idle: 0, flags: [], bundle: nil, hiddenBundles: Set(hidden))
             }
             guard Self.keyboardHost(bundle, matches: .tmux) else {
                 return .init(idle: 0, flags: [], bundle: bundle)
@@ -79,13 +96,17 @@ public struct NativeKeyboardActivity:Sendable {
             let up = CGEventSource.secondsSinceLastEventType(.hidSystemState,eventType:.keyUp)
             return .init(idle:min(down,up),flags:CGEventSource.flagsState(.hidSystemState),bundle:bundle)
         }
-        var value = Self(idleSeconds:{sampler.sample()?.idle ?? 0},frontmostBundle:{sampler.sample()?.bundle},modifierFlags:{sampler.sample()?.flags ?? []},inputTargetTTY:{ kind in
+        return Self(sampler: sampler, inputTargetTTY: { kind in
             guard kind == .terminal else {return nil}
             return try? TerminalAppleEvents.keyboardTargetTTY()
         })
-        value.sampler = sampler
-        return value
     }()
+
+    package init(sampler: KeyboardActivitySampler, inputTargetTTY: @escaping @Sendable (TerminalKind) -> String?) {
+        self.init(idleSeconds: { sampler.sample()?.idle ?? 0 }, frontmostBundle: { sampler.sample()?.bundle },
+                  modifierFlags: { sampler.sample()?.flags ?? [] }, inputTargetTTY: inputTargetTTY)
+        self.sampler = sampler
+    }
     func prepare(_ terminal:TerminalKind) {
         guard ![.pty,.claudeBackground,.unknown].contains(terminal) else { return }
         _ = sampler?.sample()
@@ -141,7 +162,7 @@ public struct NativeKeyboardActivity:Sendable {
     }
 
     package static func hasPriority(sample: KeyboardActivitySampler.Sample, terminal: TerminalKind) -> Bool {
-        if let id = ScreenHost(kind: terminal)?.bundleID, sample.hiddenBundles.contains(id) { return false }
+        if let id = ScreenHost(kind: terminal)?.bundleID, sample.backgroundBundles.contains(id) { return false }
         guard let bundle = sample.bundle else { return true }
         guard keyboardHost(bundle, matches: terminal) else { return false }
         guard sample.idle.isFinite, sample.idle >= 0 else { return true }

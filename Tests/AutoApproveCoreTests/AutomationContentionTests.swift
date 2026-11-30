@@ -304,7 +304,7 @@ extension ApprovalTests {
     func testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming() throws {
         let finder = KeyboardActivitySampler.Sample(idle: .nan, flags: [.maskCommand], bundle: "com.apple.finder")
         let hidden = KeyboardActivitySampler.Sample(idle: .infinity, flags: [], bundle: nil,
-            hiddenBundles: [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID])
+            backgroundBundles: [ScreenHost.terminal.bundleID, ScreenHost.iterm.bundleID])
         let uncertain = KeyboardActivitySampler.Sample(idle: .nan, flags: [], bundle: nil)
         for host in [ScreenHost.terminal, .iterm] {
             try expectFalse(NativeKeyboardActivity.hasPriority(sample: finder, terminal: host.kind))
@@ -312,6 +312,18 @@ extension ApprovalTests {
             try expect(NativeKeyboardActivity.hasPriority(sample: uncertain, terminal: host.kind))
             try expect(NativeKeyboardActivity.hasPriority(sample: .init(idle: .nan, flags: [], bundle: host.bundleID), terminal: host.kind))
         }
+        func priority(_ front: pid_t?, _ apps: [(pid: pid_t, active: Bool, hidden: Bool)]) -> Bool {
+            let sample = KeyboardActivitySampler.Sample.withoutBundle(frontPID: front) { id in
+                id == ScreenHost.terminal.bundleID ? apps : []
+            }
+            return NativeKeyboardActivity.hasPriority(sample: sample, terminal: .terminal)
+        }
+        try expectFalse(priority(99, [(12, false, false), (13, false, false)]))
+        try expect(priority(12, [(12, false, false)]))
+        try expect(priority(99, [(12, false, true), (13, true, false)]))
+        try expect(priority(nil, [(12, false, false)]))
+        try expectFalse(priority(nil, [(12, false, true)]))
+        try expect(priority(99, []))
     }
 }
 

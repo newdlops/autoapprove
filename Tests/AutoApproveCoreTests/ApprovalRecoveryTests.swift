@@ -605,6 +605,32 @@ extension ApprovalTests {
         engine.receiveScreen(sessionID:id,raw:recoveryPrompt("echo background-input"),generation:"native-input")
         try await waitForRecovery({probe.inputs.count == 2},"Typing elsewhere preserves background approval speed")
     }
+    func testUnbundledForegroundAppReleasesCoveredApproval() async throws {
+        final class Focus: @unchecked Sendable {
+            let lock = NSLock()
+            var pid: pid_t = 10
+            func sample() -> KeyboardActivitySampler.Sample {
+                let front = lock.withLock { pid }
+                return .withoutBundle(frontPID: front) { _ in [(10, front == 10, false)] }
+            }
+        }
+        for host in [ScreenHost.terminal, .iterm] {
+            let focus = Focus(), probe = ApprovalRecoveryProbe()
+            let keyboard = NativeKeyboardActivity(sampler: KeyboardActivitySampler { focus.sample() }, inputTargetTTY: { _ in nil })
+            let (engine, sessions, directory) = try recoveryEngine(probe, nativeKeyboardActivity: keyboard, host: host)
+            defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+            let session = sessions[0], prompt = recoveryPrompt("echo covered")
+            engine.receiveScreen(sessionID: session.id, raw: prompt, generation: "covered")
+            try await Task.sleep(for: .milliseconds(200))
+            try expectEqual(probe.inputs.count, 0)
+            focus.lock.withLock { focus.pid = 99 }
+            try await waitForRecovery({ probe.inputs.count == 1 }, "The unchanged approval resumes when a bundle-less emulator takes focus")
+            engine.receiveScreen(sessionID: session.id, raw: prompt, generation: "covered")
+            try await Task.sleep(for: .milliseconds(150))
+            try expectEqual(probe.inputs.map { $0.0.tty }, [session.tty])
+            try expectEqual(engine.snapshot.sessions.first?.automatic, true)
+        }
+    }
     func testNativeTypingCancelsApprovalDuringProcessValidation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-native-typing-"+UUID().uuidString)
         let probe = ApprovalRecoveryProbe(),activity = NativeTypingActivity(),gate = NativeTypingValidationGate()
