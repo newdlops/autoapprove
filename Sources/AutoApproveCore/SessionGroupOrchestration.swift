@@ -114,14 +114,18 @@ public struct SessionGroupOrchestration: Codable, Equatable {
     struct Queued: Codable, Equatable {
         var assignment: SessionGroupAssignment
         var parentConversation: String
-        var after: UUID
+        var after: UUID?
+        var waitingForClear: UUID?
+        var allowScopeConflict: Bool?
         var hold: String?
     }
     var queue: [Queued]?
     func ready(_ item: Queued) -> Bool {
         guard queue?.first(where: { $0.assignment.groupID == item.assignment.groupID && $0.assignment.workerMemberID == item.assignment.workerMemberID })?.assignment.id == item.assignment.id,
-              current(groupID:item.assignment.groupID,workerMemberID:item.assignment.workerMemberID)?.status != .working,
-              let dependency = assignments.first(where:{ $0.id == item.after && $0.groupID == item.assignment.groupID }) else { return false }
+              item.waitingForClear == nil,
+              current(groupID:item.assignment.groupID,workerMemberID:item.assignment.workerMemberID)?.status != .working else { return false }
+        guard let after = item.after else { return true }
+        guard let dependency = assignments.first(where:{ $0.id == after && $0.groupID == item.assignment.groupID }) else { return false }
         return dependency.status == .reported || dependency.status == .completed
     }
     mutating func resolve(_ id: UUID, parent: UUID, session: String, close: Bool) throws {
@@ -184,13 +188,15 @@ public struct SessionGroupOrchestration: Codable, Equatable {
         }
     }
     /// Move only unsent reservations pinned to the conversation this clear actually replaced.
-    mutating func rebindQueuedAfterClear(groupID: UUID, memberID: UUID, runtime: String, previous: String, current: String) {
+    mutating func rebindQueuedAfterClear(groupID: UUID, memberID: UUID, runtime: String, previous: String, current: String, savedID: String? = nil) {
         guard var items = queue, let old = UUID(uuidString: previous) else { return }
         for index in items.indices where items[index].assignment.groupID == groupID {
             let assignment = items[index].assignment
             if assignment.workerMemberID == memberID, assignment.workerSessionID == runtime,
-               assignment.workerConversationID.flatMap(UUID.init(uuidString:)) == old {
+               let bound = assignment.workerConversationID.flatMap(UUID.init(uuidString:)),
+               bound == old || (items[index].waitingForClear != nil && bound == savedID.flatMap(UUID.init(uuidString:))) {
                 items[index].assignment.workerConversationID = current
+                items[index].waitingForClear = nil
                 items[index].hold = nil
             }
             if assignment.parentMemberID == memberID, assignment.parentSessionID == runtime,
@@ -328,7 +334,7 @@ public struct SessionGroupOrchestration: Codable, Equatable {
     private mutating func prune() {
         var excess = assignments.count - Self.limit
         guard excess > 0 else { return }
-        let dependencies = Set((queue ?? []).map(\.after))
+        let dependencies = Set((queue ?? []).compactMap(\.after))
         assignments.removeAll { assignment in
             guard excess > 0, !dependencies.contains(assignment.id), assignment.status == .reported || assignment.status == .superseded else { return false }
             excess -= 1
@@ -370,7 +376,7 @@ public struct SessionGroupOrchestration: Codable, Equatable {
 
     /// Added by the user's AutoApprove hook to reports and requests delivered to the assigning session.
     package static func deliveryContext(group: String, kind: SessionGroupMessage.Kind, permission: Bool) -> String {
-        if kind == .report { return "AutoApprove 그룹 '\(oneLine(group))'의 작업 완료 보고입니다. 다음 과제를 맡기기 전에 인계 파일을 확인하고 clear_group_member의 완료를 확인하세요." }
+        if kind == .report { return "AutoApprove 그룹 '\(oneLine(group))'의 작업 완료 보고입니다. 인계 파일을 확인하고 clear_group_member를 호출한 뒤 다음 과제를 배정하세요. 새 ID 확인과 전달은 자동으로 진행됩니다." }
         if permission { return parentDelegation(group: group) }
         return "AutoApprove 그룹 '\(oneLine(group))'의 작업자 질문입니다. 현재 선택지를 확인하고 answer_group_question으로 답하세요."
     }
@@ -408,7 +414,7 @@ public struct SessionGroupOrchestration: Codable, Equatable {
                 ? (questions.contains { $0.question?.isPermission == false } ? "질문과 승인 요청은" : "승인 요청은") : "질문은"
             guide.append("\(kinds) answer_group_question에 구성원 ID, questionID와 선택지 번호(choice)를 지정해 답하세요.")
         }
-        if !items.isEmpty { guide.append("같은 구성원에게 다음 과제를 맡기기 전에 보고의 인계 파일을 확인하고 clear_group_member를 실행하세요. get_group_clear_status에서 완료를 확인한 뒤 인계 경로를 넣어 assign_group_task로 배정하세요.") }
+        if !items.isEmpty { guide.append("보고의 인계 파일을 확인하고 clear_group_member를 호출한 뒤 바로 assign_group_task로 인계 경로와 다음 과제를 보내세요. 새 세션 ID가 확인되면 예약된 과제가 자동 전달됩니다.") }
         return (parts + guide).joined(separator: " ")
     }
 }

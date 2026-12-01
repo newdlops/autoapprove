@@ -755,7 +755,7 @@ extension ApprovalTests {
     }
 
     @MainActor func testGroupClearRecoveryQueriesIdentityWithoutReplayingClear() async throws {
-        for (didClear, userDraft) in [(true, true), (true, false), (false, false)] {
+        for (didClear, userDraft, automatic) in [(true, true, false), (true, false, false), (false, false, false), (false, false, true)] {
         let fixture = GroupClearFixture(leader: .claude)
         let directory = URL(fileURLWithPath: "/private/tmp/aa-group-clear-recover-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -784,7 +784,7 @@ extension ApprovalTests {
         let engine = try ApprovalEngine(paths: paths, claudeRegistryReader: { records in records.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") } }, processReader: { fixture.records }, screenAdapters: [.iterm: adapter], codexGroupReader: { record in
             guard record.agent == .codex, let index = fixture.records.firstIndex(where: { $0.key == record.key }) else { return nil }
             return .init(threadID: fixture.id(index), database: "/fixture/home/thread_history_1.sqlite")
-        }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
         defer { engine.stop() }; engine.groupClearInterval = 0.05
         await engine.connectScreenHost(.iterm)
         try engine.start(poll: false)
@@ -816,8 +816,23 @@ extension ApprovalTests {
             func call(_ tool: String) async throws -> JSONObject {
                 try await engine.mcpAction(fields.merging(["tool": tool, "task": "Read the handoff file", "waitSeconds": 0]) { _, new in new })
             }
-            do { _ = try await call("assign_group_task"); throw AppError.message("Assignment overtook an unconfirmed clear") }
-            catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["nextTool"], "clear_group_member", error.message) }
+            if automatic { fixture.resetIdentity(1) }
+            let reservation = try await call("assign_group_task")
+            try expectEqual(reservation["stage"] as? String, "queued")
+            try expectEqual(reservation["clearRequestID"] as? String, job.id.uuidString)
+            try expectEqual(try await call("assign_group_task")["alreadyRecorded"] as? Bool, true)
+            if automatic {
+                let status = fields.merging(["tool":"get_group_clear_status", "requestID":job.id.uuidString]) { _, new in new }
+                for _ in 0..<100 {
+                    result = try await engine.mcpAction(status)
+                    if result["status"] as? String == "completed" { break }
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                try expectEqual(result["status"] as? String, "completed", "Recover the delayed ID without another clear request")
+                try expectEqual(fixture.counts(), [0,0,0])
+                continue
+            }
+            try expectFalse(try engine.sessionGroupAssignments().contains { $0.id.uuidString == request })
             let retry = try await call("clear_group_member")
             try expectEqual((retry["members"] as? [JSONObject])?.first?["phase"] as? String, "issued")
             fixture.resetIdentity(1)

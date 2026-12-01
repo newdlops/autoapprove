@@ -4719,7 +4719,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let queued = (state.queue ?? []).filter { $0.assignment.groupID == group.id && $0.assignment.workerMemberID == member.id }
             row["queuedTaskCount"] = queued.count
-            row["taskQueue"] = queued.prefix(3).map { ["id":$0.assignment.id.uuidString,"afterTaskID":$0.after.uuidString,"title":String($0.assignment.task.prefix(72)),"state":$0.hold ?? "waiting"] }
+            row["taskQueue"] = queued.prefix(3).map { item -> JSONObject in
+                var value: JSONObject = ["id":item.assignment.id.uuidString, "title":String(item.assignment.task.prefix(72)),
+                    "state":item.waitingForClear != nil ? "waitingForClear" : item.hold ?? "waiting"]
+                value["afterTaskID"] = item.after?.uuidString
+                value["clearRequestID"] = item.waitingForClear?.uuidString
+                value["detail"] = item.hold
+                return value
+            }
             row["backgroundRunning"] = NSNull()
             row["canAcceptTask"] = NSNull()
             if let live {
@@ -4744,6 +4751,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         Self.emptyGroupComposer(frame.raw,agent:agent) && !RemoteMessageReadiness.hasMenu(frame.raw,agent:agent)
                 }
             } else { row["canAcceptTask"] = false }
+            if clearForAssignment(groupID: group.id, member: member) != nil {
+                row["canAcceptTask"] = true
+                row["taskDelivery"] = "afterClear"
+            }
             row["model"] = live.flatMap { models[$0.id]?.model }
             row["reasoningEffort"] = live.flatMap { models[$0.id]?.reasoningEffort }
             row["lastActivity"] = live.map { formatter.string(from: $0.session.lastActivity) }
@@ -5077,7 +5088,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let (caller,proof) = try await sessionGroupCaller(object,observed:observed)
         guard proof != "provided_conversation_id", let group = try SessionGroupStore(directory:paths.directory).load().first(where:{ $0.id == gid }),
               let leader = group.members.first(where:{ groupMemberIsCaller($0, in: group, caller: caller, observed: observed) }),
-              group.isLeader(leader.id), group.canDirect(leader.id,worker:mid), pendingClear(groupID: gid, memberID: mid)?.phase != "issued" else { throw RemoteHTTPError(403,"현재 직속 구성원의 그룹장만 처리할 수 있습니다.") }
+              group.isLeader(leader.id), group.canDirect(leader.id,worker:mid), action == "cancelQueued" || pendingClear(groupID: gid, memberID: mid)?.phase != "issued" else { throw RemoteHTTPError(403,"현재 직속 구성원의 그룹장만 처리할 수 있습니다.") }
         var state = try groupOrchestration()
         if action == "cancelQueued" {
             guard let item = state.queue?.first(where:{ $0.assignment.id == id && $0.assignment.groupID == gid && $0.assignment.workerMemberID == mid }),
@@ -5098,11 +5109,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return ["taskID":id.uuidString,"stage":action]
     }
 
+    private func queuedAssignmentReceipt(_ item: SessionGroupOrchestration.Queued, repeated: Bool = false) -> JSONObject {
+        var result: JSONObject = ["taskID": item.assignment.id.uuidString, "workerMemberID": item.assignment.workerMemberID.uuidString,
+            "stage": "queued", "delivery": "queued", "alreadyRecorded": repeated]
+        result["afterTaskID"] = item.after?.uuidString
+        result["clearRequestID"] = item.waitingForClear?.uuidString
+        if item.waitingForClear != nil { result["message"] = "배정을 접수했습니다. 새 세션 ID가 확인되면 자동으로 전달합니다." }
+        return result
+    }
+
     private var lastQueueScan = Date.distantPast
+    private var nextQueuedClearProbe: [String: Date] = [:]
     private func dispatchQueuedGroupTasks() async {
         guard let state = try? groupOrchestration(), let items = state.queue, !items.isEmpty, !snapshot.paused,
               Date().timeIntervalSince(lastQueueScan) >= 10 else { return }
         lastQueueScan = Date()
+        let waiting = items.filter { $0.waitingForClear != nil }
+        let runtimes = Set(waiting.map { $0.assignment.workerSessionID })
+        nextQueuedClearProbe = nextQueuedClearProbe.filter { runtimes.contains($0.key) }
         for item in items {
             let next = item.assignment
             do {
@@ -5110,12 +5134,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 guard latest.queue?.contains(where:{ $0.assignment.id == next.id }) == true else { continue }
                 if !latest.assignments.contains(where:{ $0.id == next.id }) {
                     guard let pending = latest.queue?.first(where: { $0.assignment.id == next.id }), latest.ready(pending) else { continue }
-                    let args: JSONObject = ["tool":"assign_group_task","owner":next.id.uuidString,"sessionID":next.parentSessionID,
+                    var args: JSONObject = ["tool":next.replacesTaskID == nil ? "assign_group_task" : "replace_group_task","owner":next.id.uuidString,"sessionID":next.parentSessionID,
                         "conversationID":pending.parentConversation,"groupID":next.groupID.uuidString,"memberID":next.workerMemberID.uuidString,
                         "task":next.task,"requestID":next.id.uuidString,"permissionPriority":(next.permissionPriority ?? .urgent).rawValue]
+                    args["workScope"] = next.workScope
+                    args["allowScopeConflict"] = pending.allowScopeConflict
+                    args["taskID"] = next.replacesTaskID?.uuidString
                     _ = try await performGroupMCPAction(args, queuedID:next.id)
                     latest = try groupOrchestration()
                 }
+                guard latest.assignments.contains(where: { $0.id == next.id }) else { continue }
                 latest.queue?.removeAll { $0.assignment.id == next.id }
                 try saveGroupOrchestration(latest)
             } catch {
@@ -5125,6 +5153,23 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     try? saveGroupOrchestration(latest)
                 }
             }
+        }
+        // Normal clear processing handles pending receipts. Probe only a delayed receipt
+        // with an unsent assignment, after other workers have had their delivery opportunity.
+        for item in waiting {
+            let task = item.assignment, runtime = task.workerSessionID
+            guard nextQueuedClearProbe[runtime, default: .distantPast] <= Date(),
+                  let current = sessions[runtime], current.phase != .ended,
+                  let jobID = item.waitingForClear, let owner = (try? loadGroupClears())?.first(where: { $0.id == jobID }),
+                  let binding = owner.targets.first(where: { $0.identifies(current) }),
+                  let latest = latestMemberClear(groupID: owner.groupID, memberID: binding.memberID),
+                  latest.target.phase == "needs_review", latest.target.identifies(current),
+                  (try? groupOrchestration().queue?.contains { $0.assignment.id == task.id && $0.waitingForClear == jobID }) == true
+            else { continue }
+            nextQueuedClearProbe[runtime] = Date().addingTimeInterval(60)
+            do { _ = try await refreshSessionGroupMemberID(groupID: owner.groupID, memberID: binding.memberID, expectedRuntimeID: runtime) }
+            catch { /* Keep the reservation until this same terminal confirms its new conversation. */ }
+            break
         }
     }
 
@@ -6818,10 +6863,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func groupDirectWorker(_ object: JSONObject, groupID: UUID, memberID: UUID) async throws
-        -> (group: SessionGroup, caller: SessionGroupLiveSession, callerMember: SessionGroupMember,
-            target: SessionGroupMember, worker: SessionGroupLiveSession, current: AgentSession) {
-        let observed = try await sessionGroupSessions()
+    private func directedGroupMembers(_ object: JSONObject, groupID: UUID, memberID: UUID, observed: [SessionGroupLiveSession]) async throws
+        -> (SessionGroup, SessionGroupLiveSession, SessionGroupMember, SessionGroupMember) {
         let (caller, attribution) = try await sessionGroupCaller(object, observed: observed)
         guard let group = try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == groupID }) else {
             throw RemoteHTTPError(404, "그룹을 찾지 못했습니다. get_group_status로 현재 그룹을 확인해주세요.")
@@ -6834,6 +6877,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
               !group.isLeader(memberID) || attribution != "provided_conversation_id", group.canDirect(callerMember.id, worker: memberID) else {
             throw RemoteHTTPError(403, "직속 하위 구성원에게만 지시하거나 답할 수 있습니다. get_group_status의 canAssign을 확인해주세요.")
         }
+        return (group, caller, callerMember, target)
+    }
+
+    private func groupDirectWorker(_ object: JSONObject, groupID: UUID, memberID: UUID) async throws
+        -> (group: SessionGroup, caller: SessionGroupLiveSession, callerMember: SessionGroupMember,
+            target: SessionGroupMember, worker: SessionGroupLiveSession, current: AgentSession) {
+        let observed = try await sessionGroupSessions()
+        let (group, caller, callerMember, target) = try await directedGroupMembers(object, groupID: groupID, memberID: memberID, observed: observed)
         guard let worker = SessionGroupMatching.match(target, in: observed), let current = sessions[worker.id] else {
             if let tool = object["tool"] as? String, ["assign_group_task", "replace_group_task"].contains(tool),
                let hold = assignmentHold(groupID: groupID, member: target, task: nil) { throw hold }
@@ -7129,6 +7180,23 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private func latestMemberClear(groupID: UUID, memberID: UUID) -> (job: SessionGroupClearOperation, target: SessionGroupClearTarget)? {
         for job in ((try? loadGroupClears()) ?? []).reversed() where job.groupID == groupID {
             if let target = job.targets.first(where: { $0.memberID == memberID }) { return (job, target) }
+        }
+        return nil
+    }
+
+    private func clearForAssignment(groupID: UUID, member: SessionGroupMember) -> (id: UUID, target: SessionGroupClearTarget)? {
+        if let entry = latestMemberClear(groupID: groupID, memberID: member.id),
+           entry.target.agent == member.agent.rawValue, entry.target.cwd == member.cwd,
+           member.providerHome == nil || entry.target.providerHome == member.providerHome,
+           member.runtimeID == nil || member.runtimeID == entry.target.runtimeID,
+           !entry.target.terminal || entry.target.phase == "needs_review" {
+            return (entry.job.id, entry.target)
+        }
+        guard let runtime = member.runtimeID else { return nil }
+        for job in ((try? loadGroupClears()) ?? []).reversed() where !job.done {
+            if let target = job.targets.first(where: { !$0.terminal && $0.runtimeID == runtime && $0.agent == member.agent.rawValue && $0.providerHome == member.providerHome }) {
+                return (job.id, target)
+            }
         }
         return nil
     }
@@ -7436,7 +7504,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var state = try groupOrchestration()
         for group in updated {
             for member in group.members where member.runtimeID == current.id && member.conversationID == newID {
-                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID)
+                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID, savedID: target.savedID)
             }
         }
         try saveGroupOrchestration(state)
@@ -7769,8 +7837,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw RemoteHTTPError(409, "기존 초기화가 끝나면 그룹 전체를 초기화할 수 있습니다. 진행 중인 요청: " + active.id.uuidString,
                                       diagnostics: ["requestID": active.id.uuidString, "nextTool": "get_group_clear_status"])
             }
-            jobs.removeAll { $0.done && Date().timeIntervalSince($0.createdAt) > 604800 }
-            if jobs.count >= 40 { jobs.removeAll { $0.done } }
+            let reservedClears = Set((try groupOrchestration().queue ?? []).compactMap(\.waitingForClear))
+            jobs.removeAll { $0.done && !reservedClears.contains($0.id) && Date().timeIntervalSince($0.createdAt) > 604800 }
+            if jobs.count >= 40 { jobs.removeAll { $0.done && !reservedClears.contains($0.id) } }
             guard jobs.count < 40 else { throw RemoteHTTPError(409, "진행 중인 그룹 초기화 요청이 너무 많습니다.") }
             let job = SessionGroupClearOperation(id: request, groupID: groupID, callerMemberID: callerMember.id,
                 targets: members.map { member in
@@ -8135,12 +8204,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let prefix = SessionGroupOrchestration.commandPrefix(task) {
                 throw RemoteHTTPError(400, "작업 내용은 작업자 터미널에 그대로 입력되므로 '\(prefix)'로 시작할 수 없습니다. 거절된 첫 구절: \(String(task.prefix(60))). 수행할 작업을 설명하는 문장으로 시작하세요.")
             }
-            let (group, caller, callerMember, target, worker, current) = try await groupDirectWorker(object, groupID: groupID, memberID: memberID)
             let requestID = try GroupWaitRequest.uuid(object, "requestID")
             let replacing = tool == "replace_group_task"
             if replacing {
                 _ = try await groupEvidenceTarget(object, groupID: groupID, memberID: memberID)
                 guard requestID != nil, try GroupWaitRequest.uuid(object, "taskID") != nil else { throw RemoteHTTPError(400, "taskID와 requestID가 필요합니다.") }
+            }
+            let after = try GroupWaitRequest.uuid(object, "afterTaskID")
+            if after != nil { _ = try await groupMailboxCaller(object, groupID: groupID, verified: true) }
+            let observed = try await sessionGroupSessions()
+            let (group, caller, callerMember, target) = try await directedGroupMembers(object, groupID: groupID, memberID: memberID, observed: observed)
+            let replacementID = replacing ? try GroupWaitRequest.uuid(object, "taskID") : nil
+            let allowConflict = try GroupWaitRequest.flag(object, "allowScopeConflict")
+            var scope: String?
+            if let raw = object["workScope"] {
+                guard let text = raw as? String, text.count <= 256,
+                      !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { throw RemoteHTTPError(400,"작업 소유 범위를 확인해주세요.") }
+                scope = text.trimmingCharacters(in: .whitespaces)
+                guard scope != "" else { throw RemoteHTTPError(400,"작업 소유 범위가 비었습니다.") }
             }
             if let requestID, let prior = try groupOrchestration().assignments.first(where: { $0.id == requestID }) {
                 guard prior.groupID == groupID, prior.workerMemberID == memberID, prior.parentMemberID == callerMember.id,
@@ -8151,35 +8232,61 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 return ["taskID": requestID.uuidString, "workerMemberID": memberID.uuidString, "alreadyRecorded": true,
                         "delivery": prior.deliveryError ?? (prior.codexQueueReceipt != nil ? "queued" : prior.isDelivered ? "sent" : "pending")]
             }
-            if let after = try GroupWaitRequest.uuid(object,"afterTaskID") {
-                guard !replacing, let requestID, let parentConversation = caller.conversationID, let workerConversation = worker.conversationID,
-                      group.isLeader(callerMember.id), object["workScope"] == nil, object["allowScopeConflict"] == nil else {
-                    throw RemoteHTTPError(400,"후속 배정에는 그룹장과 requestID 및 확인된 대화가 필요합니다. 작업 범위 옵션은 지원하지 않습니다.")
-                }
-                _ = try await groupMailboxCaller(object,groupID:groupID,verified:true)
-                var state = try groupOrchestration()
-                try validateMessageQueue(groupID, revision: queueRevision)
-                var queue = state.queue ?? []
-                if let prior = queue.first(where:{ $0.assignment.id == requestID }) {
-                    guard prior.after == after, prior.assignment.task == task, (prior.assignment.permissionPriority ?? .urgent) == permissionPriority, prior.assignment.parentMemberID == callerMember.id,
-                          prior.assignment.groupID == groupID, prior.assignment.workerMemberID == memberID else { throw RemoteHTTPError(409,"같은 requestID의 예약이 다릅니다.") }
-                } else {
-                    guard queue.count < 300, !state.assignments.contains(where:{ $0.id == requestID }),
-                          state.assignments.contains(where:{ $0.id == after && $0.groupID == groupID && $0.status != .superseded }) ||
-                          queue.contains(where:{ $0.assignment.id == after && $0.assignment.groupID == groupID }) else { throw RemoteHTTPError(409,"같은 그룹의 선행 작업을 확인해주세요.") }
-                    var next = SessionGroupAssignment(id:requestID,groupID:groupID,workerMemberID:memberID,parentMemberID:callerMember.id,workerSessionID:worker.id,parentSessionID:caller.id,task:task)
-                    next.permissionPriority = permissionPriority
-                    next.workerConversationID = workerConversation
-                    queue.append(.init(assignment:next,parentConversation:parentConversation,after:after))
-                    state.queue = queue
-                    try saveGroupOrchestration(state)
-                }
-                scheduleGroupDelivery()
-                return ["taskID":requestID.uuidString,"stage":"queued","afterTaskID":after.uuidString]
-            }
-            let prior = try groupOrchestration().current(groupID: groupID, workerMemberID: memberID)
+            let initial = try groupOrchestration()
+            let prior = initial.current(groupID: groupID, workerMemberID: memberID)
             if let prior, prior.status == .working, prior.parentMemberID != callerMember.id {
                 throw Self.taskOwnershipConflict(prior)
+            }
+            let clear = clearForAssignment(groupID: groupID, member: target)
+            let connected = SessionGroupMatching.match(target, in: observed)
+            let existing = requestID.flatMap { id in initial.queue?.first { $0.assignment.id == id } }
+            let hasQueue = initial.queue?.contains { $0.assignment.groupID == groupID && $0.assignment.workerMemberID == memberID } == true
+            if queuedID == nil && (clear != nil || after != nil || existing != nil || hasQueue) {
+                if after != nil && (replacing || requestID == nil || !group.isLeader(callerMember.id) || scope != nil || object["allowScopeConflict"] != nil) {
+                    throw RemoteHTTPError(400,"후속 배정에는 그룹장과 requestID가 필요합니다. 작업 범위 옵션은 지원하지 않습니다.")
+                }
+                let id = requestID ?? UUID()
+                if let existing {
+                    let stored = existing.assignment
+                    guard stored.groupID == groupID, stored.workerMemberID == memberID, stored.parentMemberID == callerMember.id,
+                          stored.task == task, existing.after == after, stored.replacesTaskID == replacementID, (replacing || stored.workScope == scope),
+                          (existing.allowScopeConflict ?? false) == allowConflict, (stored.permissionPriority ?? .urgent) == permissionPriority
+                    else { throw RemoteHTTPError(409,"같은 requestID의 예약이 다릅니다.") }
+                    return queuedAssignmentReceipt(existing, repeated: true)
+                }
+                guard let runtime = clear?.target.runtimeID ?? connected?.id ?? target.runtimeID,
+                      let parent = callerMember.runtimeID ?? (caller.session.pid > 0 ? caller.id : nil),
+                      let parentID = UUID(uuidString: callerMember.conversationID),
+                      let workerID = UUID(uuidString: clear?.target.beforeID ?? connected?.conversationID ?? target.conversationID)
+                else { throw RemoteHTTPError(409,"예약할 구성원의 원래 연결을 확인해주세요.") }
+                if let after {
+                    guard initial.assignments.contains(where: { $0.id == after && $0.groupID == groupID && $0.status != .superseded }) ||
+                          initial.queue?.contains(where: { $0.assignment.id == after && $0.assignment.groupID == groupID }) == true
+                    else { throw RemoteHTTPError(409,"같은 그룹의 선행 작업을 확인해주세요.") }
+                }
+                if replacing {
+                    guard let prior, prior.id == replacementID, prior.parentMemberID == callerMember.id, prior.workerSessionID == runtime,
+                          prior.canReplace, prior.deliveryError != "unknown" else { throw RemoteHTTPError(409,"교체할 원래 배정을 확인해주세요.") }
+                }
+                var next = SessionGroupAssignment(id: id, groupID: groupID, workerMemberID: memberID, parentMemberID: callerMember.id,
+                    workerSessionID: runtime, parentSessionID: parent, task: task)
+                next.workerConversationID = workerID.uuidString.lowercased()
+                next.permissionPriority = permissionPriority
+                next.workScope = replacing ? prior?.workScope : scope
+                next.replacesTaskID = replacementID
+                let item = SessionGroupOrchestration.Queued(assignment: next, parentConversation: parentID.uuidString.lowercased(),
+                    after: after, waitingForClear: clear?.id, allowScopeConflict: allowConflict)
+                var state = initial
+                guard (state.queue?.count ?? 0) < SessionGroupOrchestration.limit else { throw RemoteHTTPError(409,"작업 예약 대기열이 가득 찼습니다.") }
+                try validateMessageQueue(groupID, revision: queueRevision)
+                state.queue = (state.queue ?? []) + [item]
+                try saveGroupOrchestration(state)
+                scheduleGroupDelivery()
+                return queuedAssignmentReceipt(item)
+            }
+            guard let worker = connected, let current = sessions[worker.id] else {
+                if let hold = assignmentHold(groupID: groupID, member: target, task: prior, replacing: replacing) { throw hold }
+                throw RemoteHTTPError(409,"작업자의 원래 세션 연결을 확인해주세요.")
             }
             if let hold = assignmentHold(groupID: groupID, member: target, task: prior, replacing: replacing) { throw hold }
             var original: SessionGroupAssignment?
@@ -8230,12 +8337,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             var assignment = SessionGroupAssignment(id: requestID ?? UUID(), groupID: group.id, workerMemberID: target.id, parentMemberID: callerMember.id,
                                                     workerSessionID: worker.id, parentSessionID: caller.id, task: task)
-            if let raw = object["workScope"] {
-                guard let scope = raw as? String, !scope.isEmpty, scope.count <= 256,
-                      !scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { throw RemoteHTTPError(400, "작업 소유 범위는 1~256자의 브랜치·PR·경로로 지정해주세요.") }
-                assignment.workScope = scope.trimmingCharacters(in: .whitespaces)
-                guard assignment.workScope != "" else { throw RemoteHTTPError(400, "작업 소유 범위가 비었습니다.") }
-            }
+            assignment.workScope = scope
             assignment.permissionPriority = permissionPriority
             assignment.workerConversationID = worker.conversationID
             assignment.replacesTaskID = original?.id
@@ -8250,7 +8352,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let conflicts = state.assignments.filter { assignment.workScope != nil && $0.workScope == assignment.workScope &&
                 $0.groupID == groupID && $0.workerMemberID != memberID && $0.status == .working }.map { $0.workerMemberID.uuidString }
-            let allowConflict = try GroupWaitRequest.flag(object, "allowScopeConflict")
             if !conflicts.isEmpty && !allowConflict {
                 throw RemoteHTTPError(409, "다른 구성원이 같은 작업 범위를 소유하고 있습니다: " + conflicts.joined(separator: ", "),
                     diagnostics: ["scopeConflicts": conflicts.joined(separator: ","), "delivery": "not_started"])
@@ -8273,8 +8374,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let queuedID, state.queue?.contains(where:{ $0.assignment.id == queuedID }) != true { throw RemoteHTTPError(409,"예약이 취소됐습니다.") }
             if let reserved = state.queue?.first(where:{ $0.assignment.id == assignment.id }) {
                 guard queuedID == assignment.id, reserved.assignment.task == task, reserved.assignment.groupID == groupID, reserved.assignment.workerMemberID == memberID,
-                      reserved.assignment.parentMemberID == callerMember.id, reserved.parentConversation == caller.conversationID,
-                      reserved.assignment.workerConversationID == worker.conversationID, state.ready(reserved) else { throw RemoteHTTPError(409,"예약한 작업의 순서·대화·선행 조건을 확인해주세요.") }
+                      reserved.assignment.parentMemberID == callerMember.id, reserved.assignment.workerSessionID == worker.id,
+                      UUID(uuidString: reserved.parentConversation) == caller.conversationID.flatMap(UUID.init(uuidString:)),
+                      reserved.assignment.workerConversationID.flatMap(UUID.init(uuidString:)) == worker.conversationID.flatMap(UUID.init(uuidString:)), state.ready(reserved) else { throw RemoteHTTPError(409,"예약한 작업의 순서·대화·선행 조건을 확인해주세요.") }
             }
             try validateMessageQueue(groupID, revision: queueRevision)
             let previous = state.current(groupID: groupID, workerMemberID: memberID)

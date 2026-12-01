@@ -1132,10 +1132,10 @@ extension ApprovalTests {
         }
         writer.show("검사 원본\n› ", on: worker.session.tty)
 
-        let next = UUID().uuidString
-        let queued: JSONObject = ["task":"후속 검증","afterTaskID":waitingID,"requestID":next]
+        let dependencyID = UUID().uuidString, next = UUID().uuidString
+        let queued: JSONObject = ["task":"선행 작업 예약 검증","afterTaskID":waitingID,"requestID":dependencyID]
         try expectEqual(try await action("assign_group_task",queued)["stage"] as? String,"queued")
-        try expectEqual(try await action("assign_group_task",queued)["taskID"] as? String,next)
+        try expectEqual(try await action("assign_group_task",queued)["taskID"] as? String,dependencyID)
         let management: JSONObject = ["taskID":waitingID,"action":"takeOwnership"]
         do {
             _ = try await action("manage_group_task",management.merging(["sessionID":worker.id]) { _,new in new })
@@ -1148,8 +1148,16 @@ extension ApprovalTests {
         _ = try await memberAction("clear_group_member", ["requestID": outstandingClear, "waitSeconds": 0])
         try await Task.sleep(for: .milliseconds(350))
         try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count, countBeforeReport, "An idle composer is not a completion report")
-        do { _ = try await assign("예약보다 먼저 시작 금지"); throw AppError.message("Bypassed a pending clear") }
-        catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["requestID"], outstandingClear) }
+        let reserved = try await assign("예약보다 먼저 시작 금지")
+        try expectEqual(reserved["stage"] as? String, "queued")
+        try expectEqual(reserved["clearRequestID"] as? String, outstandingClear)
+        try expect(!writer.writes(to: worker.session.tty).contains { $0.contains("예약보다 먼저 시작 금지") })
+        _ = try await memberAction("manage_group_task", ["taskID": try unwrapGroup(reserved["taskID"] as? String), "action": "cancelQueued"])
+        _ = try await memberAction("manage_group_task", ["taskID":dependencyID, "action":"cancelQueued"])
+        let accepted: JSONObject = ["task":"후속 검증","requestID":next,"workScope":"fixture/next"]
+        try expectEqual(try await memberAction("assign_group_task", accepted)["clearRequestID"] as? String, outstandingClear)
+        try expectEqual(try await memberAction("assign_group_task", accepted)["alreadyRecorded"] as? Bool, true)
+        try expectFalse(writer.writes(to: worker.session.tty).contains { $0.contains("후속 검증") })
         try await finish(waitingID)
         try await clearAndWait(outstandingClear)
         try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count, countBeforeReport + 1)
