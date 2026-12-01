@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import AutoApproveCore
+import os
 
 extension TerminalProfileEntry {
     var agentTitle: String { AgentKind(rawValue: agent)?.title ?? agent }
@@ -274,26 +275,30 @@ struct SessionProfileEntryFilter:Equatable {
         message = "복원을 중단하고 있습니다…"
     }
 
-    func restore(_ profile:TerminalSessionProfile,selected:Set<UUID>, recoverMissingIDs:Set<UUID> = []) async {
+    func restore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
         guard !busy else {return}
         busy=true;error=nil;message="실행 중인 세션을 확인하고 있습니다…";results=[:]
-        let task = Task { await performRestore(profile, selected: selected, recoverMissingIDs: recoverMissingIDs) }
+        let task = Task { await performRestore(profile, selected: selected) }
         restoreTask = task
         defer { restoreTask = nil; busy = false }
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    private func performRestore(_ profile:TerminalSessionProfile,selected:Set<UUID>,recoverMissingIDs:Set<UUID>) async {
+    private func performRestore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
         do {
             try Task.checkCancellation()
             let candidates=try await activeSessions(),active=candidates.map(\.entry)
             try Task.checkCancellation()
             let anchors=Dictionary(candidates.compactMap {candidate in candidate.entry.host == .terminal ? candidate.tty.map {(candidate.entry.key,$0)}:nil},uniquingKeysWith:{first,_ in first})
             let store = self.store
+            let replacements = OSAllocatedUnfairLock(initialState: [UUID: TerminalProfileEntry]())
             let dispatch: @Sendable (TerminalProfileEntry, String?) async throws -> String = launch ?? { entry, anchor in
                 try await TerminalProfileLauncher.launch(entry, anchorTTY: anchor, recoverMissing: { missing in
-                    try store.recoverMissingCodexConversation(missing, profileID: profile.id,
-                        allowNewConversation: recoverMissingIDs.contains(missing.id) || missing.clearedConversationID == missing.conversationID)
+                    let recovered = try store.recoverMissingCodexConversation(missing, profileID: profile.id, allowNewConversation: true)
+                    if recovered.conversationID != missing.conversationID {
+                        replacements.withLock { $0[missing.id] = recovered }
+                    }
+                    return recovered
                 })
             }
             let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,launch:dispatch,selectTab:selectTab) { [weak self] result in
@@ -309,20 +314,14 @@ struct SessionProfileEntryFilter:Equatable {
                 return count > 0 ? "\(label) \(count)개" : nil
             }.joined(separator:" · ")
             var restored = profile
-            if launch == nil, !recoverMissingIDs.isEmpty || profile.entries.contains(where: { $0.clearedConversationID != nil }) {
-                let latest = try await Task.detached(priority: .utility) {
-                    try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(profile.id)))
-                }.value
-                for i in restored.entries.indices {
-                    let entry = restored.entries[i]
-                    if let replacement = latest.entries.first(where: { $0.id == entry.id && $0.recoveredFromConversationID == entry.conversationID }) {
-                        restored.entries[i] = replacement
-                    }
+            let updated = replacements.withLock { $0 }
+            if !updated.isEmpty {
+                restored.entries = restored.entries.map { updated[$0.id] ?? $0 }
+                if let groups = restored.groups { restored.groups = TerminalProfileGroup.selecting(groups, entries: restored.entries) }
+                for id in updated.keys where results[id]?.phase == .opened {
+                    results[id]?.detail = "복원 기록이 없어 같은 설정으로 새 Codex 세션을 열었습니다."
                 }
-                if restored.entries != profile.entries {
-                    if let groups = restored.groups { restored.groups = TerminalProfileGroup.selecting(groups, entries: restored.entries) }
-                    await reload()
-                }
+                await reload()
             }
             try await restoreGroups(restored,values,candidates)
         } catch {
