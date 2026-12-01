@@ -289,11 +289,20 @@ public struct RemoteTerminalInput: Codable, Equatable, Sendable {
     public var relay: Bool? = nil
     public init(kind: Kind, text: String = "", relay: Bool = false) { self.kind = kind; self.text = text; self.relay = relay ? true : nil }
     public var isRelay: Bool { relay == true && ![.text, .submit].contains(kind) }
+    static func bracketedPaste(_ text: String) -> String { "\u{1b}[200~" + text + "\u{1b}[201~" }
+
+    // Codex treats a fast run of ordinary keys and the following Return as a multiline paste.
+    // Frame only the body so the TUI receives Return as the next keyboard event.
+    func bytes(for agent: AgentKind) -> String {
+        if agent == .codex && kind == .submit { return Self.bracketedPaste(text) + "\r" }
+        return bytes
+    }
+
     public var bytes: String {
         switch kind {
         case .text, .characters: return text
         case .submit: return text + "\r"
-        case .message: return "\u{1b}[200~" + text + "\u{1b}[201~\r"
+        case .message: return Self.bracketedPaste(text) + "\r"
         case .enter: return "\r"
         case .eraseLine: return "\u{05}\u{15}"
         case .escape: return "\u{1b}"
@@ -364,7 +373,7 @@ public enum RemoteTerminalAdapter {
             guard let handle = target.handle else { return .missingTarget }
             if !input.isRelay || input.kind == .choice,
                OrcaAdapter.normalize(try OrcaAdapter.readScreen(handle: handle)) != OrcaAdapter.normalize(expected) { return .screenChanged }
-            let result = try OrcaAdapter.sendComposed(handle: handle, text: input.bytes)
+            let result = try OrcaAdapter.sendComposed(handle: handle, text: input.bytes(for: agent))
             return (result["send"] as? JSONObject)?["accepted"] as? Bool == true ? .sent : .missingTarget
         }
         let result = try AutomationScript.run(script(host: host, target: target, expected: expected, agent: agent, input: input),
@@ -376,7 +385,7 @@ public enum RemoteTerminalAdapter {
         guard agent != .shell, host != .orca else { throw RemoteHTTPError(400, "이 터미널의 입력 방식은 지원하지 않습니다.") }
         try input.validate()
         let data = try AutomationScript.literal(["tty": target.tty, "expected": expected, "agent": agent.rawValue,
-            "text": host == .terminal && [.text, .submit].contains(input.kind) ? input.text : input.kind == .enter && host == .terminal ? "" : input.bytes,
+            "text": host == .terminal && [.text, .submit].contains(input.kind) ? input.text : input.kind == .enter && host == .terminal ? "" : input.bytes(for: agent),
             "jobPIDs": target.jobPIDs.map(Int.init), "relay": input.isRelay] as JSONObject)
         var helpers = """
         function normalize(text) { return String(text).normalize('NFC').replace(/\\r\\n?/g, '\\n'); }

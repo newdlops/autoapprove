@@ -970,11 +970,12 @@ extension ApprovalTests {
           ]}]}
         ]}; }
         """)
-        for input in [RemoteTerminalInput(kind: .text, text: "한글"), .init(kind: .submit, text: "한글"), .init(kind: .characters, text: "완성한 한글"), .init(kind: .enter), .init(kind: .escape), .init(kind: .interrupt), .init(kind: .up), .init(kind: .down), .init(kind: .left), .init(kind: .right), .init(kind: .backspace), .init(kind: .delete), .init(kind: .home), .init(kind: .end), .init(kind: .tab)] {
+        for input in [RemoteTerminalInput(kind: .text, text: "한글"), .init(kind: .submit, text: "한글"), .init(kind: .submit, text: "/status"), .init(kind: .submit, text: "첫 줄/경로\n둘째 줄"), .init(kind: .characters, text: "완성한 한글"), .init(kind: .enter), .init(kind: .escape), .init(kind: .interrupt), .init(kind: .up), .init(kind: .down), .init(kind: .left), .init(kind: .right), .init(kind: .backspace), .init(kind: .delete), .init(kind: .home), .init(kind: .end), .init(kind: .tab)] {
             let rawKeys = try RemoteTerminalAdapter.script(host: .iterm, target: target, expected: "screen", agent: .codex, input: input)
             try expectEqual(iterm.evaluateScript(rawKeys)?.toString(), "sent")
             try expectFalse(iterm.evaluateScript("writes[0].newline")!.toBool())
-            try expectEqual(iterm.evaluateScript("writes.pop().text")?.toString(), input.bytes)
+            let expected = input.kind == .submit ? "\u{1b}[200~" + input.text + "\u{1b}[201~\r" : input.bytes
+            try expectEqual(iterm.evaluateScript("writes.pop().text")?.toString(), expected)
         }
         let interrupt = try RemoteTerminalAdapter.script(host: .iterm, target: target, expected: "screen", agent: .codex, input: .init(kind: .interrupt))
         iterm.evaluateScript("job = 99999;")

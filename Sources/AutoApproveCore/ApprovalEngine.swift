@@ -2436,9 +2436,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return try await remoteInput(object, automaticAuthorization: nil)
     }
 
-    private func remoteInput(_ object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String = "현재 모델 자동 유지", codexStatusQuery: Bool = false, backgroundOnly: Bool = false) async throws -> JSONObject {
+    private func remoteInput(_ object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String = "현재 모델 자동 유지", codexStatusQuery: Bool = false, backgroundOnly: Bool = false, callerConfirmsCommand: Bool = false) async throws -> JSONObject {
         var deliveryStarted = false
-        do { return try await performRemoteInput(object, deliveryStarted: &deliveryStarted, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource, codexStatusQuery: codexStatusQuery, backgroundOnly: backgroundOnly) }
+        do { return try await performRemoteInput(object, deliveryStarted: &deliveryStarted, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource, codexStatusQuery: codexStatusQuery, backgroundOnly: backgroundOnly, callerConfirmsCommand: callerConfirmsCommand) }
         catch {
             var diagnostics = (error as? RemoteHTTPError)?.diagnostics ?? [:]
             if diagnostics["delivery"] == nil { diagnostics["delivery"] = deliveryStarted ? "unknown" : "not_started" }
@@ -2446,7 +2446,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func performRemoteInput(_ object: JSONObject, deliveryStarted: inout Bool, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String = "현재 모델 자동 유지", codexStatusQuery: Bool = false, backgroundOnly: Bool = false) async throws -> JSONObject {
+    private func performRemoteInput(_ object: JSONObject, deliveryStarted: inout Bool, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String, codexStatusQuery: Bool, backgroundOnly: Bool, callerConfirmsCommand: Bool) async throws -> JSONObject {
         try automaticAuthorization?()
         let relay = object["relay"] as? Bool == true
         guard !remoteInputStopped, let id = object["sessionID"] as? String, let token = object["revision"] as? String,
@@ -2581,6 +2581,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw RemoteHTTPError(409, "Codex 입력 상태가 바뀌어 세션 ID 조회를 보류했습니다.")
             }
         }
+        let command = !callerConfirmsCommand && !codexStatusQuery && [.message, .submit].contains(kind)
+            ? TerminalSlashCommand(input.text, session: current, before: observed.raw) : nil
+        if command != nil, !Self.emptyGroupComposer(observed.raw, agent: current.agent) || RemoteMessageReadiness.hasMenu(observed.raw, agent: current.agent) {
+            throw RemoteHTTPError(409, "슬래시 명령을 보낼 빈 입력창을 확인하지 못했습니다.", diagnostics: ["delivery": "not_started"])
+        }
+        let previousThread = await slashConversationID(command, session: current)
+        let history = await slashHistory(command, session: current)
         // Reserve this exact frame before writing. Neither a timeout nor a second click replays it.
         if !relay { remoteFrames.removeValue(forKey: id) }
         invalidateRemoteRead(id)
@@ -2621,7 +2628,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     remoteInputReplies[actionID] = (peerID, continuation)
                     var message: JSONObject = ["method": "remoteInput", "id": actionID, "terminalID": terminalID,
                         "screen": observed.raw, "generation": nativeInput ? nativeBinding!.generation : String(observed.generation.dropFirst(peerID.count + 1)),
-                        "kind": kind.rawValue, "text": input.text, "relay": relay, "expiresAt": Date().addingTimeInterval(2).timeIntervalSince1970 * 1000]
+                        "kind": kind.rawValue, "text": input.text, "agent": session.agent.rawValue,
+                        "relay": relay, "expiresAt": Date().addingTimeInterval(2).timeIntervalSince1970 * 1000]
                     if nativeInput { message["native"] = true }
                     guard peer.send(message) else {
                         remoteInputReplies.removeValue(forKey: actionID)?.continuation.resume(throwing: AppError.message("VS Code 연결이 끊겨 전달 결과를 확인하지 못했습니다.")); return
@@ -2633,8 +2641,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
             } else { sent = false }
             invalidateRemoteRead(id)
-            event.outcome = sent ? "웹 입력 전달" : "웹 입력 미전달 · 화면 변경"; _ = log(event)
-            guard sent else { throw RemoteHTTPError(409, "현재 화면이나 CLI가 바뀌어 입력하지 않았습니다. 최신 화면을 확인해주세요.", diagnostics: ["delivery": "not_started", "retryable": "true"]) }
+            guard sent else {
+                event.outcome = "웹 입력 미전달 · 화면 변경"; _ = log(event)
+                throw RemoteHTTPError(409, "현재 화면이나 CLI가 바뀌어 입력하지 않았습니다. 최신 화면을 확인해주세요.", diagnostics: ["delivery": "not_started", "retryable": "true"])
+            }
+            if let command {
+                try await confirmSlashCommand(command, original: current, stream: observed.frame.streamID, previousThread: previousThread, history: history)
+                event.outcome = "CLI 명령 실행 확인"; _ = log(event)
+                return ["sent": true, "execution": "confirmed", "message": "원래 CLI에서 명령 실행을 확인했습니다."]
+            }
+            event.outcome = "웹 입력 전달"; _ = log(event)
             return ["sent": true, "message": "터미널에 입력을 전달했습니다. 화면에서 반영 결과를 확인하세요."]
         } catch let error as RemoteHTTPError where error.diagnostics?["delivery"] == "not_started" {
             deliveryStarted = false
@@ -2649,7 +2665,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             _ = log(event)
             throw RemoteHTTPError(409,deferred.localizedDescription,diagnostics:["delivery":"not_started","retryable":"true"])
         } catch {
-            if event.outcome == "웹 입력 전달 확인 중" { event.outcome = "웹 입력 결과 미확인"; _ = log(event) }
+            if event.outcome == "웹 입력 전달 확인 중" {
+                event.outcome = (error as? RemoteHTTPError)?.diagnostics?["execution"] == "rejected" ? "CLI 명령 거절" : "웹 입력 결과 미확인"
+                _ = log(event)
+            }
             throw error
         }
     }
@@ -2684,9 +2703,72 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return RemoteHTTPError(http?.status ?? 409, error.localizedDescription, diagnostics:diagnostics)
     }
 
+    private func slashConversationID(_ command: TerminalSlashCommand?, session: AgentSession) async -> UUID? {
+        guard let command, ["clear", "new"].contains(command.name),
+              let row = try? await readSessionGroupSessions(runtimeID: session.id, reconcile: false, useStatusCache: false).first,
+              !row.providerIdentityAmbiguous else { return nil }
+        return row.conversationID.flatMap(UUID.init(uuidString:))
+    }
+
+    private func slashHistory(_ command: TerminalSlashCommand?, session: AgentSession) async -> CodexStatusIdentity? {
+        guard command?.name == "status" else { return nil }
+        return try? await groupStatusHistory(session) { CodexStatusIdentity(screen: $0) }
+    }
+
+    /// A write receipt cannot establish that the CLI dispatched a command. Poll only this
+    /// process, with a bounded number of fresh reads; never replay the command body.
+    private func confirmSlashCommand(_ command: TerminalSlashCommand, original: AgentSession, stream: String?, previousThread: UUID?, history: CodexStatusIdentity? = nil) async throws {
+        var checkedReturn = false
+        let reader = singleProcessReader
+        let end = ProcessInfo.processInfo.systemUptime + 5
+        for attempt in 0..<10 {
+            try Task.checkCancellation()
+            guard !remoteInputStopped, ProcessInfo.processInfo.systemUptime < end else { break }
+            try await Task.sleep(for: .milliseconds(attempt < 3 ? 180 : 450))
+            if ["exit", "quit"].contains(command.name),
+               let records = try? await Task.detached(priority: .utility, operation: { try reader(original.pid) }).value,
+               !records.contains(where: { $0.key == original.id }) { return }
+            guard let current = sessions[original.id], current.pid == original.pid, current.started == original.started,
+                  current.tty == original.tty, current.agent == original.agent, current.phase != .ended else { break }
+            if let previousThread, [0, 3, 7, 9].contains(attempt),
+               let next = await slashConversationID(command, session: current), next != previousThread { return }
+            guard let frame = try? await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true),
+                  frame.outputReason == nil, stream == nil || stream == frame.streamID else { continue }
+            if let history, [2, 7, 9].contains(attempt),
+               let cards = try? await groupStatusHistory(current, project: { CodexStatusIdentity.cards($0) }),
+               history.freshThread(in: cards) != nil { return }
+            switch command.result(in: frame.screen) {
+            case .confirmed:
+                if history == nil || history?.freshThread(in: CodexStatusIdentity.cards(frame.screen)) != nil { return }
+            case .rejected:
+                throw RemoteHTTPError(422, "원래 CLI가 명령을 인식하지 못했습니다.", diagnostics: ["delivery": "submitted", "execution": "rejected"])
+            case .pending: break
+            }
+            // Only a complete draft matching the pre-write transcript and footer owns
+            // this Return. A menu, edited draft, changed process or recent user key wins.
+            if !checkedReturn, attempt >= 2, command.ownsDraft(frame.screen),
+               !snapshot.paused, !current.pendingInTerminal, !automaticInputBusy(current.id),
+               let host = ScreenHost(kind: current.terminal), [.terminal, .iterm].contains(host),
+               let adapter = screenAdapters[host],
+               !(await nativeUserInputHasPriority(current.id, backgroundOnly: true)),
+               let identity = terminalInputIdentity(current.pid), identity.processStart == current.started,
+               identity.foregroundGroup == identity.processGroup {
+                let target = ScreenTarget(tty: current.tty, handle: current.screenHandle, jobPIDs: [current.pid],
+                    sourcePID: current.pid, sourceStarted: current.started, sourceIdentity: identity)
+                let write = host == .terminal ? adapter.backgroundInput : adapter.input
+                checkedReturn = true
+                if let write {
+                    _ = try? await adapter.dispatchInput(host) { try write(target, frame.screen, current.agent, .init(kind: .enter)) }
+                }
+            }
+        }
+        throw RemoteHTTPError(409, "명령을 입력했지만 원래 CLI의 실행 결과를 확인하지 못했습니다. 명령을 다시 보내지 않았습니다.",
+                              diagnostics: ["delivery": "unknown", "execution": "unconfirmed"])
+    }
+
     private func sendOriginalTerminalMessage(_ original: AgentSession, object: JSONObject,
                                             codexStatusQuery: Bool = false, textOnly: Bool = false, backgroundOnly: Bool = false,
-                                            questionAuthorization: (@MainActor () throws -> Void)? = nil,
+                                            callerConfirmsCommand: Bool = false, questionAuthorization: (@MainActor () throws -> Void)? = nil,
                                             preflight: ((RemoteTerminalFrame) async throws -> Void)? = nil) async throws -> JSONObject {
         var outcome = "not_started"
         do {
@@ -2732,10 +2814,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 do {
                     do { try await preflight?(frame) }
                     catch { throw Self.beforeTerminalWrite(error) }
+                    let splitCommand = submitSeparately && !callerConfirmsCommand && !codexStatusQuery
+                        ? TerminalSlashCommand(text, session: original, before: frame.screen) : nil
+                    let previousThread = await slashConversationID(splitCommand, session: original)
+                    let history = await slashHistory(splitCommand, session: original)
+                    if splitCommand != nil, !Self.emptyGroupComposer(frame.screen, agent: original.agent) {
+                        throw RemoteHTTPError(409, "슬래시 명령을 보낼 빈 입력창을 확인하지 못했습니다.", diagnostics: ["delivery": "not_started"])
+                    }
                     let statusSubmit = codexStatusQuery && !submitSeparately
-                    if statusSubmit || backgroundOnly || questionAuthorization != nil {
+                    if statusSubmit || backgroundOnly || callerConfirmsCommand || questionAuthorization != nil {
                         _ = try await remoteInput(input, automaticAuthorization: questionAuthorization,
-                            authorizationSource: "Codex 질문 응답", codexStatusQuery: statusSubmit, backgroundOnly: backgroundOnly)
+                            authorizationSource: "Codex 질문 응답", codexStatusQuery: statusSubmit, backgroundOnly: backgroundOnly, callerConfirmsCommand: callerConfirmsCommand)
                     } else { _ = try await remoteInput(input) }
                     if submitSeparately {
                         textWasSent = true; outcome = "unknown"
@@ -2745,6 +2834,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                               let current = sessions[original.id],
                               (codexStatusQuery ? codexGroupStatusEligible(current) : !current.pendingInTerminal && current.phase != .approval) else {
                             throw RemoteHTTPError(409, "문자는 전달했지만 원본의 입력 상태가 바뀌어 Enter를 보내지 않았습니다. 원본 화면을 확인해주세요.")
+                        }
+                        if let splitCommand, !splitCommand.ownsDraft(next.screen) {
+                            throw RemoteHTTPError(409, "원래 탭에서 명령 초안을 확인하지 못해 제출을 보류했습니다.", diagnostics: ["delivery": "unknown", "execution": "unconfirmed"])
                         }
                         if codexStatusQuery {
                             guard !(await nativeUserInputHasPriority(original.id,backgroundOnly:backgroundOnly)), !snapshot.paused,
@@ -2757,6 +2849,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             _ = try await remoteInput(enter, automaticAuthorization: questionAuthorization,
                                 authorizationSource: "Codex 질문 응답", backgroundOnly: backgroundOnly)
                         } else { _ = try await remoteInput(enter) }
+                    }
+                    if let splitCommand {
+                        try await confirmSlashCommand(splitCommand, original: original, stream: frame.streamID, previousThread: previousThread, history: history)
+                    }
+                    if !callerConfirmsCommand && !codexStatusQuery && TerminalSlashCommand.commandName(in: text) != nil {
+                        return ["ok": true, "transport": "terminal", "execution": "confirmed", "message": "원래 CLI에서 명령 실행을 확인했습니다."]
                     }
                     return ["ok": true, "transport": "terminal", "message": "같은 원본 터미널에 메시지를 전달했습니다."]
                 } catch let error as RemoteHTTPError {
@@ -3232,7 +3330,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if original.agent == .codex, waitForInput {try await waitForGroupStatusInput(original,backgroundOnly:backgroundOnly)}
         let runtime = original.id
         guard !sendingMessages.contains(runtime), groupStatusQueries.insert(runtime).inserted else {
-            throw AppError.message("이미 이 터미널의 세션 ID를 조회하고 있습니다.")
+            throw RemoteHTTPError(409, "이 터미널의 기존 입력 또는 세션 ID 조회가 끝나기를 기다립니다.",
+                                  diagnostics: ["delivery": "not_started", "retryable": "true"])
         }
         defer { groupStatusQueries.remove(runtime) }
         let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex)
@@ -3271,7 +3370,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         var baseline = before.screen
         var historyBefore: CodexStatusIdentity?
-        _ = try await sendOriginalTerminalMessage(original, object: ["text": "/status", "revision": before.revision], codexStatusQuery: original.agent == .codex, textOnly: original.agent == .codex, backgroundOnly:backgroundOnly, preflight: { frame in
+        _ = try await sendOriginalTerminalMessage(original, object: ["text": "/status", "revision": before.revision], codexStatusQuery: original.agent == .codex, textOnly: original.agent == .codex, backgroundOnly:backgroundOnly, callerConfirmsCommand:true, preflight: { frame in
             guard original.agent == .codex else { return }
             // Record the baseline for this send attempt. A prior /status can
             // finish while the new request is locating the original tab.
@@ -4809,7 +4908,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if !frame.keys.contains("submit"), let stream = frame.streamID {
                     input["kind"] = "message"; input["relay"] = true; input["streamID"] = stream
                 }
-                _ = try await remoteInput(input,automaticAuthorization:validate,authorizationSource:"그룹장 Goal 관리",backgroundOnly:true)
+                _ = try await remoteInput(input,automaticAuthorization:validate,authorizationSource:"그룹장 Goal 관리",backgroundOnly:true,callerConfirmsCommand:member.agent == .claude)
             } else {
                 try await sendGroupLine(session,text:line,groupTarget:live) {
                     try validate()
@@ -4822,7 +4921,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" { try store.set(key,previous) }
             throw error
         }
-        request.delivery = "submitted"
+        request.delivery = member.agent == .agy && line.hasPrefix("/") ? "confirmed" : "submitted"
         try saveRequest()
         var latest = await evidence()
         if member.agent == .claude {
@@ -4836,6 +4935,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 try await Task.sleep(for:.milliseconds(150))
                 latest = await evidence()
             }
+        }
+        if member.agent == .claude, line.hasPrefix("/"), request.delivery != "confirmed" {
+            request.delivery = "unknown"; try saveRequest()
+            throw RemoteHTTPError(409, "Claude에서 Goal 명령의 실행 결과를 확인하지 못했습니다.", diagnostics: ["delivery": "unknown", "execution": "unconfirmed"])
         }
         log(AuditEvent(sessionID:session.id,summary:"그룹 Goal " + action,outcome:request.delivery,source:"세션 그룹",tool:"manage_group_member_goal",request:leader.id.uuidString))
         return try details(latest,request)
@@ -6079,7 +6182,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let start = Date()
             updateRestart(id, .confirming, "Claude Code에서 AutoApprove MCP를 다시 연결하고 있습니다.")
             do {
-                _ = try await sendOriginalTerminalMessage(original, object: ["text": "/mcp reconnect autoapprove", "revision": "mcp-recovery"], textOnly: true, backgroundOnly: true) { frame in
+                _ = try await sendOriginalTerminalMessage(original, object: ["text": "/mcp reconnect autoapprove", "revision": "mcp-recovery"], textOnly: true, backgroundOnly: true, callerConfirmsCommand: true) { frame in
                     guard let current = self.sessions[id], current.phase != .working, !current.pendingInTerminal,
                           ClaudeComposerReadiness.isEmpty(frame.screen),
                           let status = await self.claudeStatuses([current])[id], ClaudeSessionRegistration.acceptsPrompt(status),
@@ -7191,7 +7294,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 target.detail = "초기화 전달 후 새 세션 ID를 확인합니다."
                 try saveGroupClearTarget(job.id, target)
                 do {
-                    _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, preflight: { _ in
+                    _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, callerConfirmsCommand: true, preflight: { _ in
                         let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
                         let userPriority=await self.userInputHasPriority(current.id,backgroundOnly:true)
                         let latestGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == job.groupID }
@@ -8495,6 +8598,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw RemoteHTTPError(400, "Codex 메시지를 32,000바이트 이내로 입력해주세요.")
             }
             guard !sendingMessages.contains(id), !remoteInputStopped else { throw RemoteHTTPError(409, "메시지를 전달하고 있습니다. 결과를 확인해주세요.", diagnostics: ["delivery": "not_started"]) }
+            if TerminalSlashCommand.commandName(in: message) != nil {
+                var request = object
+                if request["revision"] == nil {
+                    request["revision"] = try await remoteTerminal(sessionID: id, realtime: true, textOnly: true).revision
+                }
+                // The message queue can store slash text but only the attached CLI can dispatch it.
+                return try await sendOriginalTerminalMessage(session, object: request, textOnly: true, backgroundOnly: true) { _ in
+                    guard !self.codexAccountInputHeld(id) else { throw RemoteHTTPError(409, "Codex 계정 전환이 끝나면 명령을 보낼 수 있습니다.") }
+                    if let selection = object["threadID"] {
+                        guard let thread = selection as? String, let selected = UUID(uuidString: thread) else {
+                            throw RemoteHTTPError(400, "연결한 Codex 대화를 다시 선택해주세요.")
+                        }
+                        let live = try await self.questionTransport.prepareMessage(session)
+                        guard UUID(uuidString: live.threadID) == selected else {
+                            throw RemoteHTTPError(409, "선택한 대화가 현재 터미널에 연결되어 있어야 명령을 실행할 수 있습니다.")
+                        }
+                        try self.validateCodexQueueSession(session, threadID: live.threadID)
+                    }
+                }
+            }
             sendingMessages.insert(id); defer { sendingMessages.remove(id) }
             let target: CodexReplyTarget
             do { if let value = object["threadID"] {
@@ -8676,7 +8799,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 _ = try await remoteInput(["sessionID":id,"revision":frame.revision,"kind":"submit","text":action.command],automaticAuthorization:{
                     try self.validateCodexQueueSession(session,threadID:thread)
                     guard self.changingGoals.contains(id) else {throw CancellationError()}
-                })
+                }, callerConfirmsCommand:true)
                 // Read-only confirmation; never type the command again.
                 var confirmed=false
                 for _ in 0..<8 {

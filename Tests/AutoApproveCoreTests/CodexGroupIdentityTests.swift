@@ -290,6 +290,66 @@ extension ApprovalTests {
         try expectEqual(reads, 1, "Managed clients without rollouts must not pay a retry delay every poll")
     }
 #endif
+    @MainActor func testSlashCommandExecutionReceipt() async throws {
+        let record = ProcessDiscovery.parse("105413 1 fixture19 105413 105413 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/project", terminal: .iterm)
+        let idle = "Codex\n› Ask Codex to do anything\n ? for shortcuts", screen = CodexGroupScreen()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-slash-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = .current; formatter.dateFormat = "EEE MMM d HH:mm:ss yyyy"
+        let identity = TTYInputIdentity(pid: record.pid, processGroup: record.pid, uid: getuid(), effectiveUID: geteuid(), device: 42,
+                                        startSeconds: UInt64(formatter.date(from: record.started)!.timeIntervalSince1970), startMicroseconds: 1)
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) }) },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { _,_,_,input in
+                _ = screen.send(input)
+                switch input.kind {
+                case .enter: screen.setScreen("Codex\n› /review local\n• Review complete\n› Ask Codex to do anything\n ? for shortcuts")
+                default:
+                    switch input.text {
+                    case "/model": screen.setScreen("Select model\n› 1. Fixture\nenter select · esc back")
+                    case "/review local": screen.setScreen("Codex\n› /review local\n\n ? for shortcuts")
+                    case "/missing": screen.setScreen("Unrecognized command '/missing'\n› Ask Codex to do anything\n ? for shortcuts")
+                    default: screen.setScreen("Codex\n› /custom with user edits\n ? for shortcuts")
+                    }
+                }
+                return .sent
+            })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { [record] }, screenAdapters: [.iterm:adapter],
+            terminalInputIdentity: { _ in identity }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery([session],records:[record]); await engine.connectScreenHost(.iterm)
+        func send(_ text: String) async throws -> JSONObject {
+            screen.setScreen(idle)
+            let frame = try await engine.remoteTerminal(sessionID: session.id, realtime: true, textOnly: true)
+            return try await engine.remoteInput(["sessionID":session.id, "revision":frame.revision, "kind":"submit", "text":text])
+        }
+        try expectEqual(try await send("/model")["execution"] as? String, "confirmed")
+        try expectEqual(try await send("/review local")["execution"] as? String, "confirmed")
+        for (cmd, expected) in [("/missing", "rejected"), ("/custom", "unconfirmed")] {
+            do { _ = try await send(cmd); throw AppError.message("An unverified command succeeded") }
+            catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["execution"], expected, error.message) }
+        }
+        try expectEqual(screen.inputs, ["/model\r", "/review local\r", "\r", "/missing\r", "/custom\r"])
+        screen.setScreen(idle)
+        do {
+            _ = try await engine.remoteAction(["action":"sendMessage", "sessionID":session.id, "text":"/model", "threadID":"bad-id"])
+            throw AppError.message("A detached slash command reached the CLI")
+        } catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["delivery"], "not_started") }
+        try expectEqual(try await engine.remoteAction(["action":"sendMessage", "sessionID":session.id, "text":"/model"])["execution"] as? String, "confirmed")
+        try expectEqual(screen.inputs.suffix(2), ["/custom\r", "/model\r"])
+        try expect(TerminalSlashCommand("/Users/example/file", session: session, before: idle) == nil)
+        let command = TerminalSlashCommand("/review local", session: session, before: idle)!
+        try expectEqual(command.result(in: idle + "\n• unrelated redraw"), .pending)
+        try expectEqual(command.result(in: "Codex\n› /review local\n› Ask Codex to do anything\n ? for shortcuts"), .pending)
+        try expectFalse(command.ownsDraft("Codex\n› /review local\nuser notes\n ? for shortcuts"))
+        let mcp = TerminalSlashCommand("/mcp", session: session, before: idle)!
+        try expectEqual(mcp.result(in: "/mcp\n🔌 MCP Tools\n• fixture: connected\n› Ask Codex to do anything"), .confirmed)
+        let diff = TerminalSlashCommand("/diff", session: session, before: idle)!
+        try expectEqual(diff.result(in: "↑/↓ to scroll · pgup/pgdn to page · home/end to jump\nq close"), .confirmed)
+    }
+
     @MainActor func testCodexGroupStatusWaitsForInputCooldownWithoutBypass() async throws {
         for continuous in [false, true] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("codex-status-cooldown-" + UUID().uuidString)
@@ -313,7 +373,20 @@ extension ApprovalTests {
             let group = SessionGroup(name: "fixture", members: [SessionGroupLiveSession(session: session, conversationID: previousID, providerHome: "/fixture/home").member])
             try SessionGroupStore(directory: directory).save([group]); priority.activate()
             var succeeded = false
-            do { try expectEqual(try await engine.statusConversationID(session), screen.id); succeeded = true }
+            let query = Task { @MainActor in try await engine.statusConversationID(session) }
+            defer { query.cancel() }
+            if !continuous {
+                for _ in 0..<600 where screen.inputs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+                try expectFalse(screen.inputs.isEmpty)
+                do {
+                    _ = try await engine.statusConversationID(session, waitForInput: false)
+                    throw AppError.message("A second status query used a reserved terminal")
+                } catch let error as RemoteHTTPError {
+                    try expectEqual(error.diagnostics?["delivery"], "not_started")
+                    try expectEqual(error.diagnostics?["retryable"], "true")
+                }
+            }
+            do { try expectEqual(try await query.value, screen.id); succeeded = true }
             catch {
                 if !continuous { throw error }
                 try expect(error.localizedDescription.contains("키보드"), "Explain real input priority, not an invented terminal question")

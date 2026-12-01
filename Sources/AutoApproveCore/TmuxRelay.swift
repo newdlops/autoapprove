@@ -113,7 +113,7 @@ public final class TmuxRelay: @unchecked Sendable {
         }, input: { [self] target, expected, agent, input in
             try input.validate()
             if !input.isRelay, OrcaAdapter.normalize(try screen(target, fresh: true).contents) != OrcaAdapter.normalize(expected) { return .screenChanged }
-            return try send(target, agent: agent, bytes: Data(input.bytes.utf8))
+            return try send(target, agent: agent, bytes: Data(input.bytes(for: agent).utf8))
         })
     }
     private static let metadataFormat = ["pid", "session_id", "pane_id", "pane_pid", "pane_tty", "pane_width", "pane_height", "cursor_x", "cursor_y", "cursor_flag", "cursor_shape", "cursor_blinking", "pane_in_mode", "synchronize-panes", "pane_input_off"].map { "#{\($0)}" }.joined(separator: "|")

@@ -590,6 +590,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("MCP: process language follows UTF-8 environment or macOS preference",tests.testMCPProcessLanguageEnvironment),
             ("Session groups: Codex membership follows conversation across endpoints",tests.testCodexMembershipFollowsConversationAcrossEndpoints),
             ("Session groups: clipped and repeated Codex status requires fresh history",tests.testCodexGroupStatusUsesFreshHistoryWhenFrameClips),
+            ("Terminal commands: slash execution requires a CLI receipt",tests.testSlashCommandExecutionReceipt),
             ("Session groups: Codex status used by clear honors input priority",tests.testCodexGroupStatusWaitsForInputCooldownWithoutBypass),
             ("Session groups: rebinding preserves hierarchy",tests.testSessionGroupRebindingPreservesHierarchy),
             ("Session groups: restored leader repairs itself from its original tab",tests.testRestoredLeaderRecoversFromCallingTab),

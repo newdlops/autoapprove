@@ -71,6 +71,11 @@ test('original VT execution survives app reconnection and native input uses the 
     const screen = sockets[1].messages.find(message => message.method === 'screen');
     assert.ok(screen.params.screen.includes('Mac output while app restarts'));
     assert.equal(screen.params.appearance.runs[0].fg, '#cd3131');
+    const submit = { method: 'remoteInput', id: 'codex-status', terminalID: identity, generation: screen.params.generation,
+      expiresAt: Date.now() + 1000, screen: screen.params.screen, kind: 'submit', agent: 'codex', text: '/status' };
+    sockets[1].emit('data', JSON.stringify(submit) + '\n');
+    sockets[1].emit('data', JSON.stringify(submit) + '\n');
+    assert.deepEqual(writes.splice(0), ['\x1b[200~/status\x1b[201~\r']);
     const reveal = { method: 'reveal', id: 'connect-original', terminalID: identity, native: true,
       generation: second.nativeGeneration, expiresAt: Date.now() + 1000 };
     sockets[0].emit('data', JSON.stringify(reveal) + '\n');

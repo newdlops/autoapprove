@@ -486,35 +486,36 @@ extension ApprovalTests {
             return (result?.toString(), context.evaluateScript("writes")?.toArray() as? [String] ?? [])
         }
         let text = CodexCapacityStop.resumeText
+        let body = "\u{1b}[200~" + text + "\u{1b}[201~"
         var (delivery, writes) = try terminal([stoppedFrame, draftFrame, continuedFrame])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text, ""], "Return follows separately only for a visible draft")
-        try expect(writes.first?.unicodeScalars.elementsEqual(text.precomposedStringWithCanonicalMapping.unicodeScalars) == true,
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body, ""], "Return follows separately only for a visible draft")
+        try expect(writes.first?.unicodeScalars.elementsEqual(body.precomposedStringWithCanonicalMapping.unicodeScalars) == true,
             "Composed Korean is typed even though the script arrives decomposed")
         (delivery, writes) = try terminal([stoppedFrame, stoppedFrame, stoppedFrame, draftFrame, continuedFrame])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text, ""], "A draft drawn several reads later is still found")
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body, ""], "A draft drawn several reads later is still found")
         (delivery, writes) = try terminal([stoppedFrame, draftFrame])
-        try expectEqual(delivery, "draft"); try expectEqual(writes, [text, ""], "Return that leaves the exact owned draft in place can be submitted later without retyping")
+        try expectEqual(delivery, "draft"); try expectEqual(writes, [body, ""], "Return that leaves the exact owned draft in place can be submitted later without retyping")
         (delivery, writes) = try terminal([stoppedFrame, continuedFrame])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text], "An already submitted message gets no extra Return")
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body], "An already submitted message gets no extra Return")
         (delivery, writes) = try terminal([stoppedFrame, refailedFrame])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text])
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body])
         (delivery, writes) = try terminal([stoppedFrame, stoppedFrame])
-        try expectEqual(delivery, "typed"); try expectEqual(writes, [text], "An unverified write is reported, never followed by Return")
+        try expectEqual(delivery, "typed"); try expectEqual(writes, [body], "An unverified write is reported, never followed by Return")
         (delivery, writes) = try terminal([stoppedFrame, draftFrame, ""])
-        try expectEqual(delivery, "typed"); try expectEqual(writes, [text, ""], "A blank repaint after Return does not prove submission")
+        try expectEqual(delivery, "typed"); try expectEqual(writes, [body, ""], "A blank repaint after Return does not prove submission")
         let workingWithoutComposer = "› 이어서 진행하자.\n\n• Working (1s • esc to interrupt)"
         (delivery, writes) = try terminal([stoppedFrame, draftFrame, "", workingWithoutComposer])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text, ""], "A submitted message can be the last glyph while the composer is clipped")
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body, ""], "A submitted message can be the last glyph while the composer is clipped")
         (delivery, writes) = try terminal([stoppedFrame, workingWithoutComposer])
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text], "A working transcript is not an unsent draft")
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body], "A working transcript is not an unsent draft")
         let stalled = stoppedFrame.replacingOccurrences(of:"? for shortcuts",with:"? for shortcuts · Goal stalled (/goal resume)")
         let goal = try unwrap(CodexCapacityStop.detect(stalled,agent:.codex))
         let goalDraft = stalled.replacingOccurrences(of:"› Ask Codex to do anything",with:"› /goal resume")
         let pursuing = stoppedFrame.replacingOccurrences(of:"? for shortcuts",with:"? for shortcuts · Pursuing goal")
         (delivery,writes) = try terminal([stalled,goalDraft,"",pursuing],region:goal.region,input:goal.continuationText)
-        try expectEqual(delivery,"sent"); try expectEqual(writes,["/goal resume",""],"A slash command is acknowledged by its Goal state, without a user-message cell")
+        try expectEqual(delivery,"sent"); try expectEqual(writes,["\u{1b}[200~/goal resume\u{1b}[201~",""],"A slash command is acknowledged by its Goal state, without a user-message cell")
         (delivery,writes) = try terminal([stalled,goalDraft,stalled],region:goal.region,input:goal.continuationText)
-        try expectEqual(delivery,"typed"); try expectEqual(writes,["/goal resume",""],"A Goal still stalled after Return has not resumed")
+        try expectEqual(delivery,"typed"); try expectEqual(writes,["\u{1b}[200~/goal resume\u{1b}[201~",""],"A Goal still stalled after Return has not resumed")
         (delivery,writes) = try terminal([stalled],region:goal.region,input:text)
         try expectEqual(delivery,"screenChanged"); try expectEqual(writes,[],"Do not substitute a plain prompt for a lifecycle command")
         (delivery,writes) = try terminal([stalled.replacingOccurrences(of:"Goal stalled",with:"Goal paused")],region:goal.region,input:goal.continuationText)
@@ -529,7 +530,7 @@ extension ApprovalTests {
         try expectEqual(delivery, "missingTarget"); try expectEqual(writes, [])
         let unresolved = "{tabs: () => { const error = Error('Can’t get object. (-1728)'); error.errorNumber = -1728; throw error; }}"
         (delivery, writes) = try terminal([stoppedFrame, draftFrame, continuedFrame], windows: "[\(unresolved), {tabs: () => [tab]}]")
-        try expectEqual(delivery, "sent"); try expectEqual(writes, [text, ""])
+        try expectEqual(delivery, "sent"); try expectEqual(writes, [body, ""])
         try expectThrows(try terminal([stoppedFrame], windows: "[{tabs: () => { const error = Error('not authorized (-1743)'); error.errorNumber = -1743; throw error; }}]"))
 
         // iTerm2 writes the text without a newline, then a newline alone, to the same session.

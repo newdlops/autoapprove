@@ -821,7 +821,8 @@ public enum TerminalAdapter {
     }
 
     public static func resumeScript(tty: String, region: String, text: String) throws -> String {
-        let data = try literal(["tty": tty, "region": region, "text": text])
+        let body = CodexResumeCheck.agent(in: region) == .codex ? RemoteTerminalInput.bracketedPaste(text) : text
+        let data = try literal(["tty": tty, "region": region, "text": text, "body": body])
         return """
         (() => {
         const app = Application('com.apple.Terminal'); const target = \(data);
@@ -840,7 +841,7 @@ public enum TerminalAdapter {
           if (!resumeReady(before, target.region, text)) return 'screenChanged';
           if (!tab.processes().some(p => p.toLowerCase().includes(resumeAgent(target.region)))) return 'agentMissing';
           if (!preservesSelection(target.tty)) return 'screenChanged';
-          app.doScript(text, {in:tab});
+          app.doScript(String(target.body).normalize('NFC'), {in:tab});
           const state = awaitTypedState(() => tab.contents(), before, target.region, text);
           if (state === 'draft') return submitDraft(() => tab.contents(), () => {
             if (!tab.processes().some(p => p.toLowerCase().includes(resumeAgent(target.region)))) return false;

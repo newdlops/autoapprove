@@ -12,6 +12,16 @@ public enum TerminalDeviceInput {
                   let movement = question.backgroundSelection(for: input.text) else { return .screenChanged }
             return try writeToTab(target: target, screen: screen, agent: agent, text: movement, uniqueTab: true, captureIdentity: captureIdentity, run: run)
         }
+        if input.kind == .enter && !input.isRelay {
+            // Only the engine's exact-draft verifier uses a non-relay background Return.
+            let markers = agent == .codex ? "›»" : "❯"
+            let tail = PromptDetector.normalizedLines(screen).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard agent != .shell, let line = tail.last(where: { $0.first.map(markers.contains) == true }),
+                  line.dropFirst().trimmingCharacters(in: .whitespaces).hasPrefix("/"),
+                  !RemoteMessageReadiness.hasMenu(screen, agent: agent) else { return .screenChanged }
+            return try writeToTab(target: target, screen: screen, agent: agent, text: "", checkTargetTyping: true,
+                                  captureIdentity: captureIdentity, run: run)
+        }
         if [.eraseLine,.escape].contains(input.kind) {
             guard let pid = target.sourcePID, let identity = target.sourceIdentity,
                   let current = try? captureIdentity(pid), identity.sameProcess(as: current),
@@ -22,14 +32,16 @@ public enum TerminalDeviceInput {
                 input:.init(kind:input.kind, relay:true), environment:try .live(sourcePID:pid))
         }
         let codexReady = agent == .codex && CodexProgressScreen.emptyComposer(screen)
-        let claudeClear = agent == .claude && input.text == "/clear" &&
+        let claudeCommand = agent == .claude && TerminalSlashCommand.commandName(in: input.text) != nil &&
             ClaudeComposerReadiness.isEmpty(screen) && ActivityDetector.detect(screen,agent:agent).phase != .working
-        guard [.message, .submit].contains(input.kind), codexReady || claudeClear || (agent == .agy && AgyComposerReadiness.isEmpty(screen)),
+        let agyReady = agent == .agy && AgyComposerReadiness.isEmpty(screen)
+        guard [.message, .submit].contains(input.kind), codexReady || claudeCommand || agyReady,
               !RemoteMessageReadiness.hasMenu(screen, agent: agent) else { return .agentMissing }
-        let fixedCommand = claudeClear || (agent == .codex && (["/status", "/pwd"].contains(input.text) ||
-            (input.text == "/clear" && CodexProgressScreen.ready(screen))))
-        let text = fixedCommand ? input.text : "\u{1b}[200~" + input.text + "\u{1b}[201~"
-        return try writeToTab(target: target, screen: screen, agent: agent, text: text, fixedCommand: fixedCommand,
+        let checkTargetTyping = claudeCommand || (agyReady && ActivityDetector.detect(screen, agent: .agy).phase == .idle)
+            || (codexReady && (["/status", "/pwd"].contains(input.text) || CodexProgressScreen.ready(screen)))
+        // Terminal.doScript appends the Return outside this paste.
+        let text = claudeCommand && input.text == "/clear" ? input.text : RemoteTerminalInput.bracketedPaste(input.text)
+        return try writeToTab(target: target, screen: screen, agent: agent, text: text, checkTargetTyping: checkTargetTyping,
                               captureIdentity: captureIdentity, run: run)
     }
 
@@ -40,7 +52,7 @@ public enum TerminalDeviceInput {
                               captureIdentity: { try TTYInputIdentity.capture(pid: $0) }, run: nil)
     }
 
-    private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String, uniqueTab: Bool = false, fixedCommand: Bool = false,
+    private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String, uniqueTab: Bool = false, checkTargetTyping: Bool = false,
                                    captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity,
                                    run: (@Sendable (String) throws -> String)?) throws -> TerminalDelivery {
         guard let pid = target.sourcePID, target.jobPIDs.contains(pid), let original = target.sourceIdentity,
@@ -53,7 +65,7 @@ public enum TerminalDeviceInput {
             "text": text, "agent": agent.rawValue] as JSONObject)
         let focusGuard: String
         if uniqueTab { focusGuard = "if (inputHeld(target.tty)) return 'focusHeld';" }
-        else if fixedCommand {
+        else if checkTargetTyping {
             focusGuard = "if (inputHeld(target.tty) || (matches.length !== 1 && !preservesSelection(target.tty))) return 'focusHeld';"
         } else { focusGuard = "if (!preservesSelection(target.tty)) return 'focusHeld';" }
         let script = """
@@ -62,9 +74,11 @@ public enum TerminalDeviceInput {
           \(uniqueTab ? AutomationScript.terminalTypingGuard : AutomationScript.terminalSelectionGuard)
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
           if (!app.running()) return 'missingTarget';
-          \(fixedCommand ? AutomationScript.terminalTypingGuard : "")
+          \(checkTargetTyping ? AutomationScript.terminalTypingGuard : "")
           \(TerminalProfileScriptQueries.inputTabs)
-          const matches = inputTabs(target.tty, \(uniqueTab));
+          const candidates = inputTabs(target.tty, \(uniqueTab));
+          // Closed windows may retain this recycled tty and its transcript, but no jobs.
+          const matches = candidates.length > 1 ? candidates.filter(t => t.tty() === target.tty && t.processes().length > 0) : candidates;
           if (!matches.length || (\(uniqueTab) && matches.length !== 1)) return 'missingTarget';
           for (const alias of matches.slice(1)) {
             if (String(alias.tty()) !== target.tty || normalize(alias.contents()) !== normalize(target.screen)) return 'screenChanged';

@@ -327,14 +327,14 @@ public final class ManagedPTY: @unchecked Sendable {
         guard let prompt = PromptDetector.detect(expected, agent: agent) else { return .screenChanged }
         try writeBytes(Data((prompt.answer + "\r").utf8)); return .sent
     }
-    public func recoveryInput(expected: String, input: RemoteTerminalInput, jobPIDs: [Int32]) throws -> TerminalDelivery {
+    public func recoveryInput(expected: String, input: RemoteTerminalInput, jobPIDs: [Int32], agent: AgentKind = .shell) throws -> TerminalDelivery {
         try input.validate()
         lock.lock(); defer { lock.unlock() }
         guard master >= 0, !closing, info.exitCode == nil else { return .missingTarget }
         guard Date().timeIntervalSince(lastUserInput) >= 0.8, Date() >= writerUntil, screen() == expected else { return .screenChanged }
         let group = tcgetpgrp(master)
         guard group > 0, jobPIDs.contains(group) else { return .agentMissing }
-        try writeBytes(Data(input.bytes.utf8)); return .sent
+        try writeBytes(Data(input.bytes(for: agent).utf8)); return .sent
     }
 }
 
@@ -399,9 +399,9 @@ public final class ManagedPTYManager: @unchecked Sendable {
         }, restart: { [self] target,expected,command in
             guard let terminal = owned(tty:target.tty), SessionExitRecovery.emptyShellPrompt(expected) else { return .missingTarget }
             return try terminal.recoveryInput(expected:expected,input:RemoteTerminalInput(kind:.submit,text:command),jobPIDs:target.jobPIDs)
-        }, input: { [self] target,expected,_,input in
+        }, input: { [self] target,expected,agent,input in
             guard let terminal = owned(tty: target.tty) else { return .missingTarget }
-            return try terminal.recoveryInput(expected: expected, input: input, jobPIDs: target.jobPIDs)
+            return try terminal.recoveryInput(expected: expected, input: input, jobPIDs: target.jobPIDs, agent: agent)
         })
     }
 }

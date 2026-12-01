@@ -178,7 +178,14 @@ function handleMessage(message: Record<string, any>): void {
       ? state.native.consume(message) : !!state.execution && !!state.mirror?.consumeInput(message));
     if (success) {
       const keys: Record<string, string> = { enter: '\r', escape: '\x1b', interrupt: '\x03', up: '\x1b[A', down: '\x1b[B', left: '\x1b[D', right: '\x1b[C', backspace: '\x7f', delete: '\x1b[3~', home: '\x1b[H', end: '\x1b[F', tab: '\t' };
-      state!.terminal.sendText(message.kind === 'choice' ? choiceInputBytes(message.text) : message.kind === 'submit' ? message.text + '\r' : ['text', 'characters'].includes(message.kind) ? message.text : keys[message.kind], false);
+      let bytes: string;
+      if (message.kind === 'submit') {
+        const body = message.agent === 'codex' ? '\x1b[200~' + message.text + '\x1b[201~' : message.text;
+        bytes = body + '\r';
+      } else if (message.kind === 'choice') { bytes = choiceInputBytes(message.text); }
+      else if (message.kind === 'characters' || message.kind === 'text') { bytes = message.text; }
+      else { bytes = keys[message.kind]; }
+      state!.terminal.sendText(bytes, false);
     }
     send('remoteInputResult', { actionID: message.id, success });
     return;

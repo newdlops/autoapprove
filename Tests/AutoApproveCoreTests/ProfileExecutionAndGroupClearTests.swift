@@ -80,7 +80,7 @@ extension ApprovalTests {
         try expectNil(try changing.keyboardTargetTTY());try expectEqual(reads,2)
     }
 
-    private nonisolated static func evaluateBackgroundScript(_ script:String,tty:String,raw:String,agent:AgentKind,conflict:Bool = false) throws -> String {
+    private nonisolated static func evaluateBackgroundScript(_ script:String,tty:String,raw:String,agent:AgentKind,conflict:Bool = false,expectedBody:String? = nil) throws -> String {
         func literal(_ value:Any) throws -> String {String(decoding:try JSONSerialization.data(withJSONObject:value,options:[.fragmentsAllowed]),as:UTF8.self)}
         let context=JSContext()!
         context.evaluateScript("""
@@ -94,6 +94,7 @@ extension ApprovalTests {
         let result=context.evaluateTerminalFixture(script)?.toString() ?? ""
         try expect(context.exception == nil,context.exception?.toString() ?? "Background script failed")
         try expectEqual(context.evaluateScript("writes.length")?.toInt32(),conflict ? 0:1)
+        if let expectedBody { try expectEqual(context.evaluateScript("writes[0]")?.toString(), expectedBody) }
         if !conflict,agent == .claude {try expectEqual(context.evaluateScript("writes[0]")?.toString(),"/clear")}
         for forbidden in ["activate","selectedTab=","selectedTab =", "System Events"] {try expectFalse(script.contains(forbidden))}
         return result
@@ -114,13 +115,14 @@ extension ApprovalTests {
                 try Self.evaluateBackgroundScript(script,tty:probe.tty,raw:raw,agent:agent,conflict:true)
             })
             try expectEqual(conflict,.screenChanged,"Disagreeing aliases must never select an arbitrary input target")
-            for command in agent == .codex ? ["/clear", "/status", "/pwd"] : ["/clear"] {
+            for command in agent == .codex ? ["/clear", "/status", "/pwd", "/mcp", "/custom argument"] : ["/clear", "/mcp"] {
                 let sent = try TerminalDeviceInput.deliverBackground(target: probe, screen: raw, agent: agent,
                     input: .init(kind: .submit, text: command), captureIdentity: { identities[$0]! }, run: { script in
                         let js = JSContext()!
                         js.setObject(raw, forKeyedSubscript: "raw" as NSString)
                         js.setObject(probe.tty, forKeyedSubscript: "tty" as NSString)
-                        js.setObject(command, forKeyedSubscript: "command" as NSString)
+                        let expectedBody = agent == .claude && command == "/clear" ? command : "\u{1b}[200~" + command + "\u{1b}[201~"
+                        js.setObject(expectedBody, forKeyedSubscript: "command" as NSString)
                         js.setObject(agent.rawValue, forKeyedSubscript: "agent" as NSString)
                         js.evaluateScript("""
                         const tab={tty:()=>tty,contents:()=>raw,processes:()=>[agent]};
@@ -138,6 +140,15 @@ extension ApprovalTests {
                         try expectEqual(js.evaluateScript("writes")?.toInt32(), 1)
                         try expectNil(js.exception)
                         return "sent"
+                    })
+                try expectEqual(sent, .sent)
+            }
+            if agent == .codex {
+                let text = "첫 줄 /경로\n둘째 줄"
+                let sent = try TerminalDeviceInput.deliverBackground(target: probe, screen: raw, agent: agent,
+                    input: .init(kind: .message, text: text), captureIdentity: { identities[$0]! }, run: { script in
+                        try Self.evaluateBackgroundScript(script, tty: probe.tty, raw: raw, agent: agent,
+                                                          expectedBody: "\u{1b}[200~" + text + "\u{1b}[201~")
                     })
                 try expectEqual(sent, .sent)
             }
