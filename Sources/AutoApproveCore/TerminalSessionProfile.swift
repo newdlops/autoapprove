@@ -196,8 +196,19 @@ public struct TerminalProfileStore: Sendable {
         try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)
             .filter {$0.lastPathComponent.hasSuffix(".autoapprove-profile.json")}
     }
-    @discardableResult public func save(_ profile: TerminalSessionProfile) throws -> TerminalSessionProfile {
-        try prepare(); let value=try profile.validated(),target=file(value.id)
+    @discardableResult public func save(_ profile: TerminalSessionProfile, expected: TerminalSessionProfile? = nil) throws -> TerminalSessionProfile {
+        try withWriteLock {
+            if let expected {
+                let current = try Self.decode(Self.read(file(profile.id)))
+                guard try Self.encode(current) == Self.encode(expected) else {
+                    throw AppError.message("편집 중 프로필이 갱신되었습니다. 최신 프로필을 다시 열어 변경사항을 적용해주세요.")
+                }
+            }
+            return try saveLocked(profile)
+        }
+    }
+    func saveLocked(_ profile: TerminalSessionProfile) throws -> TerminalSessionProfile {
+        let value=try profile.validated(),target=file(value.id)
         var info=stat()
         if lstat(target.path,&info)==0 {
             guard info.st_mode&S_IFMT == S_IFREG,info.st_uid == getuid() else {throw AppError.message("이 프로필 파일에 저장할 수 없습니다.")}

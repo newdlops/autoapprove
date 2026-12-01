@@ -128,6 +128,11 @@ private actor LaunchLog {
         controller.selectedID=profile.id;controller.selectedID=other.id;await controller.waitForRepositories()
         try check(controller.repositoryChoices==[plain],"Late repo results cannot replace a newer profile")
         try check(try TerminalProfileStore.read(store.file(profile.id))==before,"Filter/sort/restore do not rewrite saved profile content")
+        controller.selectAutosaveProfile(profile.id)
+        await controller.reload()
+        try check(controller.autosaveProfileID == profile.id && controller.selectedID == other.id, "The persisted autosave target is independent of the selected sidebar row")
+        controller.selectAutosaveProfile(nil)
+        try check(try store.autosaveProfileID() == nil, "Autosave can be disabled")
         var configured = other
         configured.entries[0].executionSettings = .init(model:"gpt-6.1-sol",reasoningEffort:"xhigh",serviceTier:"ultrafast")
         controller.edit(other); try await controller.save(configured)

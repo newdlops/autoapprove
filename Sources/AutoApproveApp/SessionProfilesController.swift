@@ -13,6 +13,7 @@ struct SessionProfileDraft: Identifiable {
     var name: String
     var candidates: [TerminalProfileCandidate]
     var groups:[TerminalProfileGroup]=[]
+    var baseline: TerminalSessionProfile?
     var capturesLiveSessions=false
 }
 
@@ -94,6 +95,13 @@ struct SessionProfileEntryFilter:Equatable {
 @MainActor final class SessionProfilesController: ObservableObject {
     let store: TerminalProfileStore
     @Published private(set) var profiles:[TerminalSessionProfile]=[]
+    @Published private(set) var autosaveProfileID: UUID?
+    var profileDirectory: String { store.directory.standardizedFileURL.path }
+
+    func selectAutosaveProfile(_ id: UUID?) {
+        do { try store.selectAutosaveProfile(id); autosaveProfileID = id }
+        catch { self.error = error.localizedDescription }
+    }
     @Published var selectedID:UUID? {didSet {if oldValue != selectedID {message=nil;results=[:];prepareEntries(reset:true)}}}
     @Published var entryFilter=SessionProfileEntryFilter()
     @Published var selectedEntries=Set<UUID>()
@@ -179,13 +187,20 @@ struct SessionProfileEntryFilter:Equatable {
             self.repositories=value;self.resolvingRepositories=false
         }
     }
+    private var pendingReload = false
     func reload() async {
-        guard !loading else {return};loading=true;defer {loading=false}
+        guard !loading else { pendingReload = true; return }
+        loading=true
+        defer {
+            loading=false
+            if pendingReload { pendingReload=false; Task { await self.reload() } }
+        }
         let store=store
         do {
             let listing=try await Task.detached(priority:.utility) {try store.list()}.value
             let previousID=selectedID,previousEntries=selected?.entries.map(\.id)
             profiles=listing.profiles
+            autosaveProfileID = try store.autosaveProfileID()
             if !profiles.contains(where:{$0.id == selectedID}) {selectedID=profiles.first?.id}
             if previousID==selectedID {prepareEntries(reset:previousEntries != selected?.entries.map(\.id))}
             await waitForRepositories()
@@ -199,7 +214,7 @@ struct SessionProfileEntryFilter:Equatable {
             let candidates=try await captureForSaving(readWindowLayout,previousEntries)
             guard !candidates.isEmpty else {throw AppError.message("실행 중인 에이전트 세션이 없습니다. 터미널에서 CLI를 연 뒤 다시 저장해주세요.")}
             var snapshot=SessionProfileDraft(profileID:replacing?.id ?? UUID(),name:replacing?.name ?? "",candidates:candidates,
-                groups:try captureGroups(candidates),capturesLiveSessions:true)
+                groups:try captureGroups(candidates),baseline:replacing,capturesLiveSessions:true)
             if !readWindowLayout && !previousEntries.isEmpty {
                 for index in snapshot.candidates.indices {
                     let entry = snapshot.candidates[index].entry
@@ -227,7 +242,7 @@ struct SessionProfileEntryFilter:Equatable {
     }
     func edit(_ profile:TerminalSessionProfile) {
         let candidates=profile.entries.map {TerminalProfileCandidate(id:$0.id.uuidString,entry:$0)}
-        do {draft = .init(profileID:profile.id,name:profile.name,candidates:candidates,groups:try profile.groups ?? captureGroups(candidates))}
+        do {draft = .init(profileID:profile.id,name:profile.name,candidates:candidates,groups:try profile.groups ?? captureGroups(candidates),baseline:profile)}
         catch {self.error=error.localizedDescription}
     }
     func save(_ profile:TerminalSessionProfile) async throws {
@@ -247,8 +262,8 @@ struct SessionProfileEntryFilter:Equatable {
             value.groups=TerminalProfileGroup.selecting(draft.groups,entries:value.entries)
         }
         value.schema=4
-        let saved=value
-        _ = try await Task.detached(priority:.utility) {try store.save(saved)}.value
+        let saved=value, baseline = draft?.profileID == profile.id ? draft?.baseline : nil
+        _ = try await Task.detached(priority:.utility) {try store.save(saved, expected: baseline)}.value
         let conversations=profile.entries.filter(\.resumesConversation).count
         selectedID=profile.id;draft=nil;message="‘\(profile.name)’ 저장 완료 · 대화 \(conversations)개 · 새 CLI \(profile.entries.count-conversations)개";error=nil
         await reload()
@@ -324,8 +339,8 @@ struct SessionProfileEntryFilter:Equatable {
         }
     }
     func trash(_ profile:TerminalSessionProfile) async {
-        guard !busy else {return};busy=true;defer {busy=false};let file=store.file(profile.id)
-        do {try await Task.detached(priority:.utility) {_ = try FileManager.default.trashItem(at:file,resultingItemURL:nil)}.value;error=nil;message="프로필을 휴지통으로 옮겼습니다.";await reload()}
+        guard !busy else {return};busy=true;defer {busy=false};let store = store
+        do {try await Task.detached(priority:.utility) {try store.trashProfile(profile.id)}.value;error=nil;message="프로필을 휴지통으로 옮겼습니다.";await reload()}
         catch {self.error=error.localizedDescription}
     }
     func reveal(_ profile:TerminalSessionProfile) {NSWorkspace.shared.activateFileViewerSelecting([store.file(profile.id)])}

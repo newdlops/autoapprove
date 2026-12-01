@@ -342,6 +342,54 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var groupBadgeSessionIDs: Set<String> = []
     private var groupBadgeRefreshedAt = Date.distantPast
     private var groupConversationStarts: [String: (id: String?, since: Date)] = [:]
+    private let profileAutosaveQueue = DispatchQueue(label: "AutoApprove.profile-autosave", qos: .utility)
+    private var profileClearOrigins: [String: (id: String, at: Date)] = [:]
+    private var profileClearReads: [String: Task<Void, Never>] = [:]
+    private var profileStore: TerminalProfileStore { TerminalProfileStore(directory: paths.directory.appendingPathComponent("session-profiles")) }
+
+    private func autosaveClearedConversation(_ live: SessionGroupLiveSession, previous: [String],
+                                            groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date()) {
+        let store = profileStore, read = profileExecutionSettingsReader
+        profileAutosaveQueue.async { [weak self] in
+            do { try store.autosaveAfterClear(live, previousIDs: previous, groupID: groupID, memberID: memberID, occurredAt: at, settings: read) }
+            catch {
+                let reason = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.log(AuditEvent(sessionID: live.id, summary: "초기화 후 세션 프로필 저장", outcome: reason, source: "세션 프로필"), session: live.session)
+                }
+            }
+        }
+    }
+
+    private func observeManualCodexClear(_ session: AgentSession) {
+        guard (try? profileStore.autosaveProfileID()) != nil,
+              let previous = groupStatusIdentities[session.id]?.conversationID ?? profileConversations[session.id]?.id.uuidString ??
+                groupConversationStarts[session.id]?.id ?? groupMCPIdentity(for: session, home: nil)?.conversationID?.uuidString ??
+                session.codexApprovalBinding?.threadID ?? questionThreadBySession[session.id],
+              UUID(uuidString: previous) != nil else { return }
+        let runtime = session.id, at = Date()
+        profileClearOrigins[runtime] = (previous, at)
+        profileClearReads[runtime]?.cancel()
+        // Most clears publish the new ID immediately. A delayed rollout can also
+        // be consumed by the next ordinary metadata observation after these reads.
+        profileClearReads[runtime] = Task { [weak self] in
+            defer { if self?.profileClearOrigins[runtime]?.at == at { self?.profileClearReads[runtime] = nil } }
+            for delay in [1, 3, 10] {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, self.profileClearOrigins[runtime]?.at == at, self.sessions[runtime]?.phase != .ended else { return }
+                _ = try? await self.readSessionGroupSessions(runtimeID: runtime, reconcile: false)
+            }
+        }
+    }
+
+    private func finishManualProfileClear(_ live: SessionGroupLiveSession) {
+        guard let origin = profileClearOrigins[live.id], !live.providerIdentityAmbiguous,
+              let next = live.conversationID.flatMap(UUID.init(uuidString:)), next != UUID(uuidString: origin.id) else { return }
+        autosaveClearedConversation(live, previous: [origin.id], at: origin.at)
+        profileClearOrigins.removeValue(forKey: live.id)
+        profileClearReads.removeValue(forKey: live.id)?.cancel()
+    }
+
     private struct GroupStatusScreen {
         var raw: String
         var observedAt: Date
@@ -1029,6 +1077,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         backgroundJobMonitor?.cancel(); backgroundJobMonitor = nil; jobSnapshots.removeAll(); jobExitObservers.removeAll()
         groupClearTask?.cancel(); groupClearTask = nil; groupClearChanges.notify()
         groupConnectionObservation = nil
+        profileClearReads.values.forEach { $0.cancel() }
+        profileClearReads.removeAll()
+        profileClearOrigins.removeAll()
+        profileAutosaveQueue.sync {} // Finish confirmed writes before application shutdown.
         groupConversationStarts.removeAll()
         groupReadScreens.removeAll()
         groupMCPIdentities.removeAll()
@@ -3326,6 +3378,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         } else if isCodex, groupStatusIdentities[runtime]?.contradictedRollout == nil || UUID(uuidString: groupStatusIdentities[runtime]?.conversationID ?? "") != uuid {
             groupStatusIdentities.removeValue(forKey: runtime)
         }
+        if !replacing, member.runtimeID == runtime, UUID(uuidString: member.conversationID) != uuid {
+            autosaveClearedConversation(.init(session: current, conversationID: id, providerHome: home),
+                                        previous: [member.conversationID], groupID: groupID, memberID: memberID)
+        }
         refreshSessionGroupBadges()
         return SessionGroupIdentityRefresh(conversationID: uuid.uuidString.lowercased(), mergedMemberID: conflicts.first?.id, changed: UUID(uuidString: member.conversationID) != uuid)
     }
@@ -3615,6 +3671,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             return result
         }.sorted { $0.session.displayedTerminalTitle.localizedStandardCompare($1.session.displayedTerminalTitle) == .orderedAscending }
+        if useStatusCache, !profileClearOrigins.isEmpty {
+            for row in observed where profileClearOrigins[row.id] != nil { finishManualProfileClear(row) }
+        }
         guard reconcile else { return observed }
         let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
         let available = saved.filter { !groupClearActive($0.id) }
@@ -3644,7 +3703,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
             refreshed[gi].members[mi].runtimeID=live.id
             refreshed[gi].members[mi].providerHome=live.providerHome ?? TerminalProfileGroup.normalizedHome(attachment.entry.providerHome,agent:attachment.entry.agent)
         }
-        if refreshed != saved { try groupStore.save(refreshed, expected: saved) }
+        if refreshed != saved {
+            try groupStore.save(refreshed, expected: saved)
+            for (oldGroup, group) in zip(saved, refreshed) where oldGroup != group {
+                for member in group.members {
+                    guard let old = oldGroup.members.first(where: { $0.id == member.id }),
+                          old.conversationID != member.conversationID, let runtime = member.runtimeID, old.runtimeID == runtime,
+                          let row = observed.first(where: { $0.id == runtime && $0.conversationID == member.conversationID }) else { continue }
+                    autosaveClearedConversation(row, previous: [old.conversationID], groupID: group.id, memberID: member.id)
+                }
+            }
+        }
         profileGroupAttachments=remaining
         return observed
     }
@@ -7517,6 +7586,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
         try saveGroupClearTarget(job.id, target)
+        autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
+                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID)
         lastQueueScan = .distantPast
         refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
     }
@@ -10594,6 +10665,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             advanceExitRecovery(id, records: records, byPID: &recoveryProcesses)
         }
         let groupCandidates = Set(sessions.values.lazy.filter { $0.phase != .ended }.map(\.id))
+        for key in profileClearOrigins.keys where !groupCandidates.contains(key) {
+            profileClearOrigins.removeValue(forKey: key); profileClearReads.removeValue(forKey: key)?.cancel()
+        }
         if groupCandidates != groupBadgeSessionIDs || Date().timeIntervalSince(groupBadgeRefreshedAt) >= 60 {
             groupBadgeSessionIDs = groupCandidates
             refreshSessionGroupBadges()
@@ -10613,6 +10687,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                               UUID(uuidString: member.conversationID) == uuid else { continue }
                         groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID,
                             home: target.providerHome, contradictedRollout: UUID(uuidString: target.beforeID))
+                        autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
+                                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID,
+                                                    at: target.issuedAt ?? job.createdAt)
                     }
                 }
                 if jobs.contains(where: { !$0.done }) { scheduleGroupClears() }
@@ -11425,6 +11502,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if sessions[key] == nil { restorePreferences(&session) }
         if let cwd = payload["cwd"] as? String, !cwd.isEmpty, session.cwd != cwd {
             session.cwd = cwd; session.gitBranch = nil
+        }
+        if event == "SessionStart", payload["source"] as? String == "clear", lineageVerified,
+           let before = session.providerID ?? groupConversationStarts[key]?.id, before != providerID,
+           (try? profileStore.autosaveProfileID()) != nil, let record = records.first(where: { $0.key == key }),
+           !isBackgroundGroupSession(session) {
+            let home = TerminalProfileExecutionSettingsReader.home(for: .claude, environment: ProcessEnvironment.read(record) ?? [:])
+            autosaveClearedConversation(.init(session: session, conversationID: providerID, providerHome: home), previous: [before])
         }
         session.providerID = providerID; session.lastActivity = Date()
         // A hook owns this session now; any queued screen approval is obsolete.
@@ -12394,17 +12478,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
             observeNewCodexChild(session)
         }
         let previousFrame = remoteObservedScreens[sessionID]
-        if session.agent == .codex,
-           profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
-           !screenContentsUnchanged, raw.contains(">_ OpenAI Codex (v"),
+        if session.agent == .codex, !screenContentsUnchanged,
+           profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil ||
+               groupConversationStarts[sessionID]?.id != nil || session.codexApprovalBinding != nil || questionThreadBySession[sessionID] != nil ||
+               groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
+           raw.prefix(1024).contains(">_ OpenAI Codex (v"),
            !ScreenTextEquality.identical(previousFrame?.raw, raw),
            CodexStatusIdentity.isWelcomeReset(raw) {
+            let enteredWelcome = previousFrame.map { frame in
+                !frame.raw.prefix(1024).contains(">_ OpenAI Codex (v") || !CodexStatusIdentity.isWelcomeReset(frame.raw)
+            } == true
+            if enteredWelcome { observeManualCodexClear(session) }
             profileConversationQueries.removeValue(forKey: sessionID)
             profileConversations.removeValue(forKey: sessionID)
             // On reconnect the very first frame can be the welcome screen left by the recorded clear.
             // Invalidate that receipt only on an observed transition into a new welcome screen.
-            if groupStatusIdentities[sessionID]?.contradictedRollout == nil ||
-                previousFrame.map({ !CodexStatusIdentity.isWelcomeReset($0.raw) }) == true {
+            if groupStatusIdentities[sessionID]?.contradictedRollout == nil || enteredWelcome {
                 groupStatusIdentities.removeValue(forKey: sessionID)
             }
             discardGroupMCPIdentities(for: sessionID)

@@ -25,6 +25,14 @@ struct SessionProfilesWindow: View {
                     Toggle("저장할 때 현재 창·탭 배치 읽기",isOn:$readWindowLayout)
                         .toggleStyle(.checkbox).padding(.horizontal,16).disabled(controller.busy)
                         .help("Terminal 탭을 차례로 선택해 창 묶음과 순서를 확인합니다. 기본 저장으로 갱신하면 일치하는 대화의 기존 배치를 사용합니다.")
+                    if !controller.profiles.isEmpty {
+                        Picker("초기화 후 자동저장", selection: Binding(get: { controller.autosaveProfileID }, set: controller.selectAutosaveProfile)) {
+                            Text("사용 안 함").tag(nil as UUID?)
+                            ForEach(controller.profiles) { profile in Text(profile.name).lineLimit(1).tag(Optional(profile.id)) }
+                        }
+                        .padding(.horizontal,16).disabled(controller.busy || controller.loading)
+                        .help("대화 초기화 후 새 세션 ID를 확인하면 선택한 프로필의 해당 세션을 갱신합니다.")
+                    }
                     if controller.profiles.isEmpty {
                         VStack(alignment:.leading,spacing:8) {
                             Text(controller.loading ? "프로필을 불러오고 있습니다…":"저장한 프로필이 없습니다").font(.headline)
@@ -83,6 +91,9 @@ struct SessionProfilesWindow: View {
             }
         }
         .task {await controller.reload()}
+        .onReceive(NotificationCenter.default.publisher(for: TerminalProfileStore.didAutosave).receive(on: RunLoop.main)) { update in
+            if update.object as? String == controller.profileDirectory { Task { await controller.reload() } }
+        }
         .sheet(item:$controller.draft) {draft in
             SessionProfileEditor(draft:draft,resolve:{try await controller.resolveConversation(draftID:draft.id,rowID:$0)},save:controller.save,cancel:{controller.draft=nil})
         }

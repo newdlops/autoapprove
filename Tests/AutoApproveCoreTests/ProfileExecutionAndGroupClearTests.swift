@@ -4,6 +4,16 @@ import JavaScriptCore
 import TerminalInputSupport
 import AutoApproveCore
 
+private func awaitProfileIDs(_ store: TerminalProfileStore, _ profile: UUID, _ ids: [String]) async throws -> TerminalSessionProfile {
+    let end = Date().addingTimeInterval(5)
+    while true {
+        let saved = try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(profile)))
+        if saved.entries.map(\.conversationID) == ids { return saved }
+        guard Date() < end else { throw AppError.message("Timed out waiting for the profile to follow the cleared session") }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+}
+
 private final class GroupClearFixture: @unchecked Sendable {
     private let lock = NSLock()
     var records: [ProcessRecord]
@@ -425,6 +435,17 @@ extension ApprovalTests {
             let members = sessions.map { session in live.first { $0.id == session.id }!.member }
             let group = SessionGroup(name: "clear fixture", members: Array(members.prefix(2)), leaderMemberID: members[0].id)
             let store = SessionGroupStore(directory: directory); try store.save([group])
+            let profiles = TerminalProfileStore(directory: directory.appendingPathComponent("session-profiles"))
+            let candidates = members.map { member in
+                TerminalProfileCandidate(id: member.runtimeID!, entry: .init(title: member.title, agent: member.agent.rawValue,
+                    cwd: member.cwd, conversationID: member.conversationID, providerHome: member.providerHome, host: .iterm,
+                    executionSettings: .init(reasoningEffort: "high")))
+            }
+            let initial = try profiles.save(.init(name: "Selected", entries: candidates.map(\.entry),
+                groups: TerminalProfileGroup.capture([group], candidates: candidates)))
+            let other = try profiles.save(.init(name: "Other", entries: initial.entries))
+            let otherData = try TerminalProfileStore.read(profiles.file(other.id))
+            try profiles.selectAutosaveProfile(initial.id)
             let box = try SessionGroupMailbox(directory: directory)
             _ = try box.enqueue(groupID: group.id, senderID: members[1].id, recipientID: members[0].id, kind: .message, text: "retained")
             var request = UUID().uuidString
@@ -471,8 +492,46 @@ extension ApprovalTests {
             try expectEqual(saved.leaderMemberID, group.leaderMemberID); try expectEqual(saved.members.map(\.id), group.members.map(\.id))
             for index in 0..<2 { try expectEqual(saved.members[index].conversationID.lowercased(), fixture.id(index)) }
             try expectEqual(try box.pendingCount, 1); try expectEqual(try box.list(groupID: group.id, memberID: members[0].id)[0].text, "retained")
+            let updated = try await awaitProfileIDs(profiles, initial.id, (0..<3).map(fixture.id))
+            try expectEqual(updated.entries.map(\.conversationID), (0..<3).map(fixture.id))
+            try expectEqual(updated.groups?.first?.group.members.map(\.conversationID), Array(updated.entries.prefix(2)).map(\.conversationID))
+            try expectEqual(updated.entries.map(\.executionSettings), initial.entries.map(\.executionSettings))
+            try expectEqual(try TerminalProfileStore.read(profiles.file(other.id)), otherData)
+            try expectThrows(try profiles.save(initial, expected: initial))
             try expect(engine.networkIsolated)
         }
+    }
+
+    @MainActor func testManualCodexClearAutosavesOnceIdentityArrives() async throws {
+        let fixture = GroupClearFixture(leader: .codex)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("autosave-codex-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = fixture.records[0]
+        let current = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+            tty: "/dev/" + record.tty, cwd: "/project", terminal: .terminal)
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { fixture.records },
+            codexGroupReader: { _ in .init(threadID: fixture.id(0), database: "/fixture/home/state_5.sqlite") },
+            profileExecutionSettingsReader: { _ in .init(model: "new-model", reasoningEffort: "low", serviceTier: "priority") },
+            isolateByDefault: true)
+        defer { engine.stop() }
+        engine.updateDiscovery([current], records: fixture.records)
+        let original = try await engine.sessionGroupSessions().first { $0.id == current.id }!
+        let store = TerminalProfileStore(directory: directory.appendingPathComponent("session-profiles"))
+        let entry = TerminalProfileEntry(title: "Original", agent: "codex", cwd: current.cwd, conversationID: original.conversationID!,
+            providerHome: original.providerHome, terminalTab: .init(window: UUID(), windowOrder: 0, tabOrder: 3),
+            executionSettings: .init(model: "old-model", reasoningEffort: "xhigh"))
+        let profile = try store.save(.init(name: "Autosave", entries: [entry]))
+        try store.selectAutosaveProfile(profile.id)
+        engine.receiveScreen(sessionID: current.id, raw: "• Previous task completed\n› \n ? for shortcuts", generation: "previous")
+        engine.receiveScreen(sessionID: current.id, raw: ">_ OpenAI Codex (v0.172.0)\n /project\n› \n ? for shortcuts", generation: "reset")
+        let before = try TerminalProfileStore.read(store.file(profile.id))
+        _ = try await engine.sessionGroupSessions()
+        try expectEqual(try TerminalProfileStore.read(store.file(profile.id)), before)
+        fixture.resetIdentity(0)
+        let saved = try await awaitProfileIDs(store, profile.id, [fixture.id(0)])
+        try expectEqual(saved.entries[0].terminalTab, entry.terminalTab)
+        try expectEqual(saved.entries[0].executionSettings, .init(model: "new-model", reasoningEffort: "xhigh", serviceTier: "priority"))
+        try expectEqual(fixture.counts(), [0,0,0])
     }
 
     @MainActor func testManualClaudeClearPreservesGroupAuthority() async throws {
@@ -498,6 +557,10 @@ extension ApprovalTests {
         let group = SessionGroup(name: "manual clear", members: Array(members.prefix(2)), leaderMemberID: members[0].id)
         let store = SessionGroupStore(directory: directory)
         try store.save([group])
+        let profiles = TerminalProfileStore(directory: directory.appendingPathComponent("session-profiles"))
+        let profile = try profiles.save(.init(name: "Manual", entries: [.init(title: "Claude", agent: "claude", cwd: members[0].cwd,
+            conversationID: members[0].conversationID, providerHome: members[0].providerHome, host: .iterm)]))
+        try profiles.selectAutosaveProfile(profile.id)
         fixture.resetIdentity(0)
         let status = try await engine.mcpAction(["owner": UUID().uuidString, "tool": "get_group_status", "sessionID": sessions[0].id])
         let groups = status["groups"] as? [JSONObject]
@@ -508,6 +571,7 @@ extension ApprovalTests {
         try expectEqual(saved.leaderMemberIDs, group.leaderMemberIDs)
         try expectEqual(saved.parentID(of: members[1].id), members[0].id)
         try expectEqual(saved.members[0].conversationID, fixture.id(0))
+        _ = try await awaitProfileIDs(profiles, profile.id, [fixture.id(0)])
         try expectEqual(fixture.counts(), [0,0,0], "Observation sends no /clear")
     }
 
