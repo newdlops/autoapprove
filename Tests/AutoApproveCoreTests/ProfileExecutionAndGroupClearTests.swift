@@ -126,6 +126,33 @@ extension ApprovalTests {
                 try Self.evaluateBackgroundScript(script,tty:probe.tty,raw:raw,agent:agent,conflict:true)
             })
             try expectEqual(conflict,.screenChanged,"Disagreeing aliases must never select an arbitrary input target")
+            for command in agent == .codex ? ["/clear", "/status"] : ["/clear"] {
+                let sent = try TerminalDeviceInput.deliverBackground(target: probe, screen: raw, agent: agent,
+                    input: .init(kind: .submit, text: command), captureIdentity: { identities[$0]! }, run: { script in
+                        let js = JSContext()!
+                        js.setObject(raw, forKeyedSubscript: "raw" as NSString)
+                        js.setObject(probe.tty, forKeyedSubscript: "tty" as NSString)
+                        js.setObject(command, forKeyedSubscript: "command" as NSString)
+                        js.setObject(agent.rawValue, forKeyedSubscript: "agent" as NSString)
+                        js.evaluateScript("""
+                        const tab={tty:()=>tty,contents:()=>raw,processes:()=>[agent]};
+                        let active='/dev/unrelated', writes=0;
+                        const windows=()=>[{tabs:()=>[tab]}];
+                        windows[0]={selectedTab:()=>({tty:()=>active})};
+                        const ObjC={import:()=>{}}, $={CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
+                        function Application(){return {running:()=>true,frontmost:()=>true,windows,doScript:(text,options)=>{
+                            if(text!==command || options.in!==tab)throw Error('wrong command or tab'); writes++;
+                        }};}
+                        """)
+                        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+                        js.evaluateScript("active=tty")
+                        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "focusHeld")
+                        try expectEqual(js.evaluateScript("writes")?.toInt32(), 1)
+                        try expectNil(js.exception)
+                        return "sent"
+                    })
+                try expectEqual(sent, .sent)
+            }
             if agent == .claude {
                 let unrelated=try TerminalDeviceInput.deliverBackground(target:probe,screen:raw,agent:agent,input:.init(kind:.submit,text:"unrelated command"),captureIdentity:{identities[$0]!},run:{_ in throw AppError.message("Only fixed /clear may use this Claude path")})
                 try expectEqual(unrelated,.agentMissing)
@@ -570,7 +597,10 @@ extension ApprovalTests {
         }
         try AuditStore(path: paths.database).set("sessionGroupClearOperations", String(decoding: persisted, as: UTF8.self))
         let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) }) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
-        let engine = try ApprovalEngine(paths: paths, claudeRegistryReader: { records in records.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") } }, processReader: { fixture.records }, screenAdapters: [.iterm: adapter], codexGroupReader: { _ in .init(threadID: fixture.id(1), database: "/fixture/home/thread_history_1.sqlite") }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        let engine = try ApprovalEngine(paths: paths, claudeRegistryReader: { records in records.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") } }, processReader: { fixture.records }, screenAdapters: [.iterm: adapter], codexGroupReader: { record in
+            guard record.agent == .codex, let index = fixture.records.firstIndex(where: { $0.key == record.key }) else { return nil }
+            return .init(threadID: fixture.id(index), database: "/fixture/home/thread_history_1.sqlite")
+        }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
         defer { engine.stop() }; engine.groupClearInterval = 0.05
         await engine.connectScreenHost(.iterm)
         try engine.start(poll: false)
@@ -595,6 +625,26 @@ extension ApprovalTests {
         }
         let queries = fixture.queries(); try await Task.sleep(for:.milliseconds(250))
         try expectEqual(fixture.queries(), queries, "A finished or uncertain reset must not accumulate status scripts")
+        if !didClear {
+            let request = UUID().uuidString
+            let fields: JSONObject = ["owner": UUID().uuidString, "groupID": group.id.uuidString,
+                                      "memberID": members[1].id.uuidString, "sessionID": sessions[0].id, "requestID": request]
+            func call(_ tool: String) async throws -> JSONObject {
+                try await clearFixtureAction(engine, fields.merging(["tool": tool, "task": "Read the handoff file"]) { _, new in new })
+            }
+            do { _ = try await call("assign_group_task"); throw AppError.message("Assignment overtook an unconfirmed clear") }
+            catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["nextTool"], "clear_group_member", error.message) }
+            let retry = try await call("clear_group_member")
+            try expectEqual((retry["members"] as? [JSONObject])?.first?["phase"] as? String, "issued")
+            fixture.resetIdentity(1)
+            for _ in 0..<100 {
+                result = try await call("get_group_clear_status")
+                if result["done"] as? Bool == true { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try expectEqual(result["status"] as? String, "completed")
+            try expectEqual(fixture.counts(), [0,0,0], "A new request can verify a delayed identity change without another clear")
+        }
         }
     }
 }

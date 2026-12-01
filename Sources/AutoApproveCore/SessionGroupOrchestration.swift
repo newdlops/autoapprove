@@ -183,6 +183,24 @@ public struct SessionGroupOrchestration: Codable, Equatable {
             assignments[index] = old
         }
     }
+    /// Move only unsent reservations pinned to the conversation this clear actually replaced.
+    mutating func rebindQueuedAfterClear(groupID: UUID, memberID: UUID, runtime: String, previous: String, current: String) {
+        guard var items = queue, let old = UUID(uuidString: previous) else { return }
+        for index in items.indices where items[index].assignment.groupID == groupID {
+            let assignment = items[index].assignment
+            if assignment.workerMemberID == memberID, assignment.workerSessionID == runtime,
+               assignment.workerConversationID.flatMap(UUID.init(uuidString:)) == old {
+                items[index].assignment.workerConversationID = current
+                items[index].hold = nil
+            }
+            if assignment.parentMemberID == memberID, assignment.parentSessionID == runtime,
+               UUID(uuidString: items[index].parentConversation) == old {
+                items[index].parentConversation = current
+            }
+        }
+        queue = items
+    }
+
     public mutating func supersede(groupID: UUID, workerMemberID: UUID) {
         for index in assignments.indices where assignments[index].groupID == groupID && assignments[index].workerMemberID == workerMemberID && assignments[index].status == .working {
             assignments[index].status = .superseded
@@ -352,7 +370,7 @@ public struct SessionGroupOrchestration: Codable, Equatable {
 
     /// Added by the user's AutoApprove hook to reports and requests delivered to the assigning session.
     package static func deliveryContext(group: String, kind: SessionGroupMessage.Kind, permission: Bool) -> String {
-        if kind == .report { return "AutoApprove 그룹 '\(oneLine(group))'의 작업 완료 보고입니다." }
+        if kind == .report { return "AutoApprove 그룹 '\(oneLine(group))'의 작업 완료 보고입니다. 다음 과제를 맡기기 전에 인계 파일을 확인하고 clear_group_member의 완료를 확인하세요." }
         if permission { return parentDelegation(group: group) }
         return "AutoApprove 그룹 '\(oneLine(group))'의 작업자 질문입니다. 현재 선택지를 확인하고 answer_group_question으로 답하세요."
     }
@@ -390,7 +408,7 @@ public struct SessionGroupOrchestration: Codable, Equatable {
                 ? (questions.contains { $0.question?.isPermission == false } ? "질문과 승인 요청은" : "승인 요청은") : "질문은"
             guide.append("\(kinds) answer_group_question에 구성원 ID, questionID와 선택지 번호(choice)를 지정해 답하세요.")
         }
-        if !items.isEmpty { guide.append("다음 작업이 정해졌으면 assign_group_task로 지시하세요.") }
+        if !items.isEmpty { guide.append("같은 구성원에게 다음 과제를 맡기기 전에 보고의 인계 파일을 확인하고 clear_group_member를 실행하세요. get_group_clear_status에서 완료를 확인한 뒤 인계 경로를 넣어 assign_group_task로 배정하세요.") }
         return (parts + guide).joined(separator: " ")
     }
 }

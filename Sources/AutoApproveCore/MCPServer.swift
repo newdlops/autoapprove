@@ -22,7 +22,7 @@ public enum MCPToolProfile: String {
             parts.append("같은 Mac의 그룹 도구로 통신하세요. Codex 서브에이전트는 get_session_groups를 인자 없이 호출하고 conversationID를 생략하세요. 메시지는 원래 구성원 명의로 전달됩니다. 다른 스레드·전송 경로로 우회하지 마세요. 필수 대기는 wait_group_dependencies 또는 ask_group_question(blocksProgress=true), 자유 질문 회신은 reply_group_question(inReplyTo: 원래 messageID)입니다. 터미널 본문은 그대로 사용하고 참조만 받으면 get_group_messages로 원문을 읽으세요. 상태 점검은 get_group_status(view: overview), 장문 발신은 includeReceiptText=false를 쓰세요. 배정·재개에 연결된 최종 응답은 자동 보고됩니다. 그룹장은 권한 요청을 category=permissionRequest로 구분하고 priority=urgent부터 처리하세요. 첫 줄에 결과와 남은 문제를 적으세요.")
         }
         if self == .all || self == .orchestrator {
-            parts.append("그룹장의 서브에이전트도 assign_group_task로 직속 작업을 배정할 수 있습니다. 승인 응답·세션 초기화는 본인이 처리하세요. 현재 선택지·위임된 승인만 answer_group_question으로 처리하세요. ask_user 뒤 get_user_answers에서 명시적 응답을 확인하세요.")
+            parts.append("그룹장의 서브에이전트도 assign_group_task로 직속 작업을 배정할 수 있습니다. 그룹장 본인은 다음 과제 전에 보고에서 결과·도구 파일 경로를 확인하고 clear_group_member를 호출하세요. get_group_clear_status가 running이면 기다리고, 실패하면 원인을 확인한 뒤 새 requestID로 재요청하세요. 완료 후 인계 경로와 함께 배정하세요. 승인 응답은 본인이 처리하세요. 현재 선택지·위임된 승인만 answer_group_question으로 처리하세요. ask_user 뒤 get_user_answers에서 명시적 응답을 확인하세요.")
         }
         if self != .orchestrator { parts.append("desktop_ 도구로 사용자 포커스·마우스를 유지하며 백그라운드에서 조작하세요.") }
         if self == .all { parts.append("사용자가 원할 때만 화면 공유를 시작하고 시험 뒤 종료하세요.") }
@@ -75,7 +75,7 @@ public enum AutoApproveMCPServer {
                  ["groupID": string, "taskID": string, "summary": string, "conversationID": string], ["groupID","taskID","summary"]),
             tool("get_group_status", "승인 대기 중인 구성원의 approvalRouting에서 위임 상태와 원본 확인 사유를 확인하세요. waitingOnBackground는 입력창이 비고 셸을 기다리는 상태입니다. view=overview는 구성원별 한 행(입력창·작업·대기 수·컨텍스트)만 반환합니다. 상세 작업·보고·대기도 조회할 수 있습니다. 상태 점검은 mailboxView=summary(방향별 3건), 생략·full은 원문 20건입니다. 미리보기로 ACK하지 마세요. 구성원 수신함은 get_group_messages(mailboxMemberID), 전달 순서는 deliveryOrder=true, 일반 메시지 정리는 manage_group_inbox입니다. 대기 그래프는 includeWaitGraph=true입니다. compact 보고의 생략된 본문은 같은 구성원의 같은 작업 ID에서 읽으세요.",
                  ["view": ["type": "string", "enum": ["overview", "full"]], "conversationID": string, "includeWaitGraph": bool, "mailboxView": ["type": "string", "enum": ["full", "summary"]], "reportView": ["type": "string", "enum": ["full", "compact"], "default": "full"]]),
-            tool("assign_group_task", "canAssign=true인 대기 중인 직속 작업자에게 지시를 입력하고 자동 승인을 켭니다. 수행할 지시만 적으세요. /, !, #, $, &로 시작할 수 없습니다. 연결된 응답은 자동 보고됩니다. afterTaskID와 requestID를 함께 지정하면 선행 작업 완료 후 순서대로 배정됩니다.",
+            tool("assign_group_task", "canAssign=true인 대기 중인 직속 작업자에게 지시를 입력하고 자동 승인을 켭니다. 수행할 지시만 적으세요. /, !, #, $, &로 시작할 수 없습니다. 결과 보고와 세션 초기화가 끝나야 같은 구성원에게 새 과제를 전달합니다. afterTaskID와 requestID를 함께 지정하면 선행 작업 완료 후 순서대로 배정됩니다.",
                  ["permissionPriority":["type":"string","enum":["normal","urgent"],"default":"urgent"], "groupID": string, "memberID": string, "workScope": string, "afterTaskID": string, "requestID": string, "allowScopeConflict": bool, "task": ["type": "string", "minLength": 1, "maxLength": SessionGroupOrchestration.maximumTaskLength], "conversationID": string],
                  ["groupID", "memberID", "task"]),
             tool("assign_group_tasks", "구성원별 배정 결과와 오류를 돌려줍니다. 공통 task 또는 항목별 task를 사용하세요. 항목별 requestID를 재사용하고 전달 불명은 먼저 화면을 확인하세요.",
@@ -106,7 +106,7 @@ public enum AutoApproveMCPServer {
                  ["groupID", "memberID", "choice"]),
             tool("clear_session_group", "그룹 전체(자신은 마지막)를 /clear하고 대화 ID를 갱신합니다. 그룹장이 있으면 그룹장만 가능합니다. 같은 요청은 같은 requestID로 재시도하세요. 접수 뒤 현재 응답을 끝내고 get_group_clear_status에서 완료를 확인하세요.",
                  ["groupID": string, "requestID": string, "conversationID": string], ["groupID", "requestID"], destructive:true),
-            tool("clear_group_member", "지정한 구성원만 /clear하고 ID를 갱신합니다. 그룹장이 있으면 그룹장만 가능합니다. 다른 구성원은 별도로 접수하며, 진행 중인 같은 대상은 기존 초기화에 연결합니다. 재시도에는 같은 requestID를 쓰세요. 자신이면 현재 응답을 끝내고 get_group_clear_status로 완료를 확인하세요.",
+            tool("clear_group_member", "지정한 구성원만 /clear하고 ID를 갱신합니다. 그룹장이 있으면 그룹장만 가능합니다. 다른 구성원은 별도로 접수하며, 진행 중인 같은 대상은 기존 초기화에 연결합니다. 진행 중인 작업의 결과 보고 후 다음 과제보다 먼저 초기화합니다. 접수 확인에는 같은 requestID를 쓰세요. 실패 뒤 새 시도에는 새 requestID가 필요합니다. 자신이면 현재 응답을 끝내고 get_group_clear_status로 완료를 확인하세요.",
                  ["groupID": string, "memberID": string, "requestID": string, "conversationID": string], ["groupID", "memberID", "requestID"], destructive:true),
             tool("get_group_topology", "그룹장이 자신의 groupID로 관리 가능한 산하 그룹과 구성원의 상위 연결을 조회합니다. targetGroupID를 지정하면 그 그룹만 조회합니다.",
                  ["groupID":string, "targetGroupID":string, "conversationID":string], ["groupID"], readOnly:true),

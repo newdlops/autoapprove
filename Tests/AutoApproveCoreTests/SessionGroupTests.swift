@@ -24,6 +24,14 @@ private final class GroupTerminalWriter: @unchecked Sendable {
     private var output: [(tty: String, bytes: String)] = []
     private var rejections = 0
     private var screens: [String: String] = [:]
+    private var conversations: [String: String] = [:]
+    func conversation(_ tty: String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        if let id = conversations[tty] { return id }
+        let id = UUID().uuidString.lowercased()
+        conversations[tty] = id
+        return id
+    }
     var writes: [String] { lock.lock(); defer { lock.unlock() }; return output.map(\.bytes) }
     func writes(to tty: String) -> [String] { lock.lock(); defer { lock.unlock() }; return output.filter { $0.tty == tty }.map(\.bytes) }
     func screen(_ tty: String) -> String { lock.lock(); defer { lock.unlock() }; return screens[tty] ?? "검사 원본\n› " }
@@ -33,6 +41,7 @@ private final class GroupTerminalWriter: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if rejections > 0 { rejections -= 1; return .screenChanged }
         if input.kind == .eraseLine { screens[target.tty] = "────────\n❯ \n────────\n? for shortcuts" }
+        if input.text == "/clear" { conversations[target.tty] = UUID().uuidString.lowercased() }
         output.append((target.tty, input.bytes)); return .sent
     }
 }
@@ -961,14 +970,14 @@ extension ApprovalTests {
         """)
         var sessions = records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid, started: $0.started, tty: "/dev/" + $0.tty, cwd: "/tmp/group-fixture", terminal: .iterm) }
         for index in sessions.indices { sessions[index].phase = .idle }
-        let ids = [records[0].pid: UUID().uuidString, records[1].pid: UUID().uuidString, records[2].pid: UUID().uuidString]
-        let registry: @Sendable ([ProcessRecord]) -> [ClaudeSessionRegistration] = { records in
-            records.compactMap { record in ids[record.pid].map { .init(processID: record.key, kind: "interactive", activity: .init(providerID: $0, status: "idle", changedAt: Date())) } }
-        }
         let writer = GroupTerminalWriter()
+        let registry: @Sendable ([ProcessRecord]) -> [ClaudeSessionRegistration] = { records in
+            records.map { record in .init(processID: record.key, kind: "interactive",
+                activity: .init(providerID: writer.conversation("/dev/" + record.tty), status: "idle", changedAt: Date())) }
+        }
         let adapter = ScreenHostAdapter(screens: { targets in TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: writer.screen($0.tty)) }) },
             approve: { _, _, _ in .missingTarget }, reveal: { _ in nil }, input: { target, _, _, input in writer.send(target, input) })
-        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), claudeRegistryReader: registry, processReader: { records }, screenAdapters: [.iterm: adapter])
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), claudeRegistryReader: registry, processReader: { records }, screenAdapters: [.iterm: adapter], nativeKeyboardActivity: .inactive)
         defer { engine.stop() }
         engine.updateDiscovery(sessions, records: records); await engine.connectScreenHost(.iterm)
         let observed = try await engine.sessionGroupSessions()
@@ -978,6 +987,24 @@ extension ApprovalTests {
         let other = try unwrapGroup(observed.first { $0.id == records[2].key }).member
         let group = SessionGroup(name: "자동 승인", members: [leaderMember, workerMember, other], leaderMemberID: leaderMember.id)
         try SessionGroupStore(directory: directory).save([group])
+        engine.groupClearInterval = 0.05
+        let empty = "────────\n❯ \n────────\n? for shortcuts"
+        func memberAction(_ tool: String, _ fields: JSONObject = [:], caller: String? = nil) async throws -> JSONObject {
+            let request: JSONObject = ["owner": UUID().uuidString, "tool": tool, "sessionID": caller ?? leader.id,
+                                       "groupID": group.id.uuidString, "memberID": workerMember.id.uuidString]
+            return try await engine.mcpAction(request.merging(fields) { _, new in new })
+        }
+        func finish(_ task: String) async throws {
+            _ = try await memberAction("complete_group_task", ["taskID": task, "summary": "인계 파일 fixture.txt"], caller: worker.id)
+        }
+        func clearAndWait(_ request: String = UUID().uuidString) async throws {
+            writer.show(empty, on: worker.session.tty)
+            let fields: JSONObject = ["requestID": request]
+            _ = try await memberAction("clear_group_member", fields)
+            try expect(try await waitForGroup(12) {
+                (try? await memberAction("get_group_clear_status", fields)["status"] as? String) == "completed"
+            })
+        }
         func automatic() -> Bool? { engine.snapshot.sessions.first { $0.id == worker.id }?.automatic }
         try expectEqual(automatic(), false)
         func assign(_ task: String) async throws -> JSONObject {
@@ -997,13 +1024,17 @@ extension ApprovalTests {
         try expectEqual(result["automaticApproval"] as? String, "enabled")
         try expectEqual(automatic(), true, "A group worker must not stop at a permission prompt")
         try expect((result["message"] as? String)?.contains("자동 승인을 켰습니다") == true)
-        try expectEqual(writer.writes.count, 1)
-        try expect(writer.writes[0].contains("빌드를 확인하세요"))
+        try expectEqual(writer.writes(to: worker.session.tty).count, 1)
+        try expect(writer.writes(to: worker.session.tty)[0].contains("빌드를 확인하세요"))
         writer.reject(10)
         do { _ = try await assign("실패해도 기존 배정을 유지하세요"); throw AppError.message("Rejected assignment succeeded") }
         catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["delivery"], "not_started") }
         try expectEqual(try engine.sessionGroupAssignments().first?.status, .working)
         writer.reject(0)
+        try await finish(try unwrapGroup(result["taskID"] as? String))
+        do { _ = try await assign("이전 대화에 배정"); throw AppError.message("A completed worker accepted work before clear") }
+        catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["nextTool"], "clear_group_member") }
+        try await clearAndWait()
         let again = try await assign("다시 확인하세요")
         try expectEqual(again["automaticApproval"] as? String, "already")
         engine.refreshSessionGroupBadges()
@@ -1013,6 +1044,8 @@ extension ApprovalTests {
         try expectEqual(badge(worker.id)?.role, .member); try expectEqual(badge(worker.id)?.task, .working)
         try expectEqual(badge(worker.id)?.parentTitle, leaderMember.title)
 
+        try await finish(try unwrapGroup(again["taskID"] as? String))
+        try await clearAndWait()
         let batchID = UUID().uuidString
         let batch: JSONObject = ["owner": UUID().uuidString, "tool": "assign_group_tasks", "sessionID": leader.id,
             "groupID": group.id.uuidString, "task": "다시 리뷰하세요", "assignments": [
@@ -1028,21 +1061,21 @@ extension ApprovalTests {
         let interrupt: JSONObject = ["owner": UUID().uuidString, "tool": "interrupt_group_task", "sessionID": leader.id,
             "groupID": group.id.uuidString, "memberID": workerMember.id.uuidString, "taskID": batchID]
         writer.show("Compiling packages…\n❯ \nEsc to interrupt", on: worker.session.tty)
-        let before = writer.writes.count
+        let before = writer.writes(to: worker.session.tty).count
         for invalid: JSONObject in [["taskID": UUID().uuidString], ["sessionID": worker.id]] {
             do {
                 _ = try await engine.mcpAction(interrupt.merging(invalid) { _, new in new })
                 throw AppError.message("An unrelated task or caller sent an interrupt")
             } catch is RemoteHTTPError { }
         }
-        try expectEqual(writer.writes.count, before)
+        try expectEqual(writer.writes(to: worker.session.tty).count, before)
         let stopped = try await engine.mcpAction(interrupt)
         try expectEqual(stopped["escapeSent"] as? Bool, true)
         try expect((stopped["checkpoint"] as? String)?.contains("Compiling") == true)
-        try expectEqual(writer.writes.last, "\u{1b}")
+        try expectEqual(writer.writes(to: worker.session.tty).last, "\u{1b}")
         let retry = try await engine.mcpAction(interrupt)
         try expectEqual(retry["alreadyRequested"] as? Bool, true)
-        try expectEqual(writer.writes.count, before + 1)
+        try expectEqual(writer.writes(to: worker.session.tty).count, before + 1)
         func action(_ tool: String, _ fields: JSONObject = [:]) async throws -> JSONObject {
             var request = interrupt.merging(fields) { _, new in new }
             request["tool"] = tool
@@ -1052,15 +1085,14 @@ extension ApprovalTests {
         let replacement: JSONObject = ["requestID":waitingID, "task":"새 설계를 검토하세요"]
         let waiting = try await action("replace_group_task", replacement)
         try expectEqual(waiting["stage"] as? String, "awaitingStop")
-        try expectEqual(writer.writes.count, before + 1)
-        let empty = "────────\n❯ \n────────\n? for shortcuts"
+        try expectEqual(writer.writes(to: worker.session.tty).count, before + 1)
         writer.show(empty, on:worker.session.tty)
         let changed = try await action("replace_group_task", replacement)
         try expectEqual(changed["taskID"] as? String, waitingID)
-        let sent = writer.writes.count
+        let sent = writer.writes(to: worker.session.tty).count
         let replay = try await action("replace_group_task", replacement)
         try expectEqual(replay["alreadyRecorded"] as? Bool, true)
-        try expectEqual(writer.writes.count, sent)
+        try expectEqual(writer.writes(to: worker.session.tty).count, sent)
         let box = try SessionGroupMailbox(directory:directory)
         let message = try box.enqueue(groupID:group.id,senderID:leaderMember.id,recipientID:workerMember.id,kind:.message,text:"상태 확인")
         let details: JSONObject = ["messageID":message.id.uuidString]
@@ -1068,14 +1100,14 @@ extension ApprovalTests {
         try box.noteAttempt(message.id,result:"direct_unknown",retryAt:Date.distantFuture)
         try expectEqual(try await action("explain_group_delivery",details)["stage"] as? String,"submissionUnknown")
         let prompt = message.terminalPrompt(senderTitle:"leader",recipientAgent:.claude)
-        try box.recordSubmission(message.id,conversation:workerMember.conversationID,prompt:prompt)
+        try box.recordSubmission(message.id,conversation:writer.conversation(worker.session.tty),prompt:prompt)
         writer.show("────────\n❯ " + prompt + "\n────────\n? for shortcuts",on:worker.session.tty)
         try expectEqual(try await action("explain_group_delivery",details)["stage"] as? String,"draftVisible")
         try expectEqual(try await action("retry_group_submission",details)["stage"] as? String,"enterSent")
-        let enterCount = writer.writes.count
+        let enterCount = writer.writes(to: worker.session.tty).count
         do { _ = try await action("retry_group_submission",details); throw AppError.message("submitted a duplicate Enter") }
         catch is RemoteHTTPError {}
-        try expectEqual(writer.writes.count,enterCount)
+        try expectEqual(writer.writes(to: worker.session.tty).count,enterCount)
         let preview = try await action("clear_group_composer")
         let token = try unwrapGroup(preview["draftToken"] as? String)
         writer.show("────────\n❯ #updated\n────────\n? for shortcuts",on:worker.session.tty)
@@ -1084,7 +1116,7 @@ extension ApprovalTests {
         let latest = try unwrapGroup(try await action("clear_group_composer")["draftToken"] as? String)
         let cleared = try await action("clear_group_composer",["draftToken":latest])
         try expectEqual(cleared["stage"] as? String,"cleared")
-        try expectEqual(writer.writes.last,"\u{05}\u{15}")
+        try expectEqual(writer.writes(to: worker.session.tty).last,"\u{05}\u{15}")
         try box.noteAttempt(message.id,result:"direct_submitted",retryAt:Date.distantFuture)
         try expectEqual(try await action("explain_group_delivery",details)["stage"] as? String,"enterSent")
         try box.acknowledge([message.id],groupID:group.id,recipientID:workerMember.id)
@@ -1110,20 +1142,35 @@ extension ApprovalTests {
             throw AppError.message("worker took ownership")
         } catch is RemoteHTTPError {}
         _ = try await action("manage_group_task",management)
-        _ = try await action("manage_group_task",["taskID":waitingID,"action":"closeWithoutReport"])
+        let outstandingClear = UUID().uuidString
+        writer.show(empty, on: worker.session.tty)
+        let countBeforeReport = writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count
+        _ = try await memberAction("clear_group_member", ["requestID": outstandingClear])
+        try await Task.sleep(for: .milliseconds(350))
+        try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count, countBeforeReport, "An idle composer is not a completion report")
+        do { _ = try await assign("예약보다 먼저 시작 금지"); throw AppError.message("Bypassed a pending clear") }
+        catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["requestID"], outstandingClear) }
+        try await finish(waitingID)
+        try await clearAndWait(outstandingClear)
+        try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count, countBeforeReport + 1)
         try expect(try await waitForGroup(20) { (try? engine.sessionGroupAssignments().contains { $0.id.uuidString == next && $0.isDelivered }) == true })
-        try expectEqual(try engine.sessionGroupAssignments().first { $0.id.uuidString == waitingID }?.status,.reported)
-        try expectEqual(writer.writes.filter { $0.contains("후속 검증") }.count,1)
+        try expectNotNil(try engine.sessionGroupAssignments().first { $0.id.uuidString == waitingID }?.completedAt)
+        try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("후속 검증") }.count,1)
         _ = try await action("manage_group_task", ["taskID":next, "action":"closeWithoutReport"])
         let finishedReplacement = UUID().uuidString
         let afterCompletion: JSONObject = ["taskID": next, "requestID": finishedReplacement, "task":"완료 후 후속 작업"]
         writer.show(empty, on: worker.session.tty)
-        let beforeFollowup = writer.writes.count
+        let beforeFollowup = writer.writes(to: worker.session.tty).count
+        do { _ = try await action("replace_group_task", afterCompletion); throw AppError.message("Replacement bypassed the clear") }
+        catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["nextTool"], "clear_group_member") }
+        try await clearAndWait()
         let followup = try await action("replace_group_task", afterCompletion)
         try expectEqual(followup["taskID"] as? String, finishedReplacement)
         try expectEqual(try await action("replace_group_task", afterCompletion)["alreadyRecorded"] as? Bool, true)
-        try expectEqual(writer.writes.count, beforeFollowup + 1, "Closed work receives one follow-up and no interrupt")
+        try expectEqual(writer.writes(to: worker.session.tty).count, beforeFollowup + 2, "One clear and one assignment")
         try expectEqual(try engine.sessionGroupAssignments().first { $0.id.uuidString == next }?.status, .reported)
+        try await finish(finishedReplacement)
+        try await clearAndWait()
         let command = try await action("send_group_message",["text":"다음 검증","asTask":true,"messageID":UUID().uuidString])
         try expectNotNil(command["taskID"])
         let currentID = try unwrapGroup(command["taskID"] as? String)
@@ -1132,7 +1179,7 @@ extension ApprovalTests {
         let multiple = try await action("interrupt_group_task",recovery)
         try expectEqual(multiple["stage"] as? String,"selectBackgroundJob")
         writer.show("Waiting for git fetch\n✻ Worked for 4m · 1 shell still running\n────────\n❯ \n────────\n? for shortcuts",on:worker.session.tty)
-        let priorWrites = writer.writes.count
+        let priorWrites = writer.writes(to: worker.session.tty).count
         let managed = "────────\n❯ \n────────\n1 shell · ← 2 agents · ↓ to manage"
         writer.show(managed,on:worker.session.tty)
         _ = try await action("get_group_member_terminal")
@@ -1150,15 +1197,17 @@ extension ApprovalTests {
         let recoveryResult = try await action("interrupt_group_task",recovery)
         try expectEqual(recoveryResult["stage"] as? String,"workerStopRequested")
         try expectEqual(recoveryResult["escapeSent"] as? Bool,false)
-        try expect(writer.writes.last?.contains("TaskStop") == true)
+        try expect(writer.writes(to: worker.session.tty).last?.contains("TaskStop") == true)
         try expectEqual(try await action("interrupt_group_task",recovery)["alreadyRequested"] as? Bool,true)
-        try expectEqual(writer.writes.count,priorWrites + 1)
+        try expectEqual(writer.writes(to: worker.session.tty).count,priorWrites + 1)
         try expectEqual(ActivityDetector.backgroundCount("❯ \n1 shell still running",agent:.claude),1)
         try expectEqual(ActivityDetector.detect("❯ \n1 shell still running",agent:.claude).phase,.idle)
         try expectEqual(ActivityDetector.detect("❯ draft\n1 shell still running",agent:.claude).phase,.input)
         try expectEqual(ActivityDetector.detect("Esc to interrupt\n❯ \n1 shell still running",agent:.claude).phase,.working)
 
         writer.show(empty, on: worker.session.tty)
+        try await finish(currentID)
+        try await clearAndWait()
         let clearTask = try unwrapGroup(try await assign("큐 비우기 중단 확인")["taskID"] as? String)
         let busy = "Compiling packages…\n❯ \nEsc to interrupt"
         writer.show(busy, on: worker.session.tty)
