@@ -469,6 +469,8 @@ import AutoApproveCore
                           releaseClaude: { sourceID, requestID in try engine.releaseClaudeApproval(sessionID: sourceID, requestID: requestID) },
                           questionDrafts: questionDrafts,
                           approvalEngine:engine,
+                          modelLabel: viewUpdates.modelLabel(id),
+                          refreshModelSettings: { await viewUpdates.refreshModels(engine) },
                           checkCodexProgress:{try engine.requestCodexProgressCheck(id)},cancelCodexProgress:{engine.cancelCodexProgressCheck(id)},
                           osPermissionStatus:engine.snapshot.osPermissions,
                           setOSPermissionAllowed:{try engine.setOSPermissionPolicy(id,allowed:$0)},
@@ -738,6 +740,8 @@ private struct SessionDetail: View {
     let releaseClaude: (String, String) throws -> Void
     var questionDrafts: QuestionReplyDrafts? = nil
     var approvalEngine: ApprovalEngine? = nil
+    var modelLabel: String = ""
+    var refreshModelSettings: () async -> Void = {}
     var checkCodexProgress:(() throws -> Void)?=nil
     var cancelCodexProgress:(() -> Void)?=nil
     var osPermissionStatus:OSPermissionMonitorStatus?=nil
@@ -762,6 +766,12 @@ private struct SessionDetail: View {
                     }
                     Text(session.project).font(.title.weight(.semibold)).lineLimit(2).textSelection(.enabled)
                         .help(session.cwd.isEmpty ? "프로젝트 경로 미확인" : session.cwd)
+                }
+                if session.agent != .shell, let approvalEngine {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SessionBatchSettingsButton(engine: approvalEngine, sessions: [session], refreshed: refreshModelSettings)
+                        Text(modelLabel).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                 }
                 if session.agent == .shell {
                     VStack(alignment: .leading, spacing: 10) {

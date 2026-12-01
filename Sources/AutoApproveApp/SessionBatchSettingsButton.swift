@@ -5,17 +5,19 @@ import AutoApproveCore
     let engine: ApprovalEngine
     let sessions: [AgentSession]
     let refreshed: () async -> Void
-    @State private var targets: [AgentSession] = []
-    @State private var showing = false
+    private struct Selection: Identifiable {
+        let id = UUID()
+        let sessions: [AgentSession]
+    }
+    @State private var selection: Selection?
 
     var body: some View {
-        Button("모델·추론 수준·속도 변경…") {
-            targets = sessions
-            showing = true
+        Button(sessions.allSatisfy { $0.agent == .agy } ? "모델·추론 수준 변경…" : "모델·추론 수준·속도 변경…") {
+            selection = Selection(sessions: sessions)
         }
         .disabled(!sessions.contains { $0.agent != .shell && $0.phase != .ended })
-        .sheet(isPresented: $showing) {
-            SessionBatchSettingsSheet(engine: engine, sessions: targets, refreshed: refreshed)
+        .sheet(item: $selection) { target in
+            SessionBatchSettingsSheet(engine: engine, sessions: target.sessions, refreshed: refreshed)
         }
     }
 }
@@ -70,7 +72,11 @@ import AutoApproveCore
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("세션 실행 설정").font(.title2.bold())
-            Text("선택한 세션 \(sessions.count)개").foregroundStyle(.secondary)
+            if sessions.count == 1, let session = sessions.first {
+                Text(session.project + " · " + session.tty).lineLimit(2).foregroundStyle(.secondary)
+            } else {
+                Text("선택한 세션 \(sessions.count)개").foregroundStyle(.secondary)
+            }
             Form {
                 if count(.codex) > 0 {
                     Section("Codex · \(options.count)개 연결") {
