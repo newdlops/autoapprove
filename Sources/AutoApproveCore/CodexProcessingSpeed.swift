@@ -88,7 +88,7 @@ package enum CodexSpeedControl {
         return .init(home: home, threadID: threadID, model: effectiveModel, tier: tier, available: available)
     }
 
-    private static func currentTier(id: String, row: JSONObject, request: Request) throws -> String? {
+    static func currentTier(id: String, row: JSONObject, request: Request) throws -> String? {
         if let tier = row["serviceTier"] as? String { return CodexProcessingSpeed.normalized(tier) }
         do {
             let resumed = try request("thread/resume", ["threadId": id, "excludeTurns": true])
@@ -128,6 +128,7 @@ public struct CodexSessionModelOptions: Sendable {
     }
     public let currentModel: String?
     public let currentEffort: String?
+    public let currentSpeed: CodexProcessingSpeed?
     public let models: [Model]
     let threadID: String
     let home: String
@@ -139,7 +140,7 @@ public struct CodexSessionModelOptions: Sendable {
         return row
     }
 
-    static func read(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> Self {
+    static func read(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection, includeSpeed: Bool = true) throws -> Self {
         let row = try thread(target, cwd: cwd, connection: connection)
         var params: JSONObject = ["limit": 100]
         if let provider = row["modelProvider"] as? String { params["modelProvider"] = provider }
@@ -158,6 +159,9 @@ public struct CodexSessionModelOptions: Sendable {
             guard let cursor = page["nextCursor"] as? String, !cursor.isEmpty, cursors.insert(cursor).inserted else { break }
             params["cursor"] = cursor
         } while true
-        return .init(currentModel: row["model"] as? String, currentEffort: row["reasoningEffort"] as? String, models: models, threadID: target.threadID, home: target.home)
+        let tier = includeSpeed ? try? CodexSpeedControl.currentTier(id: target.threadID, row: row) {
+            try connection.request($0, $1, classifyError: true)
+        } : nil
+        return .init(currentModel: row["model"] as? String, currentEffort: row["reasoningEffort"] as? String, currentSpeed: tier.flatMap(CodexProcessingSpeed.init(rawValue:)), models: models, threadID: target.threadID, home: target.home)
     }
 }

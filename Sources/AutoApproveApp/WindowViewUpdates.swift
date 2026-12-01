@@ -21,8 +21,11 @@ import AutoApproveCore
             do { observed = try await engine.modelDisplaySessions() }
             catch { return }
         }
-        let values = await engine.sessionModelSettings(observed)
+        var values = await engine.displayModelSettings(observed)
         guard !Task.isCancelled, request == modelRequest else { return }
+        for session in engine.snapshot.sessions where session.phase == .ended && values[session.id] == nil {
+            values[session.id] = settings[session.id]
+        }
         if settings != values || !modelSessions.elementsEqual(observed, by: { $0.hasSamePresentation(as: $1) }) {
             objectWillChange.send()
             modelSessions = observed
@@ -37,16 +40,29 @@ import AutoApproveCore
         }
     }
 
-    func compactModelLabel(_ id: String, agent: AgentKind) -> String {
-        let value = settings[id]
-        let raw = value?.serviceTier
-        let speed = raw.flatMap { CodexProcessingSpeed(rawValue: $0 == "fast" ? "priority" : $0)?.title } ?? raw
+    func speedTitle(_ sessionID: String) -> String? {
+        let raw = settings[sessionID]?.serviceTier
+        return raw.flatMap { CodexProcessingSpeed(rawValue: $0 == "fast" ? "priority" : $0)?.title } ?? raw
+    }
+
+    func compactModelLabel(_ session: AgentSession) -> String {
+        let agent = session.agent
+        let value = settings[session.id]
+        if value == nil && session.phase == .ended { return "종료 전 설정 기록 없음" }
+        let speed = speedTitle(session.id)
         return [value?.model ?? "모델 미확인", value?.reasoningEffort ?? "추론 미확인", speed ?? (agent != .agy ? "속도 미확인" : "속도 —")].joined(separator: " · ")
     }
 
     func modelLabel(_ sessionID: String?) -> String {
         let value = sessionID.flatMap { settings[$0] }
         return (value?.model ?? "모델 미확인") + " · 추론 " + (value?.reasoningEffort ?? "미확인")
+    }
+
+    func modelLabel(_ session: AgentSession) -> String {
+        if settings[session.id] == nil && session.phase == .ended { return "종료 전 설정 기록 없음" }
+        let label = modelLabel(session.id)
+        guard session.agent != .agy else { return label + " · 속도 설정 미지원" }
+        return label + " · 속도 " + (speedTitle(session.id) ?? "미확인")
     }
 
     func modelLabel(_ member: SessionGroupMember) -> String {

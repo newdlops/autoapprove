@@ -4,6 +4,7 @@ import AutoApproveCore
 @MainActor struct SessionBatchSettingsButton: View {
     let engine: ApprovalEngine
     let sessions: [AgentSession]
+    var currentSpeedTitle: String? = nil
     let refreshed: () async -> Void
     private struct Selection: Identifiable {
         let id = UUID()
@@ -17,7 +18,7 @@ import AutoApproveCore
         }
         .disabled(!sessions.contains { $0.agent != .shell && $0.phase != .ended })
         .sheet(item: $selection) { target in
-            SessionBatchSettingsSheet(engine: engine, sessions: target.sessions, refreshed: refreshed)
+            SessionBatchSettingsSheet(engine: engine, sessions: target.sessions, currentSpeedTitle: currentSpeedTitle, refreshed: refreshed)
         }
     }
 }
@@ -25,6 +26,7 @@ import AutoApproveCore
 @MainActor private struct SessionBatchSettingsSheet: View {
     let engine: ApprovalEngine
     let sessions: [AgentSession]
+    var currentSpeedTitle: String? = nil
     let refreshed: () async -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var options: [String: CodexSessionModelOptions] = [:]
@@ -76,19 +78,23 @@ import AutoApproveCore
             } else {
                 Text("선택한 세션 \(sessions.count)개").foregroundStyle(.secondary)
             }
+            if sessions.count == 1, let session = sessions.first {
+                speedControl(session.agent)
+                    .disabled(loading || applying || (session.agent == .codex && options.isEmpty))
+            }
             Form {
                 if count(.codex) > 0 {
                     Section("Codex · \(options.count)개 연결") {
                         picker("모델", value: $model, choices: modelIDs, current: options.count == 1 ? options.values.first?.currentModel : nil)
                         picker("추론 수준", value: $effort, choices: effortIDs, current: options.count == 1 ? options.values.first?.currentEffort : nil)
-                        picker("속도", value: $speed, choices: speedIDs, speedTitles: true)
+                        if sessions.count > 1 { speedControl(.codex) }
                     }.disabled(options.isEmpty)
                 }
                 if count(.claude) > 0 {
                     Section("Claude Code · \(count(.claude))개") {
                         TextField("모델", text: $claudeModel, prompt: Text("현재 값 유지 · 모델 ID 또는 별칭"))
                         picker("추론 수준", value: $claudeEffort, choices: ["low", "medium", "high", "xhigh", "max"])
-                        picker("속도", value: $claudeSpeed, choices: ["default", "priority"], speedTitles: true)
+                        if sessions.count > 1 { speedControl(.claude) }
                         Text("Fast는 해당 모델과 계정이 지원할 때 적용됩니다.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -96,6 +102,7 @@ import AutoApproveCore
                     Section("Antigravity · \(count(.agy))개") {
                         TextField("모델", text: $agyModel, prompt: Text("현재 값 유지 · agy models의 모델 ID"))
                         picker("추론 수준", value: $agyEffort, choices: ["low", "medium", "high", "xhigh", "max"])
+                        if sessions.count > 1 { speedControl(.agy) }
                     }
                 }
             }.formStyle(.grouped).disabled(loading || applying)
@@ -121,7 +128,7 @@ import AutoApproveCore
                             }
                         }
                     }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 150)
+                }.frame(height: min(100, CGFloat(errors.count + applied.count) * 26 + 12))
             }
             HStack {
                 Spacer()
@@ -130,7 +137,7 @@ import AutoApproveCore
                     .keyboardShortcut(.defaultAction)
                     .disabled(loading || applying || !hasChanges)
             }
-        }.padding(20).frame(width: 480, height: min(660, 280 + CGFloat([AgentKind.codex, .claude, .agy].filter { count($0) > 0 }.count) * 115)).interactiveDismissDisabled(applying)
+        }.padding(20).frame(width: 480, height: min(660, 350 + CGFloat([AgentKind.codex, .claude, .agy].filter { count($0) > 0 }.count) * 115)).interactiveDismissDisabled(applying)
         .task {
             for session in sessions {
                 guard !Task.isCancelled else { return }
@@ -144,6 +151,20 @@ import AutoApproveCore
             loading = false
         }
     }
+    @ViewBuilder private func speedControl(_ agent: AgentKind) -> some View {
+        switch agent {
+        case .codex:
+            let current = options.count == 1 ? options.values.first?.currentSpeed?.title ?? currentSpeedTitle : currentSpeedTitle
+            picker("처리 속도", value: $speed, choices: speedIDs, current: current, speedTitles: true)
+        case .claude:
+            picker("처리 속도", value: $claudeSpeed, choices: ["default", "priority"], current: currentSpeedTitle, speedTitles: true)
+        case .agy:
+            LabeledContent("처리 속도", value: "CLI에서 설정 미지원")
+        case .shell:
+            EmptyView()
+        }
+    }
+
     private func picker(_ title: String, value: Binding<String>, choices: [String], current: String? = nil, speedTitles: Bool = false) -> some View {
         Picker(title, selection: value) {
             Text(current.map { "현재 값 유지 · " + $0 } ?? "현재 값 유지").tag("")

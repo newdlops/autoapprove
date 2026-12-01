@@ -316,7 +316,7 @@ import AutoApproveCore
         })
     }
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
-        SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session.id, agent: session.agent), paused: engine.snapshot.paused, selected: selection.contains(session.id),
+        SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
             setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
             reveal: { reveal(session) })
             .tag(session.id)
@@ -420,7 +420,8 @@ import AutoApproveCore
     }
     var body: some View {
         windowContent
-        .task(id: viewUpdates.isVisible) {
+        .task(id: viewUpdates.isVisible ? engine.snapshot.sessions.filter { $0.agent != .shell && $0.phase != .ended }
+            .map { $0.id + "/" + ($0.codexApprovalBinding?.threadID ?? $0.providerID ?? "") }.sorted() : []) {
             if viewUpdates.isVisible { await viewUpdates.observeModels(engine) }
         }
         .onChange(of: visible.map(\.id)) { _, ids in
@@ -469,7 +470,8 @@ import AutoApproveCore
                           releaseClaude: { sourceID, requestID in try engine.releaseClaudeApproval(sessionID: sourceID, requestID: requestID) },
                           questionDrafts: questionDrafts,
                           approvalEngine:engine,
-                          modelLabel: viewUpdates.modelLabel(id),
+                          modelLabel: viewUpdates.modelLabel(session),
+                          speedTitle: viewUpdates.speedTitle(session.id),
                           refreshModelSettings: { await viewUpdates.refreshModels(engine) },
                           checkCodexProgress:{try engine.requestCodexProgressCheck(id)},cancelCodexProgress:{engine.cancelCodexProgressCheck(id)},
                           osPermissionStatus:engine.snapshot.osPermissions,
@@ -741,6 +743,7 @@ private struct SessionDetail: View {
     var questionDrafts: QuestionReplyDrafts? = nil
     var approvalEngine: ApprovalEngine? = nil
     var modelLabel: String = ""
+    var speedTitle: String?
     var refreshModelSettings: () async -> Void = {}
     var checkCodexProgress:(() throws -> Void)?=nil
     var cancelCodexProgress:(() -> Void)?=nil
@@ -769,7 +772,7 @@ private struct SessionDetail: View {
                 }
                 if session.agent != .shell, let approvalEngine {
                     VStack(alignment: .leading, spacing: 4) {
-                        SessionBatchSettingsButton(engine: approvalEngine, sessions: [session], refreshed: refreshModelSettings)
+                        SessionBatchSettingsButton(engine: approvalEngine, sessions: [session], currentSpeedTitle: speedTitle, refreshed: refreshModelSettings)
                         Text(modelLabel).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }

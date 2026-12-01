@@ -13,6 +13,46 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
         self.model = Self.token(model); self.reasoningEffort = Self.token(reasoningEffort)
         self.source = source; self.recordedAt = recordedAt
     }
+    /// Reads only the CLI's banner or composer footer. The result is for display, never for routing a command.
+    static func terminalDisplay(_ raw: String, agent: AgentKind, at date: Date) -> Self? {
+        let lines = PromptDetector.normalizedLines(String(raw.suffix(8192))).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        let efforts: Set<String> = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        switch agent {
+        case .codex:
+            guard let prompt = lines.lastIndex(where: { $0 == "›" || $0.hasPrefix("› ") || $0 == "»" || $0.hasPrefix("» ") }) else { return nil }
+            for index in lines.indices.suffix(4).reversed() where index > prompt {
+                let parts = lines[index].components(separatedBy: " · ")
+                guard parts.count >= 2, parts[1].hasPrefix("~/") || parts[1].hasPrefix("/") || parts[1] == "~" else { continue }
+                let words = parts[0].lowercased().split(separator: " ").map(String.init)
+                guard (2...3).contains(words.count), token(words[0]) != nil, efforts.contains(words[1]) else { continue }
+                var value = Self(model: words[0], reasoningEffort: words[1], source: "codex_terminal_footer", recordedAt: date)
+                if words.count == 3 {
+                    let tier = CodexProcessingSpeed.normalized(words[2])
+                    guard CodexProcessingSpeed(rawValue: tier) != nil else { continue }
+                    value.serviceTier = tier
+                }
+                return value
+            }
+        case .claude:
+            for index in lines.indices where lines[index].contains("Claude Code v") {
+                for line in lines.dropFirst(index + 1).prefix(4) {
+                    guard let end = line.range(of: " · ") else { continue }
+                    let words = line[..<end.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: " ▐▛▜▟▙▌▘▝")).split(separator: " ").map(String.init)
+                    guard words.count == 5, ["Fable", "Opus", "Sonnet", "Haiku"].contains(words[0]),
+                          words[1].range(of: #"^[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil,
+                          ["with", "at"].contains(words[2]), efforts.contains(words[3]), words[4] == "effort" else { continue }
+                    var value = Self(model: nil, reasoningEffort: words[3], source: "claude_terminal_banner", recordedAt: date)
+                    value.model = words[0] + " " + words[1]
+                    return value
+                }
+            }
+        case .agy, .shell: break
+        }
+        return nil
+    }
+
     fileprivate static func token(_ value: String?) -> String? {
         guard let value, !value.isEmpty, value.utf8.count <= 256,
               value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:/+".contains($0)) }) else { return nil }

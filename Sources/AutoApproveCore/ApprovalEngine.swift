@@ -7627,8 +7627,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     public func modelDisplaySessions() async throws -> [SessionGroupLiveSession] {
-        if let cached = groupConnectionObservation, Date().timeIntervalSince(cached.at) < 5 { return cached.sessions }
-        if let pending = groupIdentityObservationTask { return try await pending.value }
+        let current = sessions.values.filter { $0.agent != .shell && $0.phase != .ended && $0.pid > 0 && !isBackgroundGroupSession($0) }
+        func matches(_ observed: [SessionGroupLiveSession]) -> Bool {
+            guard observed.count == current.count else { return false }
+            let byID = Dictionary(uniqueKeysWithValues: observed.map { ($0.id, $0.session) })
+            return current.allSatisfy { session in
+                guard let prior = byID[session.id] else { return false }
+                return prior.cwd == session.cwd && prior.tty == session.tty && prior.providerID == session.providerID &&
+                    prior.codexApprovalBinding?.threadID == session.codexApprovalBinding?.threadID
+            }
+        }
+        if let cached = groupConnectionObservation, Date().timeIntervalSince(cached.at) < 5, matches(cached.sessions) { return cached.sessions }
+        if let pending = groupIdentityObservationTask, let observed = try? await pending.value, matches(observed) { return observed }
         return try await readSessionGroupSessions(reconcile: false)
     }
 
@@ -7645,6 +7655,37 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
         }
         return settings
+    }
+
+    public func displayModelSettings(_ targets: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
+        var values = await sessionModelSettings(targets)
+        let active = sessions.values.filter { $0.phase != .ended && $0.agent != .shell }
+        let byTTY = Dictionary(grouping: active, by: \.tty)
+        let missing = targets.compactMap { live -> AgentSession? in
+            let session = live.session, value = values[live.id]
+            guard session.agent == .codex || session.agent == .claude, byTTY[session.tty]?.count == 1,
+                  value?.model == nil || value?.reasoningEffort == nil || (session.agent == .codex && value?.serviceTier == nil),
+                  let current = sessions[live.id], current.tty == session.tty, current.started == session.started,
+                  remoteCanRead(current) else { return nil }
+            return current
+        }
+        let unread = missing.filter { groupStatusScreen($0) == nil }
+        for host in ScreenHost.allCases {
+            guard !Task.isCancelled else { return values }
+            await readGroupStatusBatch(unread.filter { $0.terminal == host.kind }, host: host)
+        }
+        for session in missing {
+            guard let current = sessions[session.id], current.phase != .ended, current.tty == session.tty,
+                  let frame = groupStatusScreen(current),
+                  let displayed = SessionGroupModelSettings.terminalDisplay(frame.raw, agent: current.agent, at: frame.observedAt) else { continue }
+            if var value = values[session.id] {
+                if value.model == nil { value.model = displayed.model }
+                if value.reasoningEffort == nil { value.reasoningEffort = displayed.reasoningEffort }
+                if value.serviceTier == nil { value.serviceTier = displayed.serviceTier }
+                values[session.id] = value
+            } else { values[session.id] = displayed }
+        }
+        return values
     }
 
     private func finishSubgroupDissolution() throws {
@@ -9036,7 +9077,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             guard target.threadID == expected.threadID, target.home == expected.home else {
                 throw AppError.message("선택한 세션의 대화가 바뀌었습니다.")
             }
-            let current = try CodexSessionModelOptions.read(target, cwd: cwd, connection: connection)
+            let current = try CodexSessionModelOptions.read(target, cwd: cwd, connection: connection, includeSpeed: false)
             if model == nil, current.currentModel != expected.currentModel {
                 throw AppError.message("설정 창을 연 뒤 모델이 변경되었습니다. 창을 다시 열어 현재 모델의 설정을 확인해주세요.")
             }
@@ -9057,7 +9098,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let actualModel = row["model"] as? String
                 let actualEffort = row["reasoningEffort"] as? String
                 if (model == nil || actualModel == model) && (effort == nil || actualEffort == effort) {
-                    return CodexSessionModelOptions(currentModel: actualModel, currentEffort: actualEffort,
+                    var currentSpeed = expected.currentSpeed
+                    if let speed {
+                        let tier = try CodexSpeedControl.currentTier(id: target.threadID, row: row) {
+                            try connection.request($0, $1, classifyError: true)
+                        }
+                        guard tier == speed.rawValue else {
+                            throw AppError.message("처리 속도 변경을 요청했지만 Codex에서 선택한 속도를 아직 확인하지 못했습니다.")
+                        }
+                        currentSpeed = speed
+                    }
+                    return CodexSessionModelOptions(currentModel: actualModel, currentEffort: actualEffort, currentSpeed: currentSpeed,
                         models: current.models, threadID: target.threadID, home: target.home)
                 }
             }
@@ -9960,7 +10011,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 interrupted: target.interruption?.needsAttention == true,
                 active: target.phase == .working || target.phase == .unknown,
                 unchangedReads: unchangedSessionReads[id] ?? 0)
-            result[id] = min(result[id] ?? interval, interval)
+            // A newly discovered tab needs a second observation to confirm its idle composer.
+            let initialRead = target.phase == .unknown && now.timeIntervalSince(target.lastActivity) < 8 && (unchangedSessionReads[id] ?? 0) < 2
+            let cadence = initialRead ? min(interval, 1) : interval
+            result[id] = min(result[id] ?? cadence, cadence)
         }
         return result
     }
