@@ -118,7 +118,7 @@ struct SessionProfileEntryFilter:Equatable {
     private let activeSessions:@MainActor () async throws -> [TerminalProfileCandidate]
     private let captureGroups:@MainActor ([TerminalProfileCandidate]) throws -> [TerminalProfileGroup]
     private let restoreGroups:@MainActor (TerminalSessionProfile,[TerminalProfileRestoreResult],[TerminalProfileCandidate]) async throws -> Void
-    private let launch:@Sendable (TerminalProfileEntry,String?) async throws -> String
+    private let launch:(@Sendable (TerminalProfileEntry,String?) async throws -> String)?
     private let selectTab:@Sendable (String,String) async throws -> Void
     private let restorer=TerminalProfileRestorer()
     @Published private(set) var restoreTask: Task<Void, Never>?
@@ -137,7 +137,7 @@ struct SessionProfileEntryFilter:Equatable {
         self.captureForSaving=captureForSaving ?? { _,_ in try await capture() }
         self.queryConversation=queryConversation
         self.captureGroups=captureGroups;self.restoreGroups=restoreGroups
-        self.launch=launch ?? {try await TerminalProfileLauncher.launch($0,anchorTTY:$1)}
+        self.launch=launch
         if let selectTab {self.selectTab=selectTab}
         else if launch == nil {self.selectTab={try await TerminalProfileLauncher.selectTab($0,afterOpening:$1)}}
         else {self.selectTab={_,_ in}}
@@ -274,22 +274,29 @@ struct SessionProfileEntryFilter:Equatable {
         message = "복원을 중단하고 있습니다…"
     }
 
-    func restore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
+    func restore(_ profile:TerminalSessionProfile,selected:Set<UUID>, recoverMissingIDs:Set<UUID> = []) async {
         guard !busy else {return}
         busy=true;error=nil;message="실행 중인 세션을 확인하고 있습니다…";results=[:]
-        let task = Task { await performRestore(profile, selected: selected) }
+        let task = Task { await performRestore(profile, selected: selected, recoverMissingIDs: recoverMissingIDs) }
         restoreTask = task
         defer { restoreTask = nil; busy = false }
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    private func performRestore(_ profile:TerminalSessionProfile,selected:Set<UUID>) async {
+    private func performRestore(_ profile:TerminalSessionProfile,selected:Set<UUID>,recoverMissingIDs:Set<UUID>) async {
         do {
             try Task.checkCancellation()
             let candidates=try await activeSessions(),active=candidates.map(\.entry)
             try Task.checkCancellation()
             let anchors=Dictionary(candidates.compactMap {candidate in candidate.entry.host == .terminal ? candidate.tty.map {(candidate.entry.key,$0)}:nil},uniquingKeysWith:{first,_ in first})
-            let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,launch:launch,selectTab:selectTab) { [weak self] result in
+            let store = self.store
+            let dispatch: @Sendable (TerminalProfileEntry, String?) async throws -> String = launch ?? { entry, anchor in
+                try await TerminalProfileLauncher.launch(entry, anchorTTY: anchor, recoverMissing: { missing in
+                    try store.recoverMissingCodexConversation(missing, profileID: profile.id,
+                        allowNewConversation: recoverMissingIDs.contains(missing.id) || missing.clearedConversationID == missing.conversationID)
+                })
+            }
+            let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,launch:dispatch,selectTab:selectTab) { [weak self] result in
                 self?.results[result.id]=result
                 if self?.restoreTask?.isCancelled != true { self?.message="\(self?.results.count ?? 0)/\(selected.count)개 처리" }
             }
@@ -301,7 +308,23 @@ struct SessionProfileEntryFilter:Equatable {
                 let count = values.filter { $0.phase == phase }.count
                 return count > 0 ? "\(label) \(count)개" : nil
             }.joined(separator:" · ")
-            try await restoreGroups(profile,values,candidates)
+            var restored = profile
+            if launch == nil, !recoverMissingIDs.isEmpty || profile.entries.contains(where: { $0.clearedConversationID != nil }) {
+                let latest = try await Task.detached(priority: .utility) {
+                    try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(profile.id)))
+                }.value
+                for i in restored.entries.indices {
+                    let entry = restored.entries[i]
+                    if let replacement = latest.entries.first(where: { $0.id == entry.id && $0.recoveredFromConversationID == entry.conversationID }) {
+                        restored.entries[i] = replacement
+                    }
+                }
+                if restored.entries != profile.entries {
+                    if let groups = restored.groups { restored.groups = TerminalProfileGroup.selecting(groups, entries: restored.entries) }
+                    await reload()
+                }
+            }
+            try await restoreGroups(restored,values,candidates)
         } catch {
             if Task.isCancelled {
                 message = "복원을 중단했습니다. 실행 확인 \(results.values.filter { $0.phase == .opened }.count)개"

@@ -33,6 +33,9 @@ public struct TerminalProfileEntry: Codable, Equatable, Identifiable, Sendable {
     public var agent: String
     public var cwd: String
     public var conversationID: String
+    /// The previous ID is retained when recovering an empty session into a new thread.
+    public var recoveredFromConversationID: String?
+    public var clearedConversationID: String?
     public var providerHome: String?
     public var host: Host
     public var terminalTab:TerminalProfileTabLayout?
@@ -62,6 +65,8 @@ public struct TerminalProfileEntry: Codable, Equatable, Identifiable, Sendable {
         guard conversation.isEmpty || UUID(uuidString:conversation) != nil else {throw AppError.message("대화 ID를 입력할 때는 UUID 형식을 사용해주세요. 비워 두면 새 CLI를 엽니다.")}
         guard title.count<=256,!title.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) else {throw AppError.message("프로필 항목 이름은 줄바꿈 없이 256자까지 입력해주세요.")}
         var copy=self;copy.conversationID=UUID(uuidString:conversation)?.uuidString.lowercased() ?? "";copy.terminalTab=try terminalTab?.validated()
+        if copy.agent != "codex" || copy.clearedConversationID != copy.conversationID { copy.clearedConversationID = nil }
+        copy.recoveredFromConversationID = copy.recoveredFromConversationID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
         copy.executionSettings = try executionSettings?.validated(agent: agent)
         if copy.executionSettings?.isEmpty == true { copy.executionSettings = nil }
         return copy
@@ -313,7 +318,10 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
     public var phase: Phase
     public var detail: String
     public var tty: String?
-    public init(id:UUID,phase:Phase,detail:String,tty:String?=nil) {self.id=id;self.phase=phase;self.detail=detail;self.tty=tty}
+    public var missingConversationID: String?
+    public init(id:UUID,phase:Phase,detail:String,tty:String?=nil,missingConversationID:String?=nil) {
+        self.id=id;self.phase=phase;self.detail=detail;self.tty=tty;self.missingConversationID=missingConversationID
+    }
 }
 
 @MainActor public final class TerminalProfileRestorer {
@@ -494,7 +502,8 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                     default:
                         detail = failure.message
                     }
-                    result = .init(id:entry.id,phase:failure.command == .notSent && failure.tab != .unconfirmedWindow ? .failed:.needsReview,detail:detail,tty:tty)
+                    result = .init(id:entry.id,phase:failure.command == .notSent && failure.tab != .unconfirmedWindow ? .failed:.needsReview,
+                                   detail:detail,tty:tty,missingConversationID:failure.missingConversationID)
                 }
             }
             results.append(result);progress(result)

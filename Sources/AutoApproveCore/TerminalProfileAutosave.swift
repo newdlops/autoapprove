@@ -69,6 +69,7 @@ extension TerminalProfileStore {
               let initial = try selection(), initial.enabledAt <= occurredAt else { return false }
         let prior = Set(previousIDs.compactMap(UUID.init(uuidString:))).subtracting([next])
         guard !prior.isEmpty else { return false }
+        var clearedEntry: TerminalProfileEntry?
         let changed = try withWriteLock {
             guard let active = try selection(), active.id == initial.id, active.enabledAt <= occurredAt, FileManager.default.fileExists(atPath: file(initial.id).path) else { return false }
             var profile = try Self.decode(Self.read(file(initial.id)))
@@ -85,6 +86,7 @@ extension TerminalProfileStore {
             }
             guard indices.count == 1, let i = indices.first else { return false }
             profile.entries[i].conversationID = next.uuidString.lowercased()
+            if live.session.agent == .codex { profile.entries[i].clearedConversationID = profile.entries[i].conversationID }
             if let observed = readSettings(live) {
                 var settings = profile.entries[i].executionSettings ?? .init()
                 settings.model = observed.model ?? settings.model
@@ -98,9 +100,14 @@ extension TerminalProfileStore {
             if let groups = profile.groups { profile.groups = TerminalProfileGroup.selecting(groups, entries: profile.entries) }
             profile.savedAt = Date()
             _ = try saveLocked(profile)
+            if profile.entries[i].agent == "codex" { clearedEntry = profile.entries[i] }
             return true
         }
         if changed { NotificationCenter.default.post(name: Self.didAutosave, object: directory.standardizedFileURL.path) }
+        if let entry = clearedEntry,
+           CodexQueueTransport.isAvailable(home: entry.providerHome ?? NSHomeDirectory() + "/.codex") {
+            _ = try CodexProfileResume.preflight(entry)
+        }
         return changed
     }
 }

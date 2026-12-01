@@ -210,10 +210,10 @@ final class CodexQueueConnection {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             } }
             if status != 0 {
-                guard errno == EINPROGRESS else { throw AppError.message("Codex 서버에 연결하지 못했습니다.") }
+                guard errno == EINPROGRESS else { throw CodexControlConnectionError("Codex 서버에 연결하지 못했습니다.") }
                 try wait(POLLOUT)
                 var error: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
-                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0, error == 0 else { throw AppError.message("Codex 서버에 연결하지 못했습니다.") }
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0, error == 0 else { throw CodexControlConnectionError("Codex 서버에 연결하지 못했습니다.") }
             }
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { throw AppError.message("Codex 서버의 사용자를 확인하지 못했습니다.") }
@@ -303,7 +303,7 @@ final class CodexQueueConnection {
                 guard final, size <= 125 else { throw AppError.message("Codex 서버 제어 프레임이 올바르지 않습니다.") }
                 if opcode == 9 { try frame(10, payload); continue }
                 if opcode == 10 { continue }
-                throw AppError.message("Codex 서버 연결이 끝났습니다. 목록을 다시 확인해주세요.")
+                throw CodexControlConnectionError("Codex 서버 연결이 끝났습니다. 목록을 다시 확인해주세요.")
             }
             guard opcode == 1 && !started || opcode == 0 && started else { throw AppError.message("Codex 응답 프레임을 읽지 못했습니다.") }
             started = true; result.append(payload)
@@ -314,10 +314,10 @@ final class CodexQueueConnection {
         var descriptor = pollfd(fd: fd, events: Int16(events), revents: 0)
         while true {
             let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0, !Task.isCancelled else { throw AppError.message("Codex 대기열 응답 시간이 초과되었습니다. 목록을 다시 확인해주세요.") }
+            guard remaining > 0, !Task.isCancelled else { throw CodexControlConnectionError("Codex 대기열 응답 시간이 초과되었습니다. 목록을 다시 확인해주세요.") }
             let status = Darwin.poll(&descriptor, 1, Int32(ceil(remaining * 1000)))
             if status < 0 && errno == EINTR { continue }
-            guard status > 0, descriptor.revents & Int16(events) != 0 else { throw AppError.message("Codex 서버 응답을 받지 못했습니다. 목록을 다시 확인해주세요.") }
+            guard status > 0, descriptor.revents & Int16(events) != 0 else { throw CodexControlConnectionError("Codex 서버 응답을 받지 못했습니다. 목록을 다시 확인해주세요.") }
             return
         }
     }
@@ -328,7 +328,7 @@ final class CodexQueueConnection {
             var bytes = [UInt8](repeating: 0, count: min(65_536, count - result.count))
             let size = Darwin.recv(fd, &bytes, bytes.count, 0)
             if size < 0 && [EINTR, EAGAIN].contains(errno) { continue }
-            guard size > 0 else { throw AppError.message("Codex 서버 연결이 끝났습니다.") }
+            guard size > 0 else { throw CodexControlConnectionError("Codex 서버 연결이 끝났습니다.") }
             result.append(contentsOf: bytes.prefix(size))
         }
         return result
@@ -364,11 +364,19 @@ final class CodexQueueConnection {
     }
 }
 
-struct CodexControlRPCError: LocalizedError {
+struct CodexControlConnectionError: LocalizedError {
+    let errorDescription: String?
+    init(_ reason: String) { errorDescription = reason }
+}
+
+package struct CodexControlRPCError: LocalizedError {
+    package init(method: String, code: Int, reason: String) {
+        self.method = method; self.code = code; self.reason = reason
+    }
     let method: String
     let code: Int
     let reason: String
-    var errorDescription: String? { "Codex 제어 요청 \(method)이 거절되었습니다. 현재 대화 상태를 다시 확인해주세요. (\(code))" }
+    package var errorDescription: String? { "Codex 제어 요청 \(method)이 거절되었습니다. 현재 대화 상태를 다시 확인해주세요. (\(code))" }
     func isUnmaterialized(_ threadID: String) -> Bool {
         method == "thread/turns/list" && code == -32600 && reason == "thread \(threadID) is not materialized yet; thread/turns/list is unavailable before first user message"
     }

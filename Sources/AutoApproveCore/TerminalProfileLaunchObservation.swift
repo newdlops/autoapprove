@@ -12,6 +12,7 @@ package struct TerminalProfileLaunchFailure: LocalizedError {
     let command: Command
     package let tab: Tab
     let message: String
+    var missingConversationID: String?
     package var errorDescription: String? { message }
 
     package init(_ command: Command, _ tab: Tab, _ message: String) {

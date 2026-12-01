@@ -520,6 +520,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: durable cross-agent inbox survives collisions, restart and ACK",tests.testGroupDialogueAcrossAgentsAndHierarchy),
             ("Session groups: mixed-agent clear updates IDs once and preserves roles/inbox",tests.testGroupClearMixedAgentsPreservesRolesAndDoesNotRepeat),
             ("Codex speed: live and future settings have independent scopes", tests.testCodexSpeedSettingsScopes),
+            ("Codex profile recovery: empty clears, transient errors and durable replacements", tests.testCodexProfileRecoversEmptyClearedThread),
             ("Profiles: a manual Codex clear saves once the delayed ID is visible",tests.testManualCodexClearAutosavesOnceIdentityArrives),
             ("Session groups: manual Claude clear preserves authority",tests.testManualClaudeClearPreservesGroupAuthority),
             ("Session groups: selected-member clear preserves other sessions and request scope",tests.testGroupClearSelectedMemberOnlyAndRequestScope),

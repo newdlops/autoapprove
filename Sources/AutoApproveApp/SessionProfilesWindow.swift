@@ -149,11 +149,19 @@ struct SessionProfilesWindow: View {
                             if let home=entry.providerHome {Text("CLI 설정 폴더: "+home).textSelection(.enabled)}
                             if entry.resumesConversation {Text(entry.conversationID).font(.system(.caption,design:.monospaced)).textSelection(.enabled)}
                             else {Text("새 CLI 실행")}
+                            if let previous = entry.recoveredFromConversationID {
+                                Text("복구 전 ID · "+previous).textSelection(.enabled)
+                            }
                         }.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     }.font(.caption).foregroundStyle(.secondary)
                     if let result=controller.results[entry.id] {
                         Label(result.detail,systemImage:result.phase == .opened ? "checkmark.circle":result.phase == .alreadyOpen ? "arrow.uturn.forward.circle":"exclamationmark.triangle")
                             .font(.callout).foregroundStyle(result.phase == .failed ? Color.red:Color.primary)
+                        if result.missingConversationID == entry.conversationID {
+                            Button("같은 설정으로 새 대화 복구") {
+                                Task { await controller.restore(profile, selected: [entry.id], recoverMissingIDs: [entry.id]) }
+                            }.disabled(controller.busy)
+                        }
                     }
                 }.padding(.vertical,8)
             }.listStyle(.inset).padding(.horizontal,-8)}

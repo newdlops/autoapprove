@@ -43,28 +43,36 @@ extension TerminalProfileLauncher {
 
     public static func launch(_ entry: TerminalProfileEntry, anchorTTY: String? = nil,
                               openTab: (@Sendable (String,String?) throws -> String)? = nil,
-                              execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)? = nil) async throws -> String {
+                              execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)? = nil,
+                              recoverMissing: (@Sendable (TerminalProfileEntry) throws -> TerminalProfileEntry)? = nil) async throws -> String {
         let batch = CodexProfileLaunchBatch.current
         let work = Task.detached(priority:.userInitiated) {
-            try await launch(entry, anchor: anchorTTY, batch: batch, openTab: openTab, execute: execute)
+            try await launch(entry, anchor: anchorTTY, batch: batch, openTab: openTab, execute: execute, recoverMissing: recoverMissing)
         }
         return try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
     }
 
     private static func launch(_ supplied: TerminalProfileEntry, anchor: String?, batch: CodexProfileLaunchBatch?,
                                openTab: (@Sendable (String,String?) throws -> String)?,
-                               execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)?) async throws -> String {
-        let entry: TerminalProfileEntry, runtime: CodexProfileLaunchRuntime?, command: String
+                               execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)?,
+                               recoverMissing: (@Sendable (TerminalProfileEntry) throws -> TerminalProfileEntry)?) async throws -> String {
+        let runtime: CodexProfileLaunchRuntime?, command: String
+        let entry: TerminalProfileEntry
         do {
             try Task.checkCancellation()
-            entry = try supplied.validated()
-            if entry.agent != "codex" { runtime = nil }
-            else if let batch { runtime = try await batch.runtime(for: entry) { try await Self.runtime(for: entry) } }
-            else { runtime = try await Self.runtime(for: entry) }
-            let refreshed = TerminalProfileExecutionSettingsReader.refreshed([entry])[0]
+            let original = try supplied.validated()
+            if original.agent != "codex" { runtime = nil }
+            else if let batch { runtime = try await batch.runtime(for: original) { try await Self.runtime(for: original) } }
+            else { runtime = try await Self.runtime(for: original) }
+            if original.agent == "codex", original.resumesConversation, try CodexProfileResume.preflight(original) == .missing {
+                guard let recoverMissing else { throw CodexProfileResume.missing(original) }
+                entry = try recoverMissing(original)
+            } else { entry = original }
+            let refreshed = entry.conversationID != original.conversationID ? entry : TerminalProfileExecutionSettingsReader.refreshed([entry])[0]
             command = try refreshed.resumeCommand(nativeRuntimeRoot:nil, bundledRuntime:runtime?.bundled, compatibleCLI:runtime?.installed, standalone:runtime?.standalone ?? false)
             try runtime?.verifyUnchanged()
-        } catch { throw TerminalProfileLaunchFailure(.notSent, .unchanged, error.localizedDescription) }
+        } catch let failure as TerminalProfileLaunchFailure { throw failure }
+        catch { throw TerminalProfileLaunchFailure(.notSent, .unchanged, error.localizedDescription) }
 
         @Sendable func send(_ body: String, validating target: CodexProfileLaunchBatch.Location?) throws -> Reply {
             try Task.checkCancellation()
@@ -106,13 +114,53 @@ extension TerminalProfileLauncher {
         do {
             try TerminalProfileLaunchObservation.confirmCLI(entry,tty:tty)
             return tty
-        } catch { throw TerminalProfileLaunchFailure(.delivered,.located(tty),error.localizedDescription) }
+        } catch {
+            let originalError = error
+            guard !Task.isCancelled, entry.agent == "codex", entry.resumesConversation, entry.host == .terminal,
+                  let batch, let location = try await batch.reusableLocation(for: entry.id), location.tty == tty,
+                  (try? TerminalProfileLaunchObservation.shellReady(tty, requiredDirectory: nil)) == true else {
+                throw TerminalProfileLaunchFailure(.delivered,.located(tty),originalError.localizedDescription)
+            }
+            let frame = try? await ScreenHostAdapter.live(.terminal).readForValidation([.init(tty: tty)], host: .terminal)
+            guard let screen = frame?.screens.first(where: { $0.tty == tty }),
+                  CodexProfileResume.showsMissingID(screen.contents, id: entry.conversationID) else {
+                throw TerminalProfileLaunchFailure(.delivered,.located(tty),originalError.localizedDescription)
+            }
+            do {
+                let retry: TerminalProfileEntry
+                if try CodexProfileResume.preflight(entry, read: { try CodexProfileResume.inspect($0, verifyResume: true) }) == .ready {
+                    retry = entry
+                } else if let recoverMissing {
+                    retry = try recoverMissing(entry)
+                } else { throw CodexProfileResume.missing(entry) }
+                try Task.checkCancellation()
+                try runtime?.verifyUnchanged()
+                let retryCommand = try retry.resumeCommand(nativeRuntimeRoot: nil, bundledRuntime: runtime?.bundled,
+                                                           compatibleCLI: runtime?.installed, standalone: false)
+                // Keep the confirmed destination. A vanished window cannot be replaced by a new one on this retry.
+                let confirmed = try await launchTerminal(retry, command: retryCommand, anchor: anchor, batch: batch,
+                                                         openTab: openTab, send: send, requiredTTY: tty)
+                try TerminalProfileLaunchObservation.confirmCLI(retry, tty: confirmed)
+                return confirmed
+            } catch var failure as TerminalProfileLaunchFailure {
+                if failure.missingConversationID != nil {
+                    let id = failure.missingConversationID
+                    failure = TerminalProfileLaunchFailure(.notSent, .located(tty), failure.message)
+                    failure.missingConversationID = id
+                }
+                throw failure
+            } catch { throw TerminalProfileLaunchFailure(.delivered,.located(tty),error.localizedDescription) }
+        }
     }
 
     private static func launchTerminal(_ entry: TerminalProfileEntry, command: String, anchor: String?, batch: CodexProfileLaunchBatch?,
                                        openTab: (@Sendable (String,String?) throws -> String)?,
-                                       send: @Sendable (String, CodexProfileLaunchBatch.Location?) throws -> Reply) async throws -> String {
+                                       send: @Sendable (String, CodexProfileLaunchBatch.Location?) throws -> Reply,
+                                       requiredTTY: String? = nil) async throws -> String {
         var location = try await batch?.reusableLocation(for: entry.id)
+        if let requiredTTY, location?.tty != requiredTTY {
+            throw TerminalProfileLaunchFailure(.notSent, .unchanged, "복구하던 원래 탭이 닫히거나 바뀌었습니다.")
+        }
         var insertionAnchor = anchor
         var expectedWindow: UInt32?
         if location == nil, let layout = entry.terminalTab, let batch {
