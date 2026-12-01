@@ -32,7 +32,6 @@ import AutoApproveCore
     @State private var applied = Set<String>()
     @State private var loading = true
     @State private var applying = false
-    @State private var changedModels: [String: String] = [:]
     @State private var model = ""
     @State private var effort = ""
     @State private var speed = ""
@@ -62,7 +61,7 @@ import AutoApproveCore
     }
     private var modelIDs: [String] { common(options.values.map { $0.models.map(\.id) }).sorted() }
     private var selectedModels: [CodexSessionModelOptions.Model?] {
-        options.map { id, session in session.models.first { $0.id == (model.isEmpty ? (changedModels[id] ?? session.currentModel) : model) } }
+        options.values.map { session in session.models.first { $0.id == (model.isEmpty ? session.currentModel : model) } }
     }
     private var effortIDs: [String] { common(selectedModels.map { $0?.efforts ?? [] }) }
     private var speedIDs: [String] {
@@ -80,8 +79,8 @@ import AutoApproveCore
             Form {
                 if count(.codex) > 0 {
                     Section("Codex · \(options.count)개 연결") {
-                        picker("모델", value: $model, choices: modelIDs)
-                        picker("추론 수준", value: $effort, choices: effortIDs)
+                        picker("모델", value: $model, choices: modelIDs, current: options.count == 1 ? options.values.first?.currentModel : nil)
+                        picker("추론 수준", value: $effort, choices: effortIDs, current: options.count == 1 ? options.values.first?.currentEffort : nil)
                         picker("속도", value: $speed, choices: speedIDs, speedTitles: true)
                     }.disabled(options.isEmpty)
                 }
@@ -145,9 +144,9 @@ import AutoApproveCore
             loading = false
         }
     }
-    private func picker(_ title: String, value: Binding<String>, choices: [String], speedTitles: Bool = false) -> some View {
+    private func picker(_ title: String, value: Binding<String>, choices: [String], current: String? = nil, speedTitles: Bool = false) -> some View {
         Picker(title, selection: value) {
-            Text("현재 값 유지").tag("")
+            Text(current.map { "현재 값 유지 · " + $0 } ?? "현재 값 유지").tag("")
             ForEach(choices, id: \.self) { choice in
                 Text(speedTitles ? (CodexProcessingSpeed(rawValue: choice)?.title ?? choice) : choice).tag(choice)
             }
@@ -163,9 +162,8 @@ import AutoApproveCore
             do {
                 if session.agent == .codex {
                     guard codexChanged, let expected = options[session.id] else { continue }
-                    try await engine.applyCodexModelSettings(session.id, expected: expected,
+                    options[session.id] = try await engine.applyCodexModelSettings(session.id, expected: expected,
                         model: model.isEmpty ? nil : model, effort: effort.isEmpty ? nil : effort, speed: CodexProcessingSpeed(rawValue: speed))
-                    if !model.isEmpty { changedModels[session.id] = model }
                 } else {
                     let settings = restartSettings(session.agent)
                     guard !settings.isEmpty else { continue }

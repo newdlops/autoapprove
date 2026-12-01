@@ -127,14 +127,20 @@ public struct CodexSessionModelOptions: Sendable {
         public let speeds: Set<CodexProcessingSpeed>
     }
     public let currentModel: String?
+    public let currentEffort: String?
     public let models: [Model]
     let threadID: String
     let home: String
 
-    static func read(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> Self {
+    static func thread(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> JSONObject {
         let result = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])
         guard let row = result["thread"] as? JSONObject, row["id"] as? String == target.threadID,
               CodexQueueTransport.isLoadedRoot(row, cwd: cwd) else { throw AppError.message("원래 대화의 연결을 확인해주세요.") }
+        return row
+    }
+
+    static func read(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> Self {
+        let row = try thread(target, cwd: cwd, connection: connection)
         var params: JSONObject = ["limit": 100]
         if let provider = row["modelProvider"] as? String { params["modelProvider"] = provider }
         var models = [Model](), cursors = Set<String>()
@@ -152,6 +158,6 @@ public struct CodexSessionModelOptions: Sendable {
             guard let cursor = page["nextCursor"] as? String, !cursor.isEmpty, cursors.insert(cursor).inserted else { break }
             params["cursor"] = cursor
         } while true
-        return .init(currentModel: row["model"] as? String, models: models, threadID: target.threadID, home: target.home)
+        return .init(currentModel: row["model"] as? String, currentEffort: row["reasoningEffort"] as? String, models: models, threadID: target.threadID, home: target.home)
     }
 }

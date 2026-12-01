@@ -145,7 +145,10 @@ public enum ProcessEnvironment {
 
     /// The exact process's argv, or nil if the PID now belongs to another process.
     public static func arguments(_ record: ProcessRecord) -> [String]? {
-        procArgs(record).map(parseArguments)
+        arguments(pid: record.pid, started: record.started)
+    }
+    static func arguments(pid: Int32, started: String) -> [String]? {
+        procArgs(pid: pid, started: started).map(parseArguments)
     }
 
     /// Returns nil unless the PID still belongs to the scanned process. Test records and reused
@@ -154,18 +157,18 @@ public enum ProcessEnvironment {
         read(record,names:names)
     }
     static func read(_ record:ProcessRecord,names:Set<String>)->[String:String]? {
-        procArgs(record).map { parse($0, names: names) }
+        procArgs(pid: record.pid, started: record.started).map { parse($0, names: names) }
     }
-    private static func procArgs(_ record: ProcessRecord) -> [UInt8]? {
-        guard record.pid > 0, let started = startDate(record.started) else { return nil }
+    private static func procArgs(pid: Int32, started: String) -> [UInt8]? {
+        guard pid > 0, let started = startDate(started) else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(record.pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
               abs(Double(info.pbi_start_tvsec) - started.timeIntervalSince1970) < 2 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_ARGMAX], limit: Int32 = 0, length = MemoryLayout<Int32>.size
         guard sysctl(&mib, 2, &limit, &length, nil, 0) == 0, limit > 0 else { return nil }
         var bytes = [UInt8](repeating: 0, count: Int(limit)), count = Int(limit)
-        mib = [CTL_KERN, KERN_PROCARGS2, record.pid]
+        mib = [CTL_KERN, KERN_PROCARGS2, pid]
         guard sysctl(&mib, 3, &bytes, &count, nil, 0) == 0 else { return nil }
         return Array(bytes.prefix(count))
     }

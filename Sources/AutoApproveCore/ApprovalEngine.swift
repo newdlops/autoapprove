@@ -9031,12 +9031,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    public func applyCodexModelSettings(_ id: String, expected: CodexSessionModelOptions, model: String?, effort: String?, speed: CodexProcessingSpeed?) async throws {
+    public func applyCodexModelSettings(_ id: String, expected: CodexSessionModelOptions, model: String?, effort: String?, speed: CodexProcessingSpeed?) async throws -> CodexSessionModelOptions {
         try await withCodexSessionSettings(id) { target, cwd, connection in
             guard target.threadID == expected.threadID, target.home == expected.home else {
                 throw AppError.message("선택한 세션의 대화가 바뀌었습니다.")
             }
             let current = try CodexSessionModelOptions.read(target, cwd: cwd, connection: connection)
+            if model == nil, current.currentModel != expected.currentModel {
+                throw AppError.message("설정 창을 연 뒤 모델이 변경되었습니다. 창을 다시 열어 현재 모델의 설정을 확인해주세요.")
+            }
             guard let option = current.models.first(where: { $0.id == (model ?? current.currentModel) }),
                   effort.map(option.efforts.contains) ?? true, speed.map(option.speeds.contains) ?? true else {
                 throw AppError.message("현재 모델이 선택한 설정을 지원하지 않습니다.")
@@ -9045,7 +9048,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let model { params["model"] = model }
             if let effort { params["effort"] = effort }
             if let speed { params["serviceTier"] = speed.rawValue }
-            if params.count > 1 { _ = try connection.request("thread/settings/update", params) }
+            guard params.count > 1 else { return current }
+            _ = try connection.request("thread/settings/update", params)
+            for delay in [0.0, 0.1, 0.3] {
+                try Task.checkCancellation()
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                let row = try CodexSessionModelOptions.thread(target, cwd: cwd, connection: connection)
+                let actualModel = row["model"] as? String
+                let actualEffort = row["reasoningEffort"] as? String
+                if (model == nil || actualModel == model) && (effort == nil || actualEffort == effort) {
+                    return CodexSessionModelOptions(currentModel: actualModel, currentEffort: actualEffort,
+                        models: current.models, threadID: target.threadID, home: target.home)
+                }
+            }
+            throw AppError.message("Codex에 변경 요청을 보냈지만 현재 대화에서 선택한 모델·추론 수준을 확인하지 못했습니다.")
         }
     }
 

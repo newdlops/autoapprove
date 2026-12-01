@@ -73,8 +73,31 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
 
     private func read(_ live: SessionGroupLiveSession, connection: CodexThreadSettingsConnection) -> SessionGroupModelSettings? {
         guard !live.providerIdentityAmbiguous else { return nil }
-        return read(agent: live.session.agent, cwd: live.session.cwd, conversationID: live.conversationID,
-                    home: live.providerHome, includeTier: true, connection: connection)
+        let value = read(agent: live.session.agent, cwd: live.session.cwd, conversationID: live.conversationID,
+                         home: live.providerHome, includeTier: true, connection: connection)
+        guard live.session.agent == .claude || live.session.agent == .agy,
+              let conversation = live.conversationID.flatMap(UUID.init(uuidString:)),
+              let started = ProcessEnvironment.startDate(live.session.started),
+              (value?.recordedAt ?? .distantPast) < started,
+              let argv = ProcessEnvironment.arguments(pid: live.session.pid, started: live.session.started) else { return value }
+        // The relaunch command places explicit model/effort flags immediately before the resume ID.
+        let flag = live.session.agent == .claude ? "--resume" : "--conversation"
+        guard let index = argv.lastIndex(of: flag), index + 1 < argv.count,
+              UUID(uuidString: argv[index + 1]) == conversation else { return value }
+        var end = index, model: String?, effort: String?
+        while end >= 2 {
+            let option = argv[end - 2], argument = argv[end - 1]
+            if option == "--model", model == nil { model = argument }
+            else if option == "--effort", effort == nil { effort = argument }
+            else { break }
+            end -= 2
+        }
+        guard model != nil || effort != nil,
+              (try? TerminalProfileExecutionSettings(model: model, reasoningEffort: effort).validated(agent: live.session.agent.rawValue)) != nil else { return value }
+        var settings = SessionGroupModelSettings(model: model ?? value?.model, reasoningEffort: effort ?? value?.reasoningEffort,
+            source: "session_launch_arguments", recordedAt: started)
+        settings.serviceTier = value?.serviceTier
+        return settings
     }
 
     func read(agent: AgentKind, cwd: String, conversationID: String?, home: String?, includeTier: Bool = false,
@@ -90,14 +113,15 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                 guard (row["id"] as? String).flatMap(UUID.init(uuidString:)) == uuid,
                       let directory = row["cwd"] as? String,
                       URL(fileURLWithPath: directory).resolvingSymlinksInPath().path == URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path else { return nil }
-                if row["reasoningEffort"] != nil {
+                if row["reasoningEffort"] != nil || row["model"] is String {
                     var value = SessionGroupModelSettings(model: row["model"] as? String, reasoningEffort: row["reasoningEffort"] as? String,
                         source: "codex_thread_read", recordedAt: (row["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)))
-                    if includeTier || row["model"] == nil {
+                    if (includeTier && row["serviceTier"] == nil) || row["model"] == nil || row["reasoningEffort"] == nil {
                         let saved = codex(home: home, id: id)
                         if row["model"] == nil { value.model = saved?.model }
+                        if row["reasoningEffort"] == nil { value.reasoningEffort = saved?.reasoningEffort }
                         value.serviceTier = row["serviceTier"] as? String ?? saved?.serviceTier
-                    }
+                    } else { value.serviceTier = row["serviceTier"] as? String }
                     return value
                 }
             }

@@ -17,7 +17,10 @@ import AutoApproveCore
         modelRequest = request
         let observed: [SessionGroupLiveSession]
         if let sessions { observed = sessions }
-        else { observed = (try? await engine.modelDisplaySessions()) ?? [] }
+        else {
+            do { observed = try await engine.modelDisplaySessions() }
+            catch { return }
+        }
         let values = await engine.sessionModelSettings(observed)
         guard !Task.isCancelled, request == modelRequest else { return }
         if settings != values || !modelSessions.elementsEqual(observed, by: { $0.hasSamePresentation(as: $1) }) {
