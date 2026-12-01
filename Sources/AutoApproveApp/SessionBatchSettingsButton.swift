@@ -1,0 +1,174 @@
+import SwiftUI
+import AutoApproveCore
+
+@MainActor struct SessionBatchSettingsButton: View {
+    let engine: ApprovalEngine
+    let sessions: [AgentSession]
+    let refreshed: () async -> Void
+    @State private var targets: [AgentSession] = []
+    @State private var showing = false
+
+    var body: some View {
+        Button("모델·추론 수준·속도 변경…") {
+            targets = sessions
+            showing = true
+        }
+        .disabled(!sessions.contains { $0.agent != .shell && $0.phase != .ended })
+        .sheet(isPresented: $showing) {
+            SessionBatchSettingsSheet(engine: engine, sessions: targets, refreshed: refreshed)
+        }
+    }
+}
+
+@MainActor private struct SessionBatchSettingsSheet: View {
+    let engine: ApprovalEngine
+    let sessions: [AgentSession]
+    let refreshed: () async -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var options: [String: CodexSessionModelOptions] = [:]
+    @State private var errors: [String: String] = [:]
+    @State private var applied = Set<String>()
+    @State private var loading = true
+    @State private var applying = false
+    @State private var changedModels: [String: String] = [:]
+    @State private var model = ""
+    @State private var effort = ""
+    @State private var speed = ""
+
+    @State private var claudeModel = ""
+    @State private var claudeEffort = ""
+    @State private var claudeSpeed = ""
+    @State private var agyModel = ""
+    @State private var agyEffort = ""
+
+    private func count(_ agent: AgentKind) -> Int { sessions.filter { $0.agent == agent && $0.phase != .ended }.count }
+    private func restartSettings(_ agent: AgentKind) -> TerminalProfileExecutionSettings {
+        let name = (agent == .claude ? claudeModel : agyModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        let level = agent == .claude ? claudeEffort : agyEffort
+        return .init(model: name.isEmpty ? nil : name, reasoningEffort: level.isEmpty ? nil : level,
+                     serviceTier: agent == .claude && !claudeSpeed.isEmpty ? claudeSpeed : nil)
+    }
+    private var codexChanged: Bool { !options.isEmpty && (!model.isEmpty || !effort.isEmpty || !speed.isEmpty) }
+    private var hasChanges: Bool {
+        codexChanged || [.claude, .agy].contains { count($0) > 0 && !restartSettings($0).isEmpty }
+    }
+
+    private func common(_ values: [[String]]) -> [String] {
+        guard let first = values.first else { return [] }
+        let others = values.dropFirst().map(Set.init)
+        return first.filter { value in others.allSatisfy { $0.contains(value) } }
+    }
+    private var modelIDs: [String] { common(options.values.map { $0.models.map(\.id) }).sorted() }
+    private var selectedModels: [CodexSessionModelOptions.Model?] {
+        options.map { id, session in session.models.first { $0.id == (model.isEmpty ? (changedModels[id] ?? session.currentModel) : model) } }
+    }
+    private var effortIDs: [String] { common(selectedModels.map { $0?.efforts ?? [] }) }
+    private var speedIDs: [String] {
+        common(selectedModels.map { option in CodexProcessingSpeed.allCases.filter { option?.speeds.contains($0) == true }.map(\.rawValue) })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("세션 실행 설정").font(.title2.bold())
+            Text("선택한 세션 \(sessions.count)개").foregroundStyle(.secondary)
+            Form {
+                if count(.codex) > 0 {
+                    Section("Codex · \(options.count)개 연결") {
+                        picker("모델", value: $model, choices: modelIDs)
+                        picker("추론 수준", value: $effort, choices: effortIDs)
+                        picker("속도", value: $speed, choices: speedIDs, speedTitles: true)
+                    }.disabled(options.isEmpty)
+                }
+                if count(.claude) > 0 {
+                    Section("Claude Code · \(count(.claude))개") {
+                        TextField("모델", text: $claudeModel, prompt: Text("현재 값 유지 · 모델 ID 또는 별칭"))
+                        picker("추론 수준", value: $claudeEffort, choices: ["low", "medium", "high", "xhigh", "max"])
+                        picker("속도", value: $claudeSpeed, choices: ["default", "priority"], speedTitles: true)
+                        Text("Fast는 해당 모델과 계정이 지원할 때 적용됩니다.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if count(.agy) > 0 {
+                    Section("Antigravity · \(count(.agy))개") {
+                        TextField("모델", text: $agyModel, prompt: Text("현재 값 유지 · agy models의 모델 ID"))
+                        picker("추론 수준", value: $agyEffort, choices: ["low", "medium", "high", "xhigh", "max"])
+                    }
+                }
+            }.formStyle(.grouped).disabled(loading || applying)
+            .onChange(of: model) { _, _ in
+                if !effortIDs.contains(effort) { effort = "" }
+                if !speedIDs.contains(speed) { speed = "" }
+            }
+            if count(.claude) + count(.agy) > 0 {
+                Text("Claude Code와 Antigravity는 대기 중인 세션을 같은 대화로 다시 엽니다. 작성 중인 입력은 먼저 저장하세요.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if loading || applying {
+                ProgressView(loading ? "세션별 지원 설정 확인 중…" : "선택한 세션에 적용 중…").controlSize(.small)
+            }
+            if !errors.isEmpty || !applied.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(sessions) { session in
+                            if let reason = errors[session.id] {
+                                Label(session.project + " · " + session.tty + " · " + reason, systemImage: "exclamationmark.circle")
+                            } else if applied.contains(session.id) {
+                                Label(session.project + " · " + session.tty + (session.agent == .codex ? " · 적용 완료" : " · 같은 대화 재시작 요청"), systemImage: "checkmark.circle")
+                            }
+                        }
+                    }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 150)
+            }
+            HStack {
+                Spacer()
+                Button("닫기") { dismiss() }.disabled(applying)
+                Button("적용") { Task { await apply() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(loading || applying || !hasChanges)
+            }
+        }.padding(20).frame(width: 480, height: min(660, 280 + CGFloat([AgentKind.codex, .claude, .agy].filter { count($0) > 0 }.count) * 115)).interactiveDismissDisabled(applying)
+        .task {
+            for session in sessions {
+                guard !Task.isCancelled else { return }
+                guard session.phase != .ended, session.agent != .shell else {
+                    errors[session.id] = "실행 설정을 변경할 수 없는 세션입니다."; continue
+                }
+                guard session.agent == .codex else { continue }
+                do { options[session.id] = try await engine.codexModelOptions(session.id) }
+                catch { errors[session.id] = error.localizedDescription }
+            }
+            loading = false
+        }
+    }
+    private func picker(_ title: String, value: Binding<String>, choices: [String], speedTitles: Bool = false) -> some View {
+        Picker(title, selection: value) {
+            Text("현재 값 유지").tag("")
+            ForEach(choices, id: \.self) { choice in
+                Text(speedTitles ? (CodexProcessingSpeed(rawValue: choice)?.title ?? choice) : choice).tag(choice)
+            }
+        }
+    }
+    private func apply() async {
+        guard !applying else { return }
+        applying = true
+        defer { applying = false }
+        applied.removeAll()
+        for session in sessions {
+            guard session.phase != .ended, session.agent != .shell else { continue }
+            do {
+                if session.agent == .codex {
+                    guard codexChanged, let expected = options[session.id] else { continue }
+                    try await engine.applyCodexModelSettings(session.id, expected: expected,
+                        model: model.isEmpty ? nil : model, effort: effort.isEmpty ? nil : effort, speed: CodexProcessingSpeed(rawValue: speed))
+                    if !model.isEmpty { changedModels[session.id] = model }
+                } else {
+                    let settings = restartSettings(session.agent)
+                    guard !settings.isEmpty else { continue }
+                    try engine.restartSessionApplyingSettings(session.id, settings: settings)
+                }
+                errors.removeValue(forKey: session.id)
+                applied.insert(session.id)
+            } catch { errors[session.id] = error.localizedDescription }
+        }
+        await refreshed()
+    }
+}

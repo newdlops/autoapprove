@@ -91,13 +91,22 @@ public enum SessionRestartCommand {
         return String(value[..<equals]).trimmingCharacters(in: .whitespaces) == "model_reasoning_effort"
     }
 
-    public static func plan(agent: AgentKind, executable: String, argv: [String], conversationID: String, currentSettings: TerminalProfileExecutionSettings? = nil) throws -> Plan {
+    public static func plan(agent: AgentKind, executable: String, argv: [String], conversationID: String, currentSettings: TerminalProfileExecutionSettings? = nil, requestedSettings: TerminalProfileExecutionSettings? = nil) throws -> Plan {
         guard let id = UUID(uuidString: conversationID)?.uuidString.lowercased() else { throw AppError.message("대화 ID를 확인하지 못했습니다.") }
         guard executable.hasPrefix("/"), !executable.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw AppError.message("CLI 실행 파일 경로를 확인하지 못했습니다.")
         }
-        let effort = TerminalProfileExecutionSettings(reasoningEffort: currentSettings?.reasoningEffort)
-        let effortArguments = try effort.arguments(agent: agent.rawValue)
+        let overrides = TerminalProfileExecutionSettings(model: requestedSettings?.model,
+            reasoningEffort: requestedSettings?.reasoningEffort ?? currentSettings?.reasoningEffort)
+        let executionArguments = try overrides.arguments(agent: agent.rawValue)
+        let replacesEffort = overrides.reasoningEffort != nil || (requestedSettings == nil && currentSettings != nil)
+        let fastMode: Bool?
+        switch requestedSettings?.serviceTier {
+        case nil: fastMode = nil
+        case "priority" where agent == .claude: fastMode = true
+        case "default" where agent == .claude: fastMode = false
+        default: throw AppError.message("이 클라이언트에서 지원하는 속도를 선택해주세요.")
+        }
         if agent == .agy {
             var options: [String] = [], index = 0
             while index < argv.count {
@@ -117,9 +126,9 @@ public enum SessionRestartCommand {
                       name != "--conversation" || UUID(uuidString: value) != nil else {
                     throw AppError.message("agy 실행 옵션 값을 확인하지 못했습니다.")
                 }
-                if name != "--conversation", name != "--effort" || currentSettings == nil { options += [name, value] }
+                if name != "--conversation", name != "--effort" || !replacesEffort, name != "--model" || overrides.model == nil { options += [name, value] }
             }
-            return Plan(arguments: [executable] + options + effortArguments + ["--conversation", id], dropped: [])
+            return Plan(arguments: [executable] + options + executionArguments + ["--conversation", id], dropped: [])
         }
         var tokens = argv
         if agent == .codex, let first = tokens.firstIndex(where: { !$0.hasPrefix("-") }) {
@@ -137,6 +146,7 @@ public enum SessionRestartCommand {
             }
         }
         let rules = agent == .codex ? codex : claude
+        var mergedFastMode = false
         var kept: [String] = [], dropped: [String] = [], index = 0
         func values(from start: Int) -> Int { var end = start; while end < tokens.count, !tokens[end].hasPrefix("-") { end += 1 }; return end }
         while index < tokens.count {
@@ -159,7 +169,17 @@ public enum SessionRestartCommand {
                 let consumed = inline ? 1 : 2
                 let oldEffort = agent == .claude ? name == "--effort" :
                     (["-c", "--config"].contains(name) && isEffortOverride(value))
-                if currentSettings == nil || !oldEffort { kept += tokens[index..<index + consumed] }
+                if name == "--settings", let fastMode {
+                    guard var json = (try? JSONSerialization.jsonObject(with: Data(value.utf8))) as? [String: Any] else {
+                        throw AppError.message("기존 Claude 설정 파일을 사용하는 세션에서는 개별 속도를 변경할 수 없습니다.")
+                    }
+                    json["fastMode"] = fastMode
+                    let data = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+                    kept += ["--settings", String(decoding: data, as: UTF8.self)]
+                    mergedFastMode = true
+                } else if !(oldEffort && replacesEffort) && !(name == "--model" && overrides.model != nil) {
+                    kept += tokens[index..<index + consumed]
+                }
                 index += consumed; continue
             }
             if rules.variadic.contains(name) {
@@ -175,7 +195,8 @@ public enum SessionRestartCommand {
             if rules.dropVariadic.contains(name) { let end = inline ? index + 1 : values(from: index + 1); dropped += tokens[index..<end]; index = end; continue }
             throw AppError.message("알 수 없는 실행 옵션(\(name))이 있어 다시 시작하지 않습니다.")
         }
-        kept += effortArguments
+        if let fastMode, !mergedFastMode { kept += ["--settings", fastMode ? #"{"fastMode":true}"# : #"{"fastMode":false}"#] }
+        kept += executionArguments
         let arguments = agent == .codex ? [executable, "resume"] + kept + [id] : [executable] + kept + ["--resume", id]
         return Plan(arguments: arguments, dropped: dropped)
     }
@@ -195,6 +216,7 @@ public struct SessionRestartItem: Codable, Equatable, Identifiable {
     public enum Operation: String, Codable { case restart, resumeWork, recoverMCP, restartForMCP }
     public var operation: Operation?
     public var isMCPRecovery: Bool { operation == .recoverMCP || operation == .restartForMCP }
+    public var requestedSettings: TerminalProfileExecutionSettings?
     public var newSessionID: String?
     public var updatedAt: Date
     public init(id: String, title: String, phase: Phase, message: String, at date: Date = Date()) {

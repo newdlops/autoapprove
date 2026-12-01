@@ -316,11 +316,11 @@ import AutoApproveCore
         })
     }
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
-        SessionRow(session: session, modelLabel: viewUpdates.modelLabel(session.id), paused: engine.snapshot.paused, selected: selection.contains(session.id),
+        SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session.id, agent: session.agent), paused: engine.snapshot.paused, selected: selection.contains(session.id),
             setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
             reveal: { reveal(session) })
             .tag(session.id)
-            .padding(.vertical, 6)
+            .padding(.vertical, 2)
             .help((grouped ? "그룹 안의 순서는 상위 구성원 관계를 따릅니다. 세션 그룹 창에서 바꿀 수 있습니다.\n" : "드래그하면 목록 순서를 바꿉니다.\n")
                 + (session.canReveal ? "더블클릭하면 이 터미널을 열고 강조합니다." : AppHelp.reveal(session, opening: false)))
     }
@@ -443,7 +443,7 @@ import AutoApproveCore
             let canDisable = engine.snapshot.sessions.contains { selection.contains($0.id) && $0.automatic }
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(selection.count)개 세션 선택됨").font(.title2.weight(.semibold))
-                Text("연결된 세션의 자동 승인을 함께 변경합니다.").foregroundStyle(.secondary)
+                SessionBatchSettingsButton(engine: engine, sessions: engine.snapshot.sessions.filter { selection.contains($0.id) }, refreshed: { await viewUpdates.refreshModels(engine) })
                 HStack {
                     Button("자동 승인 켜기") { for id in selection where engine.snapshot.sessions.first(where: { $0.id == id })?.canApprove == true { perform { try engine.setAutomatic(id, enabled: true) } } }
                         .disabled(!canEnable)
@@ -576,66 +576,30 @@ private struct SessionRowDisplay: View, Equatable {
         self.session = display; self.paused = paused; self.selected = selected; self.actions = actions
     }
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(session.project).font(.body.weight(.medium)).lineLimit(1)
-                        .help(session.cwd.isEmpty ? "프로젝트 경로를 확인하고 있습니다." : session.cwd)
-                    if session.unreadNoticeCount > 0 {
-                        Label("\(session.unreadNoticeCount)", systemImage: "bell.fill")
-                            .font(.caption.weight(.semibold)).monospacedDigit().fixedSize()
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
-                            .accessibilityLabel("읽지 않은 알림 \(session.unreadNoticeCount)개")
-                            .help("새 질문·작업 완료 알림 \(session.unreadNoticeCount)개. 세션을 열람하면 배지가 사라집니다.")
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(session.project).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    .help(session.cwd + "\n" + session.displayedTerminalTitle)
+                Spacer(minLength: 2)
+                PhaseLabel(session: session, highlighted: selected).font(.caption2).lineLimit(1)
+                if session.agent != .shell {
+                    Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: actions.setAutomatic))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                        .disabled(!session.canApprove && !session.automatic).help(AppHelp.automatic(session, paused: paused))
+                }
+            }
+            HStack(spacing: 5) {
+                Text(session.agent.title).fixedSize()
+                if session.agent != .shell {
+                    let fields = modelLabel.components(separatedBy: " · ")
+                    Text(fields.first ?? modelLabel).lineLimit(1).truncationMode(.middle)
+                    if fields.count > 1 {
+                        Text(fields.dropFirst().joined(separator: " · ")).lineLimit(1).layoutPriority(1)
                     }
                 }
-                HStack(spacing: 6) {
-                    if let color = session.customization?.color { SessionColorTag(color: color, selected: selected) }
-                    Text(session.displayedTerminalTitle)
-                        .font(.callout.weight(session.customization?.title.isEmpty == false ? .medium : .regular))
-                        .lineLimit(1)
-                }.foregroundStyle(.secondary)
-                    .help(session.displayedTerminalTitle)
-                if let badge = session.sessionGroup { SessionGroupBadgeLabel(badge: badge, selected: selected) }
-                if let note = session.customization?.note, !note.isEmpty {
-                    Label(note, systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1).help(note)
-                }
-                if session.agent != .shell {
-                    Text(modelLabel).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(modelLabel)
-                }
-                GitBranchLabel(session: session, compact: true)
-                HStack(spacing: 6) {
-                    Text(session.agent.title)
-                    Text("·")
-                    Text(session.hostTitle)
-                }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Text("\(session.tty.replacingOccurrences(of: "/dev/", with: "")) · PID \(String(session.pid))")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-                    .help("\(session.tty) · PID \(String(session.pid))\n같은 프로젝트의 여러 터미널을 구분하는 식별자입니다.")
-                PhaseLabel(session: session, highlighted: selected).font(.caption)
-                if !session.backgroundChildren.isEmpty {
-                    Text("백그라운드 \(session.backgroundChildren.count)개 포함")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .help("이 메인 세션에서 시작한 백그라운드 질문과 알림을 함께 표시하며, 자동 승인 설정도 공유합니다.")
-                }
-                if !session.unansweredQuestions.isEmpty {
-                    Label("질문 대기 \(session.unansweredQuestions.count)건", systemImage: "bubble.left.and.bubble.right")
-                        .font(.caption.weight(.medium))
-                        .help("작업 중에도 답변을 기다리는 Codex 질문입니다. 세션 상세에서 모두 확인할 수 있습니다.")
-                } else if session.questions.contains(where: { $0.reply?.phase == .sending }) {
-                    Label("답변 전송 중", systemImage: "arrow.up.circle").font(.caption)
-                        .help(AppHelp.sendingAnswer)
-                }
-            }
-            Spacer(minLength: 4)
-            if session.agent != .shell {
-                Toggle("\(session.project) 자동 승인", isOn: Binding(get: { session.automatic }, set: actions.setAutomatic))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .disabled(!session.canApprove && !session.automatic).help(AppHelp.automatic(session, paused: paused))
-            }
-        }.accessibilityElement(children: .contain)
+            }.font(.caption).foregroundStyle(.secondary).help(modelLabel)
+        }.contentShape(Rectangle())
+            .accessibilityElement(children: .contain)
             .accessibilityAction(named: Text("터미널 열기")) { actions.reveal() }
     }
 }
@@ -785,18 +749,7 @@ private struct SessionDetail: View {
     @State private var automationResetFailed = false
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                if session.agent == .codex, let approvalEngine, session.phase != .ended {
-                    CodexAutomationHoldView(engine:approvalEngine,sessionID:session.id)
-                }
-                if session.agent == .codex, let approvalEngine, session.phase != .ended {
-                    CodexApprovalConnectionView(session:session,engine:approvalEngine)
-                    Divider()
-                }
-                if session.agent == .codex, let approvalEngine {
-                    CodexSessionAccountView(engine:approvalEngine,sessionID:session.id)
-                    Divider()
-                }
+            LazyVStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(session.agent.title).font(.callout.weight(.medium)).foregroundStyle(.secondary)
@@ -809,61 +762,52 @@ private struct SessionDetail: View {
                     }
                     Text(session.project).font(.title.weight(.semibold)).lineLimit(2).textSelection(.enabled)
                         .help(session.cwd.isEmpty ? "프로젝트 경로 미확인" : session.cwd)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if let color = session.customization?.color { SessionColorTag(color: color) }
-                        Text(session.displayedTerminalTitle)
-                            .font(.callout.weight(session.customization?.title.isEmpty == false ? .medium : .regular))
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }.foregroundStyle(.secondary)
-                    if session.customization?.title.isEmpty == false {
-                        Text("원래 제목: \(session.terminalTitle ?? "터미널 제목 미확인")")
-                            .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                }
+                if session.agent == .shell {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("일반 터미널").font(.headline)
+                        Text("이 터미널에서 Claude Code나 Codex를 실행하면 도구의 상태와 자동 승인 설정이 표시됩니다.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if session.terminal == .vscode && !session.canReveal {
+                            Button("VS Code 연결 설정") { connect() }
+                                .help(AppHelp.connections)
+                        }
                     }
-                    Text(session.cwd.isEmpty ? "프로젝트 경로를 확인하지 못했습니다." : session.cwd)
-                        .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    GitBranchLabel(session: session).textSelection(.enabled)
-                    HStack(spacing: 16) { PhaseLabel(session: session); Text("PID \(session.pid)").monospacedDigit().foregroundStyle(.secondary).help(AppHelp.pid); Text(session.terminal.title).foregroundStyle(.secondary) }.font(.callout)
-                    if !session.tty.isEmpty {
-                        Text(session.tty).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                            .help(AppHelp.tty)
-                    }
-                    if session.terminal == .claudeBackground {
-                        Text("Claude가 만든 백그라운드 가상 터미널입니다. 독립된 Terminal 탭으로 열 수 없으며, 원래 Claude 세션에서 확인할 수 있습니다.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let note = session.customization?.note, !note.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label("메모", systemImage: "note.text").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                            Text(note).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        }.padding(.top, 8)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: setAutomatic))
+                                .font(.headline).toggleStyle(.switch).disabled(!session.canApprove && !session.automatic)
+                                .help(AppHelp.automatic(session, paused: paused))
+                            Spacer()
+                            Button {
+                                do { automationResetMessage = try resetAutomation().message; automationResetFailed = false }
+                                catch { automationResetMessage = error.localizedDescription; automationResetFailed = true }
+                            } label: { Label("자동화 초기화·재실행", systemImage: "arrow.clockwise") }
+                                .disabled(session.phase == .ended)
+                                .help("이 세션의 자동 입력 대기와 감지 캐시를 비우고 현재 상태부터 다시 감지합니다. 원본 터미널과 작성 중인 초안은 유지합니다.")
+                        }
+                        if let automationResetMessage {
+                            Text(automationResetMessage).font(.callout)
+                                .foregroundStyle(automationResetFailed ? Color.red : Color.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !session.canApprove { Button("연결 설정") { connect() }.help(AppHelp.connections) }
                     }
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    if let since = session.idleSince, session.phase == .idle {
-                        HStack(spacing: 5) {
-                            Text("대기 감지 후")
-                            Text(since, style: .relative).monospacedDigit()
-                        }.font(.callout.weight(.medium))
-                            .help("앱이 이번 입력 대기를 감지한 뒤의 시간입니다. 앱 재실행 전의 대기 시간은 포함하지 않습니다.")
-                    }
-                    Text(session.activityDetail ?? "연결 후 작업 상태를 확인할 수 있습니다.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    if let resume = session.capacityResume {
-                        CapacityResumeStatus(resume: resume, cancel: cancelCapacityResume)
-                    }
-                    if let progress=session.codexProgressRecovery {
-                        CodexProgressStatusView(progress:progress,paused:paused,automatic:session.automatic,working:session.phase == .working,check:checkCodexProgress,cancel:cancelCodexProgress).padding(.top,8)
-                    }
-                    if let error = session.completionError {
-                        Label(error, systemImage: "bell.slash").font(.caption).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .help("이 세션의 작업 완료를 확인하지 못했습니다. 기록을 다시 읽으면 자동으로 갱신합니다.\n" + error)
-                    }
+                if session.agent == .codex, let approvalEngine, session.phase != .ended {
+                    CodexAutomationHoldView(engine:approvalEngine,sessionID:session.id)
+                }
+                if session.agent == .codex, let approvalEngine {
+                    CodexSessionAccountView(engine:approvalEngine,sessionID:session.id)
                 }
                 Divider()
                 if session.agent != .shell {
                     OSPermissionPolicyView(session:session,status:osPermissionStatus,paused:paused,setAllowed:setOSPermissionAllowed,assign:assignOSPermission,remove:removeOSPermissionTarget,acknowledge:acknowledgeOSPermission)
+                    Divider()
+                }
+                if session.agent == .codex, let approvalEngine, session.phase != .ended {
+                    CodexApprovalConnectionView(session:session,engine:approvalEngine)
                     Divider()
                 }
                 ForEach(([session] + session.backgroundChildren).filter { $0.systemSafety != nil }) { source in
@@ -920,9 +864,77 @@ private struct SessionDetail: View {
                     }
                     Divider()
                 }
+                if session.agent == .codex {
+                    CodexQuestionList(session: session, openingTerminal: openingTerminal, dismiss: dismissQuestion,
+                        reply: replyQuestion, reveal: reveal, beginReply: beginReply, cancelAutomaticReply: cancelAutomaticReply,
+                        drafts: questionDrafts)
+                }
+                Divider()
+                DisclosureGroup("세션 정보") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !session.backgroundChildren.isEmpty {
+                            Text("이 터미널의 백그라운드 \(session.backgroundChildren.count)개에도 같은 자동 승인 설정이 적용됩니다.")
+                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Label(session.channel == .none && session.canApprove ? "백그라운드 훅 연결됨" : session.channel.title, systemImage: session.canApprove ? "link" : "link.badge.plus")
+                            .font(.callout.weight(.medium))
+                            .help(AppHelp.channel(session.channel))
+                        Text(session.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if let color = session.customization?.color { SessionColorTag(color: color) }
+                            Text(session.displayedTerminalTitle)
+                                .font(.callout.weight(session.customization?.title.isEmpty == false ? .medium : .regular))
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }.foregroundStyle(.secondary)
+                        if session.customization?.title.isEmpty == false {
+                            Text("원래 제목: \(session.terminalTitle ?? "터미널 제목 미확인")")
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(session.cwd.isEmpty ? "프로젝트 경로를 확인하지 못했습니다." : session.cwd)
+                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        GitBranchLabel(session: session).textSelection(.enabled)
+                        HStack(spacing: 16) { PhaseLabel(session: session); Text("PID \(session.pid)").monospacedDigit().foregroundStyle(.secondary).help(AppHelp.pid); Text(session.terminal.title).foregroundStyle(.secondary) }.font(.callout)
+                        if !session.tty.isEmpty {
+                            Text(session.tty).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                                .help(AppHelp.tty)
+                        }
+                        if session.terminal == .claudeBackground {
+                            Text("Claude가 만든 백그라운드 가상 터미널입니다. 독립된 Terminal 탭으로 열 수 없으며, 원래 Claude 세션에서 확인할 수 있습니다.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let note = session.customization?.note, !note.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label("메모", systemImage: "note.text").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                Text(note).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            }.padding(.top, 8)
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    if let since = session.idleSince, session.phase == .idle {
+                        HStack(spacing: 5) {
+                            Text("대기 감지 후")
+                            Text(since, style: .relative).monospacedDigit()
+                        }.font(.callout.weight(.medium))
+                            .help("앱이 이번 입력 대기를 감지한 뒤의 시간입니다. 앱 재실행 전의 대기 시간은 포함하지 않습니다.")
+                    }
+                    Text(session.activityDetail ?? "연결 후 작업 상태를 확인할 수 있습니다.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let resume = session.capacityResume {
+                        CapacityResumeStatus(resume: resume, cancel: cancelCapacityResume)
+                    }
+                    if let progress=session.codexProgressRecovery {
+                        CodexProgressStatusView(progress:progress,paused:paused,automatic:session.automatic,working:session.phase == .working,check:checkCodexProgress,cancel:cancelCodexProgress).padding(.top,8)
+                    }
+                    if let error = session.completionError {
+                        Label(error, systemImage: "bell.slash").font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("이 세션의 작업 완료를 확인하지 못했습니다. 기록을 다시 읽으면 자동으로 갱신합니다.\n" + error)
+                    }
+                }
                 if let notices = session.notices, !notices.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("최근 알림").font(.headline)
+                    DisclosureGroup("최근 알림 · \(notices.count)개") {
                         ForEach(notices.prefix(5)) { notice in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -941,68 +953,22 @@ private struct SessionDetail: View {
                     }
                     Divider()
                 }
-                if session.agent == .codex {
-                    CodexQuestionList(session: session, openingTerminal: openingTerminal, dismiss: dismissQuestion,
-                        reply: replyQuestion, reveal: reveal, beginReply: beginReply, cancelAutomaticReply: cancelAutomaticReply,
-                        drafts: questionDrafts)
-                    Divider()
-                }
-                if session.agent == .shell {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("일반 터미널").font(.headline)
-                        Text("이 터미널에서 Claude Code나 Codex를 실행하면 도구의 상태와 자동 승인 설정이 표시됩니다.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        if session.terminal == .vscode && !session.canReveal {
-                            Button("VS Code 연결 설정") { connect() }
-                                .help(AppHelp.connections)
+                if session.agent != .shell {
+                    DisclosureGroup("최근 승인 내역 · \(events.count)건") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button("전체 내역 보기", action: showHistory).controlSize(.small)
+                                .help(AppHelp.history)
+                            if events.isEmpty {
+                                Text("아직 처리한 요청이 없습니다.\n이 세션에서 발생한 승인 내역이 여기에 표시됩니다.").font(.callout).foregroundStyle(.secondary).lineSpacing(4)
+                            }
+                            ForEach(events.prefix(40)) { event in
+                                ApprovalEventDisclosure(event: event)
+                                if event.id != events.prefix(40).last?.id { Divider() }
+                            }
                         }
                     }
-                } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: setAutomatic))
-                        .font(.headline).toggleStyle(.switch).disabled(!session.canApprove && !session.automatic)
-                        .help(AppHelp.automatic(session, paused: paused))
-                    Text(session.canApprove ? (paused ? "전체 일시정지 중입니다. 재개하면 자동 승인이 적용됩니다." : AppHelp.automaticDescription) : "승인 요청을 처리하려면 연결이 필요합니다.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button {
-                        do { automationResetMessage = try resetAutomation().message; automationResetFailed = false }
-                        catch { automationResetMessage = error.localizedDescription; automationResetFailed = true }
-                    } label: { Label("자동화 초기화·재실행", systemImage: "arrow.clockwise") }
-                        .disabled(session.phase == .ended)
-                        .help("이 세션의 자동 입력 대기와 감지 캐시를 비우고 현재 상태부터 다시 감지합니다. 원본 터미널과 작성 중인 초안은 유지합니다.")
-                    if let automationResetMessage {
-                        Text(automationResetMessage).font(.callout)
-                            .foregroundStyle(automationResetFailed ? Color.red : Color.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if !session.backgroundChildren.isEmpty {
-                        Text("이 터미널의 백그라운드 \(session.backgroundChildren.count)개에도 같은 자동 승인 설정이 적용됩니다.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Label(session.channel == .none && session.canApprove ? "백그라운드 훅 연결됨" : session.channel.title, systemImage: session.canApprove ? "link" : "link.badge.plus")
-                        .font(.callout.weight(.medium))
-                        .help(AppHelp.channel(session.channel))
-                    Text(session.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    if !session.canApprove { Button("연결 설정") { connect() }.help(AppHelp.connections) }
                 }
-                Divider()
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text("최근 승인 내역").font(.headline)
-                        Spacer()
-                        Button("전체 내역 보기", action: showHistory).controlSize(.small)
-                            .help(AppHelp.history)
-                    }
-                    if events.isEmpty {
-                        Text("아직 처리한 요청이 없습니다.\n이 세션에서 발생한 승인 내역이 여기에 표시됩니다.").font(.callout).foregroundStyle(.secondary).lineSpacing(4)
-                    }
-                    ForEach(events.prefix(40)) { event in
-                        ApprovalEventDisclosure(event: event)
-                        if event.id != events.prefix(40).last?.id { Divider() }
-                    }
-                }
-                }
-            }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         }.background(Color(nsColor: .textBackgroundColor))
     }
 }

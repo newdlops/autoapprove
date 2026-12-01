@@ -65,7 +65,7 @@ public enum TerminalProfileExecutionSettingsReader {
         guard !live.providerIdentityAmbiguous else { return nil }
         let value = reader.read(agent: live.session.agent, cwd: live.session.cwd, conversationID: live.conversationID,
                                 home: live.providerHome, includeTier: true, connection: CodexThreadSettingsConnection())
-        let settings = TerminalProfileExecutionSettings(model: value?.model, reasoningEffort: value?.reasoningEffort, serviceTier: value?.serviceTier)
+        let settings = TerminalProfileExecutionSettings(model: value?.model, reasoningEffort: value?.reasoningEffort, serviceTier: live.session.agent == .codex ? value?.serviceTier : nil)
         return settings.isEmpty ? nil : try? settings.validated(agent: live.session.agent.rawValue)
     }
 }

@@ -74,7 +74,7 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
     private func read(_ live: SessionGroupLiveSession, connection: CodexThreadSettingsConnection) -> SessionGroupModelSettings? {
         guard !live.providerIdentityAmbiguous else { return nil }
         return read(agent: live.session.agent, cwd: live.session.cwd, conversationID: live.conversationID,
-                    home: live.providerHome, connection: connection)
+                    home: live.providerHome, includeTier: true, connection: connection)
     }
 
     func read(agent: AgentKind, cwd: String, conversationID: String?, home: String?, includeTier: Bool = false,
@@ -96,7 +96,7 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                     if includeTier || row["model"] == nil {
                         let saved = codex(home: home, id: id)
                         if row["model"] == nil { value.model = saved?.model }
-                        value.serviceTier = saved?.serviceTier
+                        value.serviceTier = row["serviceTier"] as? String ?? saved?.serviceTier
                     }
                     return value
                 }
@@ -284,13 +284,17 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
             }
             guard row["type"] as? String == "assistant", let message = row["message"] as? JSONObject else { continue }
             let model = message["model"] as? String ?? row["requestedModel"] as? String
+            let speed = (message["usage"] as? JSONObject)?["speed"] as? String
+            let tier = speed == "fast" ? "priority" : speed == "standard" ? "default" : nil
             if var selection {
+                selection.serviceTier = tier
                 selection.model = SessionGroupModelSettings.token(model)
                 return selection
             }
             let level = row["effort"] as? String ?? row["perTurnEffort"] as? String
-            let value = SessionGroupModelSettings(model: model, reasoningEffort: ["auto", "default"].contains(level) ? nil : level,
+            var value = SessionGroupModelSettings(model: model, reasoningEffort: ["auto", "default"].contains(level) ? nil : level,
                 source: "claude_turn_metadata", recordedAt: (row["timestamp"] as? String).flatMap(date))
+            value.serviceTier = tier
             return value.model == nil && value.reasoningEffort == nil ? nil : value
         }
         return selection

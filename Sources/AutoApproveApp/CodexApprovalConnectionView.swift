@@ -19,42 +19,6 @@ struct CodexApprovalConnectionView: View {
     var body: some View {
         let subagents = liveSubagents
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("서브에이전트").font(.headline)
-                if loaded { Text("\(subagents.count)").font(.caption).foregroundStyle(.secondary) }
-                Spacer()
-                Button("새로고침") { refresh() }.disabled(loading)
-            }
-            if loading && !loaded { ProgressView("서브에이전트 확인 중…").controlSize(.small) }
-            if session.codexActivity == nil {
-                Text("실시간 상태 확인 중…").font(.callout).foregroundStyle(.secondary)
-            } else if subagents.isEmpty {
-                Text("현재 실행 중인 서브에이전트가 없습니다.").font(.callout).foregroundStyle(.secondary)
-            }
-            if session.codexActivity != nil {
-                CodexActivityObservationView(sessionID: session.id, engine: engine) {
-                    if !loaded { loaded = true }
-                    if error != nil { error = nil }
-                }
-                .id(session.id)
-            }
-            ForEach(subagents) { child in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(child.title).font(.callout.weight(.medium)).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(child.phase.title).font(.caption).foregroundStyle(.secondary)
-                    Text(child.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    CodexSubagentGoalView(
-                        read:{try await engine.readCodexSubagentGoal(sessionID:session.id,childID:child.id)},
-                        change:{try await engine.changeCodexSubagentGoal(sessionID:session.id,expected:$0,action:$1,requestID:$2)})
-                        .id(session.id+"/"+(session.codexApprovalBinding?.threadID ?? "")+"/"+child.id)
-                }
-            }
-            if let error {
-                Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
             Button { showConnection.toggle() } label: {
                 Label("대화 연결 확인", systemImage: showConnection ? "chevron.down" : "chevron.right")
             }.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
@@ -87,6 +51,44 @@ struct CodexApprovalConnectionView: View {
                         perform { choices = try await engine.codexApprovalConversations(sessionID: session.id); selection = "" }
                     }.disabled(loading)
                 }.padding(.top, 6)
+            }
+            DisclosureGroup("서브에이전트 · \(subagents.count)개") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Spacer()
+                        Button("새로고침") { refresh() }.disabled(loading)
+                    }
+                    if loading && !loaded { ProgressView("서브에이전트 확인 중…").controlSize(.small) }
+                    if session.codexActivity == nil {
+                        Text("실시간 상태 확인 중…").font(.callout).foregroundStyle(.secondary)
+                    } else if subagents.isEmpty {
+                        Text("현재 실행 중인 서브에이전트가 없습니다.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if session.codexActivity != nil {
+                        CodexActivityObservationView(sessionID: session.id, engine: engine) {
+                            if !loaded { loaded = true }
+                            if error != nil { error = nil }
+                        }
+                        .id(session.id)
+                    }
+                    ForEach(subagents) { child in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(child.title).font(.callout.weight(.medium)).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(child.phase.title).font(.caption).foregroundStyle(.secondary)
+                            Text(child.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            CodexSubagentGoalView(
+                                read:{try await engine.readCodexSubagentGoal(sessionID:session.id,childID:child.id)},
+                                change:{try await engine.changeCodexSubagentGoal(sessionID:session.id,expected:$0,action:$1,requestID:$2)})
+                                .id(session.id+"/"+(session.codexApprovalBinding?.threadID ?? "")+"/"+child.id)
+                        }
+                    }
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
         .task(id: session.id) {

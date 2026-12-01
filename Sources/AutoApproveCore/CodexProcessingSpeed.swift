@@ -119,3 +119,39 @@ package enum CodexSpeedControl {
         }
     }
 }
+
+public struct CodexSessionModelOptions: Sendable {
+    public struct Model: Sendable {
+        public let id: String
+        public let efforts: [String]
+        public let speeds: Set<CodexProcessingSpeed>
+    }
+    public let currentModel: String?
+    public let models: [Model]
+    let threadID: String
+    let home: String
+
+    static func read(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> Self {
+        let result = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])
+        guard let row = result["thread"] as? JSONObject, row["id"] as? String == target.threadID,
+              CodexQueueTransport.isLoadedRoot(row, cwd: cwd) else { throw AppError.message("원래 대화의 연결을 확인해주세요.") }
+        var params: JSONObject = ["limit": 100]
+        if let provider = row["modelProvider"] as? String { params["modelProvider"] = provider }
+        var models = [Model](), cursors = Set<String>()
+        repeat {
+            let page = try connection.request("model/list", params)
+            guard let items = page["data"] as? [JSONObject] else { throw AppError.message("모델 목록을 읽지 못했습니다.") }
+            for item in items {
+                guard let id = item["model"] as? String ?? item["id"] as? String else { continue }
+                let efforts = (item["supportedReasoningEfforts"] as? [JSONObject])?.compactMap { $0["reasoningEffort"] as? String } ?? []
+                let tiers = (item["serviceTiers"] as? [JSONObject])?.compactMap { $0["id"] as? String } ?? []
+                let legacy = item["additionalSpeedTiers"] as? [String] ?? []
+                let speeds = Set((tiers.isEmpty ? legacy : tiers).compactMap { CodexProcessingSpeed(rawValue: CodexProcessingSpeed.normalized($0)) }).union([.standard])
+                models.append(.init(id: id, efforts: efforts, speeds: speeds))
+            }
+            guard let cursor = page["nextCursor"] as? String, !cursor.isEmpty, cursors.insert(cursor).inserted else { break }
+            params["cursor"] = cursor
+        } while true
+        return .init(currentModel: row["model"] as? String, models: models, threadID: target.threadID, home: target.home)
+    }
+}

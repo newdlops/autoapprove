@@ -34,6 +34,13 @@ import AutoApproveCore
         }
     }
 
+    func compactModelLabel(_ id: String, agent: AgentKind) -> String {
+        let value = settings[id]
+        let raw = value?.serviceTier
+        let speed = raw.flatMap { CodexProcessingSpeed(rawValue: $0 == "fast" ? "priority" : $0)?.title } ?? raw
+        return [value?.model ?? "모델 미확인", value?.reasoningEffort ?? "추론 미확인", speed ?? (agent != .agy ? "속도 미확인" : "속도 —")].joined(separator: " · ")
+    }
+
     func modelLabel(_ sessionID: String?) -> String {
         let value = sessionID.flatMap { settings[$0] }
         return (value?.model ?? "모델 미확인") + " · 추론 " + (value?.reasoningEffort ?? "미확인")

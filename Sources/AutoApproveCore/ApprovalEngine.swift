@@ -6248,16 +6248,28 @@ private struct ScreenAnalysisStorageKey: Hashable {
         startSessionOperation(ids, operation: restartCLI ? .restartForMCP : .recoverMCP)
     }
 
-    private func startSessionOperation(_ ids: [String], operation: SessionRestartItem.Operation) -> SessionRestartProgress {
+    public func restartSessionApplyingSettings(_ id: String, settings: TerminalProfileExecutionSettings) throws {
+        guard let session = sessions[id], [.claude, .agy].contains(session.agent),
+              session.phase == .idle, !session.pendingInTerminal, sessionRestartTasks[id] == nil else {
+            throw AppError.message("세션이 대기 상태가 되면 다시 적용해주세요.")
+        }
+        guard let host = ScreenHost(kind: session.terminal), screenConnections[host]?.enabled == true,
+              screenAdapters[host]?.restart != nil else { throw AppError.message("같은 탭에서 재시작할 수 있는 터미널 연결이 필요합니다.") }
+        _ = try TerminalProfileExecutionSettings(model: settings.model, reasoningEffort: settings.reasoningEffort).validated(agent: session.agent.rawValue)
+        _ = startSessionOperation([id], operation: .restart, requestedSettings: settings)
+    }
+
+    private func startSessionOperation(_ ids: [String], operation: SessionRestartItem.Operation, requestedSettings: TerminalProfileExecutionSettings? = nil) -> SessionRestartProgress {
         let ids = Array(Set(ids)).sorted().filter { sessionRestartTasks[$0] == nil }
         let now = Date()
         guard !ids.isEmpty else { return snapshot.sessionRestart ?? SessionRestartProgress(items: [], startedAt: now) }
-        var items = (snapshot.sessionRestart?.items ?? []).filter { !ids.contains($0.id) && ($0.phase == .done || !$0.phase.isFinished) }
+        var items = (snapshot.sessionRestart?.items ?? []).filter { !ids.contains($0.id) && (requestedSettings != nil || $0.phase == .done || !$0.phase.isFinished) }
         for id in ids {
             guard let session = sessions[id], session.phase != .ended, session.agent != .shell else { continue }
             items.append(SessionRestartItem(id: id, title: session.displayedTerminalTitle, phase: .waiting, message: "대화와 종료할 CLI를 확인하고 있습니다.", at: now))
             items[items.count - 1].operation = operation
-            sessionRestartTasks[id] = Task { [weak self] in await self?.runSessionRestart(id, operation: operation) }
+            items[items.count - 1].requestedSettings = requestedSettings
+            sessionRestartTasks[id] = Task { [weak self] in await self?.runSessionRestart(id, operation: operation, requestedSettings: requestedSettings) }
         }
         let progress = SessionRestartProgress(items: items, startedAt: now)
         snapshot.sessionRestart = progress
@@ -6277,7 +6289,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let failed = snapshot.sessionRestart?.items.filter { $0.phase == .failed && sessions[$0.id]?.phase != .ended && sessions[$0.id] != nil }.map(\.id) ?? []
         guard !failed.isEmpty else { return }
         let rows = snapshot.sessionRestart?.items ?? []
-        for (mode, items) in Dictionary(grouping: rows.filter { failed.contains($0.id) && !$0.isMCPRecovery }, by: { $0.operation ?? .resumeWork }) {
+        for item in rows where failed.contains(item.id) && item.requestedSettings != nil {
+            _ = startSessionOperation([item.id], operation: .restart, requestedSettings: item.requestedSettings)
+        }
+        for (mode, items) in Dictionary(grouping: rows.filter { failed.contains($0.id) && !$0.isMCPRecovery && $0.requestedSettings == nil }, by: { $0.operation ?? .resumeWork }) {
             _ = startSessionOperation(items.map(\.id), operation: mode)
         }
     }
@@ -6316,7 +6331,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return false
     }
 
-    private func runSessionRestart(_ id: String, operation: SessionRestartItem.Operation) async {
+    private func runSessionRestart(_ id: String, operation: SessionRestartItem.Operation, requestedSettings: TerminalProfileExecutionSettings?) async {
         let recovery = operation == .recoverMCP || operation == .restartForMCP
         let resume = operation == .resumeWork
         defer {
@@ -6387,7 +6402,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard let argv = await Task.detached(operation: { argumentsReader(process) }).value, !argv.isEmpty else {
             return fail("CLI의 실행 옵션을 읽지 못했습니다.")
         }
-        do { _ = try SessionRestartCommand.plan(agent: original.agent, executable: executable, argv: Array(argv.dropFirst()), conversationID: UUID().uuidString) }
+        do { _ = try SessionRestartCommand.plan(agent: original.agent, executable: executable, argv: Array(argv.dropFirst()), conversationID: UUID().uuidString, requestedSettings: requestedSettings) }
         catch { return fail(error.localizedDescription) }
 
         guard !Task.isCancelled, !remoteInputStopped else { return }
@@ -6436,7 +6451,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var plan: SessionRestartCommand.Plan
         do {
             plan = try SessionRestartCommand.plan(agent: original.agent, executable: codexContext?.executable ?? executable,
-                argv: Array(argv.dropFirst()), conversationID: conversation, currentSettings: currentSettings ?? .init())
+                argv: Array(argv.dropFirst()), conversationID: conversation, currentSettings: currentSettings ?? .init(), requestedSettings: requestedSettings)
         } catch { return fail(error.localizedDescription) }
         if original.agent == .claude {
             if recovery && !plan.arguments.contains("--strict-mcp-config") {
@@ -6468,7 +6483,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             command = SessionExitRecovery.commandLine(quoted, for: shell)
         }
         catch {return fail(error.localizedDescription)}
-        if process.isForeground {
+        if requestedSettings == nil, process.isForeground {
             let job = records.filter { $0.tty == process.tty && $0.processGroup == process.processGroup }.map(\.pid)
             let target = ScreenTarget(tty: original.tty, handle: original.screenHandle, jobPIDs: job, sourcePID: process.pid, sourceStarted: process.started)
             updateRestart(id, .waiting, "원래 CLI에 Esc로 중단을 요청하고 같은 대화로 다시 시작합니다.")
@@ -6504,6 +6519,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let inputTargetTTY = nativeKeyboardActivity.inputTargetTTY
             let focusedTTY = await Task.detached(priority:.userInitiated) {inputTargetTTY(.terminal)}.value
             guard focusedTTY == original.tty else {return fail("다른 Terminal 탭을 사용 중이어서 원래 CLI를 유지했습니다. 대상 탭을 선택하거나 다른 앱으로 이동한 뒤 다시 시도해주세요.")}
+        }
+        if requestedSettings != nil {
+            let target = ScreenTarget(tty: original.tty, handle: original.screenHandle,
+                jobPIDs: records.filter { $0.tty == process.tty && $0.processGroup == process.processGroup }.map(\.pid),
+                sourcePID: process.pid, sourceStarted: process.started)
+            do {
+                let screen = try await adapter.readForValidation([target], host: host).screens.first { $0.tty == target.tty }
+                guard let contents = screen?.contents,
+                      original.agent == .claude ? ClaudeComposerReadiness.isEmpty(contents) : AgyComposerReadiness.isEmpty(contents),
+                      sessions[id]?.phase == .idle, sessions[id]?.pendingInTerminal == false else {
+                    return fail("입력창이 비어 있고 세션이 대기 중일 때 다시 적용해주세요.")
+                }
+            } catch { return fail(error.localizedDescription) }
+            guard !Task.isCancelled, !remoteInputStopped else { return }
         }
         let recoveryStarted = Date()
         updateRestart(id, .exiting, "선택한 CLI에 종료 신호를 보내고 있습니다.")
@@ -8989,6 +9018,38 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     public func codexSessionSpeed(_ id: String, expected: CodexSpeedSettings? = nil,
                                   change: CodexProcessingSpeed? = nil) async throws -> CodexSpeedSettings {
+        try await withCodexSessionSettings(id) { target, cwd, connection in
+            try CodexSpeedControl.settings(home: target.home, threadID: target.threadID, cwd: cwd, expected: expected, change: change) {
+                try connection.request($0, $1, classifyError: true)
+            }
+        }
+    }
+
+    public func codexModelOptions(_ id: String) async throws -> CodexSessionModelOptions {
+        try await withCodexSessionSettings(id) { target, cwd, connection in
+            try CodexSessionModelOptions.read(target, cwd: cwd, connection: connection)
+        }
+    }
+
+    public func applyCodexModelSettings(_ id: String, expected: CodexSessionModelOptions, model: String?, effort: String?, speed: CodexProcessingSpeed?) async throws {
+        try await withCodexSessionSettings(id) { target, cwd, connection in
+            guard target.threadID == expected.threadID, target.home == expected.home else {
+                throw AppError.message("선택한 세션의 대화가 바뀌었습니다.")
+            }
+            let current = try CodexSessionModelOptions.read(target, cwd: cwd, connection: connection)
+            guard let option = current.models.first(where: { $0.id == (model ?? current.currentModel) }),
+                  effort.map(option.efforts.contains) ?? true, speed.map(option.speeds.contains) ?? true else {
+                throw AppError.message("현재 모델이 선택한 설정을 지원하지 않습니다.")
+            }
+            var params: JSONObject = ["threadId": target.threadID]
+            if let model { params["model"] = model }
+            if let effort { params["effort"] = effort }
+            if let speed { params["serviceTier"] = speed.rawValue }
+            if params.count > 1 { _ = try connection.request("thread/settings/update", params) }
+        }
+    }
+
+    private func withCodexSessionSettings<T: Sendable>(_ id: String, operation: @escaping @Sendable (CodexReplyTarget, String, CodexQueueConnection) throws -> T) async throws -> T {
         guard let session = sessions[id], session.agent == .codex, session.phase != .ended else {
             throw AppError.message("실행 중인 Codex 세션을 선택해주세요.")
         }
@@ -9000,8 +9061,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw AppError.message("이 대화의 속도를 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.")
             }
             let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
-            return try CodexSpeedControl.settings(home: target.home, threadID: target.threadID, cwd: session.cwd,
-                                                  expected: expected, change: change) { try connection.request($0, $1, classifyError: true) }
+            return try operation(target, session.cwd, connection)
         }.value
         try validateCodexQueueSession(session, threadID: target.threadID)
         return result
