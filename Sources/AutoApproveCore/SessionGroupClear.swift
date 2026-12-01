@@ -13,6 +13,7 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public var savedID: String
     public var afterID: String?
     var processVerifiedBefore: Bool?
+    var issuedAt: Date?
     public var verifiedAt: Date?
     public var phase: String = "waiting"
     public var detail: String?
@@ -62,6 +63,7 @@ public struct SessionGroupClearOperation: Codable, Equatable, Sendable, Identifi
         ["requestID": id.uuidString, "groupID": groupID.uuidString, "done": done,
          "scope": selectedMemberID == nil ? "group" : "member", "memberID": selectedMemberID?.uuidString as Any? ?? NSNull(),
          "status": !done ? "running" : targets.allSatisfy({ $0.phase == "completed" }) ? "completed" : "needs_review",
+         "newConversationID": (selectedMemberID != nil && targets.count == 1 && targets[0].phase == "completed" ? targets[0].afterID : nil) as Any? ?? NSNull(),
          "updated": targets.filter { $0.phase == "completed" }.count, "total": targets.count,
          "members": targets.map(\.json), "transport": "local_terminal", "networkRequired": false]
     }

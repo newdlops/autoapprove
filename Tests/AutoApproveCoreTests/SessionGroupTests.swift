@@ -1145,7 +1145,7 @@ extension ApprovalTests {
         let outstandingClear = UUID().uuidString
         writer.show(empty, on: worker.session.tty)
         let countBeforeReport = writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count
-        _ = try await memberAction("clear_group_member", ["requestID": outstandingClear])
+        _ = try await memberAction("clear_group_member", ["requestID": outstandingClear, "waitSeconds": 0])
         try await Task.sleep(for: .milliseconds(350))
         try expectEqual(writer.writes(to: worker.session.tty).filter { $0.contains("/clear") }.count, countBeforeReport, "An idle composer is not a completion report")
         do { _ = try await assign("예약보다 먼저 시작 금지"); throw AppError.message("Bypassed a pending clear") }

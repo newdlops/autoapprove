@@ -130,11 +130,15 @@ extension ApprovalTests {
         let clearMember = tools.first(where:{$0["name"] as? String=="clear_group_member"})!
         try expectEqual((clearMember["annotations"] as? JSONObject)?["destructiveHint"] as? Bool,true)
         try expectEqual((clearMember["inputSchema"] as? JSONObject)?["required"] as? [String],["groupID","memberID","requestID"])
-        for (profile, count) in [(MCPToolProfile.orchestrator, 40), (.worker, 22), (.desktop, 9)] {
+        for (profile, count) in [(MCPToolProfile.orchestrator, 40), (.worker, 23), (.desktop, 9)] {
             let list = AutoApproveMCPServer.response(["jsonrpc": "2.0", "id": 1, "method": "tools/list"], profile: profile) { _, _ in [:] }
             let visible = (list?["result"] as? JSONObject)?["tools"] as? [JSONObject] ?? []
             let names = Set(visible.compactMap { $0["name"] as? String })
             try expectEqual(names.count, count)
+            if profile == .worker {
+                try expect(names.contains("get_group_clear_status"))
+                try expectFalse(names.contains("clear_group_member"))
+            }
             for tool in tools {
                 let name = tool["name"] as! String
                 var dispatched = false

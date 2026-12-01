@@ -525,6 +525,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: native keyboard focus rejects changed or ambiguous targets",tests.testKeyboardTargetReadRejectsChangingAndAmbiguousFocus),
             ("Session groups: tab labels target exact members and preserve active work",tests.testGroupTabLabelUsesExactMemberAndPreservesWork),
             ("Session groups: native tab label scripts never type input or change body colors",tests.testNativeTabLabelScriptsDoNotWriteInputOrChangeAppearance),
+            ("Session groups: waiting leader and new MCP session receive the verified clear ID",tests.testGroupClearReturnsVerifiedThreadToWaitingLeaderAndNewSession),
             ("Session groups: clear recovery queries identity without replaying clear",tests.testGroupClearRecoveryQueriesIdentityWithoutReplayingClear),
             ("Session groups: bulk refresh atomically follows swapped terminals", tests.testBulkRefreshSwappedTerminals),
             ("Session groups: all agents follow the current terminal conversation",tests.testGroupRefreshFollowsCurrentTerminal),

@@ -9,7 +9,7 @@ public enum MCPToolProfile: String {
         case .all: return true
         case .orchestrator: return name.contains("_group") || ["ask_user", "get_user_answers", "get_diagnostics"].contains(name)
         case .worker:
-            return name.hasPrefix("desktop_") || ["get_session_groups", "get_group_status", "get_group_topology", "manage_group_subgroup", "reconnect_group_member",
+            return name.hasPrefix("desktop_") || ["get_session_groups", "get_group_status", "get_group_clear_status", "get_group_topology", "manage_group_subgroup", "reconnect_group_member",
                 "send_group_message", "ask_group_question", "reply_group_question", "get_group_messages", "ack_group_messages",
                 "wait_group_dependencies", "update_group_wait", "complete_group_task", "set_group_member_title"].contains(name)
         case .desktop: return name.hasPrefix("desktop_") || name == "get_diagnostics"
@@ -22,7 +22,7 @@ public enum MCPToolProfile: String {
             parts.append("같은 Mac의 그룹 도구로 통신하세요. Codex 서브에이전트는 get_session_groups를 인자 없이 호출하고 conversationID를 생략하세요. 메시지는 원래 구성원 명의로 전달됩니다. 다른 스레드·전송 경로로 우회하지 마세요. 필수 대기는 wait_group_dependencies 또는 ask_group_question(blocksProgress=true), 자유 질문 회신은 reply_group_question(inReplyTo: 원래 messageID)입니다. 터미널 본문은 그대로 사용하고 참조만 받으면 get_group_messages로 원문을 읽으세요. 상태 점검은 get_group_status(view: overview), 장문 발신은 includeReceiptText=false를 쓰세요. 배정·재개에 연결된 최종 응답은 자동 보고됩니다. 그룹장은 권한 요청을 category=permissionRequest로 구분하고 priority=urgent부터 처리하세요. 첫 줄에 결과와 남은 문제를 적으세요.")
         }
         if self == .all || self == .orchestrator {
-            parts.append("그룹장의 서브에이전트도 assign_group_task로 직속 작업을 배정할 수 있습니다. 그룹장 본인은 다음 과제 전에 보고에서 결과·도구 파일 경로를 확인하고 clear_group_member를 호출하세요. get_group_clear_status가 running이면 기다리고, 실패하면 원인을 확인한 뒤 새 requestID로 재요청하세요. 완료 후 인계 경로와 함께 배정하세요. 승인 응답은 본인이 처리하세요. 현재 선택지·위임된 승인만 answer_group_question으로 처리하세요. ask_user 뒤 get_user_answers에서 명시적 응답을 확인하세요.")
+            parts.append("그룹장의 서브에이전트도 assign_group_task로 직속 작업을 배정할 수 있습니다. 그룹장 본인은 다음 과제 전에 보고에서 결과·도구 파일 경로를 확인하고 clear_group_member를 호출하세요. clear_group_member가 completed이면 newConversationID로 초기화가 확인됩니다. running이면 같은 requestID로 get_group_clear_status(waitSeconds:20)를 호출하세요. 실패하면 원인을 확인한 뒤 새 requestID로 재요청하세요. 완료 후 인계 경로와 함께 배정하세요. 승인 응답은 본인이 처리하세요. 현재 선택지·위임된 승인만 answer_group_question으로 처리하세요. ask_user 뒤 get_user_answers에서 명시적 응답을 확인하세요.")
         }
         if self != .orchestrator { parts.append("desktop_ 도구로 사용자 포커스·마우스를 유지하며 백그라운드에서 조작하세요.") }
         if self == .all { parts.append("사용자가 원할 때만 화면 공유를 시작하고 시험 뒤 종료하세요.") }
@@ -106,8 +106,8 @@ public enum AutoApproveMCPServer {
                  ["groupID", "memberID", "choice"]),
             tool("clear_session_group", "그룹 전체(자신은 마지막)를 /clear하고 대화 ID를 갱신합니다. 그룹장이 있으면 그룹장만 가능합니다. 같은 요청은 같은 requestID로 재시도하세요. 접수 뒤 현재 응답을 끝내고 get_group_clear_status에서 완료를 확인하세요.",
                  ["groupID": string, "requestID": string, "conversationID": string], ["groupID", "requestID"], destructive:true),
-            tool("clear_group_member", "지정한 구성원만 /clear하고 ID를 갱신합니다. 그룹장이 있으면 그룹장만 가능합니다. 다른 구성원은 별도로 접수하며, 진행 중인 같은 대상은 기존 초기화에 연결합니다. 진행 중인 작업의 결과 보고 후 다음 과제보다 먼저 초기화합니다. 접수 확인에는 같은 requestID를 쓰세요. 실패 뒤 새 시도에는 새 requestID가 필요합니다. 자신이면 현재 응답을 끝내고 get_group_clear_status로 완료를 확인하세요.",
-                 ["groupID": string, "memberID": string, "requestID": string, "conversationID": string], ["groupID", "memberID", "requestID"], destructive:true),
+            tool("clear_group_member", "그룹장이 대상의 현재 과제 보고 후 /clear하고 새 ID를 저장합니다. 다른 구성원은 기본 6초간 기다립니다. completed면 newConversationID를 사용하세요. running이면 같은 requestID로 상태를 조회하세요. 실패 후 재시도는 새 requestID입니다. 자신이면 접수 즉시 반환하므로 현재 응답을 끝내세요.",
+                 ["groupID": string, "memberID": string, "requestID": string, "waitSeconds": ["type":"integer","minimum":0,"maximum":20], "conversationID": string], ["groupID", "memberID", "requestID"], destructive:true),
             tool("get_group_topology", "그룹장이 자신의 groupID로 관리 가능한 산하 그룹과 구성원의 상위 연결을 조회합니다. targetGroupID를 지정하면 그 그룹만 조회합니다.",
                  ["groupID":string, "targetGroupID":string, "conversationID":string], ["groupID"], readOnly:true),
             tool("set_group_relationship", "그룹장이 자기 groupID와 변경할 targetGroupID를 지정합니다. action은 connect 또는 disconnect. 구성원 간에는 memberID(하위)와 parentMemberID(상위), 그룹 간에는 parentGroupID를 사용합니다. 다중 상위와 순환을 지원합니다.",
@@ -116,8 +116,8 @@ public enum AutoApproveMCPServer {
                  ["groupID": string, "memberID": string, "title": string, "role": string, "conversationID": string], ["groupID", "memberID", "title"]),
             tool("set_group_member_tab_color", "원래 탭 제목에 색상 표식을 적용합니다. default는 표식을 제거합니다. 그룹장이 있으면 그룹장만 가능합니다.",
                  ["groupID": string, "memberID": string, "color": ["type":"string","enum":SessionColor.allCases.map(\.rawValue) + ["default"]], "conversationID": string], ["groupID", "memberID", "color"]),
-            tool("get_group_clear_status", "초기화 진행과 새 대화 ID를 조회합니다. requestID 생략 시 진행 중인 요청을 우선 조회합니다. done과 completed를 확인하세요. needs_review이면 해당 터미널을 확인하세요.",
-                 ["groupID": string, "requestID": string, "conversationID": string], ["groupID"], readOnly:true),
+            tool("get_group_clear_status", "같은 requestID로 완료와 새 ID를 조회합니다. waitSeconds는 0~20초(기본 0)입니다. completed이면 개별 요청은 newConversationID, 그룹 요청은 members의 conversationID를 사용하세요. conversationID 인자는 생략하세요.",
+                 ["groupID": string, "requestID": string, "waitSeconds": ["type":"integer","minimum":0,"maximum":20], "conversationID": string], ["groupID"], readOnly:true),
             tool("get_diagnostics", "이 Mac의 AutoApprove·Codex 서버·세션 연결·권한·현재/과거 재연결 기록을 읽기 전용으로 조회합니다. 기존 작업을 중단하거나 진단용 Codex를 실행하지 않습니다.",readOnly:true),
             tool("list_screens", "Mac의 공유 가능한 전체 화면과 창 ID를 조회합니다. 화면 녹음 권한이 없으면 Mac에서 허용하도록 안내합니다. 캡처를 시작하지 않습니다.", readOnly: true),
             tool("start_screen_share", "사용자가 테스트 화면을 볼 때만 호출하세요. 기본은 Mac 전체 화면이며 휴대폰 웹에 게시합니다. 시험이 끝나면 stop_screen_share를 호출하세요. 최대 15분입니다.",

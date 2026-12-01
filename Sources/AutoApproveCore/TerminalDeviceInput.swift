@@ -26,7 +26,7 @@ public enum TerminalDeviceInput {
             ClaudeComposerReadiness.isEmpty(screen) && ActivityDetector.detect(screen,agent:agent).phase != .working
         guard [.message, .submit].contains(input.kind), codexReady || claudeClear || (agent == .agy && AgyComposerReadiness.isEmpty(screen)),
               !RemoteMessageReadiness.hasMenu(screen, agent: agent) else { return .agentMissing }
-        let fixedCommand = claudeClear || (agent == .codex && (input.text == "/status" ||
+        let fixedCommand = claudeClear || (agent == .codex && (["/status", "/pwd"].contains(input.text) ||
             (input.text == "/clear" && CodexProgressScreen.ready(screen))))
         let text = fixedCommand ? input.text : "\u{1b}[200~" + input.text + "\u{1b}[201~"
         return try writeToTab(target: target, screen: screen, agent: agent, text: text, fixedCommand: fixedCommand,

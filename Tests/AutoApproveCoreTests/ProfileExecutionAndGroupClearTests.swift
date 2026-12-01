@@ -4,18 +4,6 @@ import JavaScriptCore
 import TerminalInputSupport
 import AutoApproveCore
 
-/// The caller is cleared last. During the brief UUID transition, strict
-/// membership intentionally rejects reads until the new ID is verified/saved.
-@MainActor private func clearFixtureAction(_ engine:ApprovalEngine,_ args:JSONObject) async throws -> JSONObject {
-    for attempt in 0..<30 {
-        do {return try await engine.mcpAction(args)}
-        catch let error as RemoteHTTPError where args["tool"] as? String == "get_group_clear_status" && error.status == 403 && attempt < 29 {
-            try await Task.sleep(for:.milliseconds(100))
-        }
-    }
-    throw AppError.message("The caller's refreshed membership did not become available")
-}
-
 private final class GroupClearFixture: @unchecked Sendable {
     private let lock = NSLock()
     var records: [ProcessRecord]
@@ -126,7 +114,7 @@ extension ApprovalTests {
                 try Self.evaluateBackgroundScript(script,tty:probe.tty,raw:raw,agent:agent,conflict:true)
             })
             try expectEqual(conflict,.screenChanged,"Disagreeing aliases must never select an arbitrary input target")
-            for command in agent == .codex ? ["/clear", "/status"] : ["/clear"] {
+            for command in agent == .codex ? ["/clear", "/status", "/pwd"] : ["/clear"] {
                 let sent = try TerminalDeviceInput.deliverBackground(target: probe, screen: raw, agent: agent,
                     input: .init(kind: .submit, text: command), captureIdentity: { identities[$0]! }, run: { script in
                         let js = JSContext()!
@@ -180,7 +168,7 @@ extension ApprovalTests {
             try SessionGroupStore(directory:directory).save([group])
             fixture.setActiveTTY(sessions[0].tty)
             func call(_ tool:String,member:Int,request:UUID) async throws -> JSONObject {
-                try await clearFixtureAction(engine,["owner":UUID().uuidString,"tool":tool,"groupID":group.id.uuidString,"memberID":members[member].id.uuidString,"requestID":request.uuidString,"sessionID":sessions[0].id])
+                try await engine.mcpAction(["owner":UUID().uuidString,"tool":tool,"groupID":group.id.uuidString,"memberID":members[member].id.uuidString,"requestID":request.uuidString,"sessionID":sessions[0].id])
             }
             let request=UUID();_ = try await call("clear_group_member",member:1,request:request)
             var result:JSONObject=[:]
@@ -316,7 +304,7 @@ extension ApprovalTests {
             _ = try box.enqueue(groupID: group.id, senderID: members[1].id, recipientID: members[0].id, kind: .message, text: "retained")
             var request = UUID().uuidString
             func call(_ tool: String, caller: Int = 0, requestID: String? = nil) async throws -> JSONObject {
-                try await clearFixtureAction(engine,["owner": UUID().uuidString, "tool": tool, "groupID": group.id.uuidString, "requestID": requestID ?? request, "sessionID": sessions[caller].id])
+                try await engine.mcpAction(["owner": UUID().uuidString, "tool": tool, "groupID": group.id.uuidString, "requestID": requestID ?? request, "sessionID": sessions[caller].id])
             }
             do { _ = try await call("clear_session_group", caller: 2); throw AppError.message("Outside caller reset a group") } catch is RemoteHTTPError { }
             do { _ = try await call("clear_session_group", caller: 1); throw AppError.message("Child reset its leader") } catch is RemoteHTTPError { }
@@ -328,8 +316,8 @@ extension ApprovalTests {
             _ = try await call("clear_session_group")
             do { _ = try await call("clear_session_group", requestID: UUID().uuidString); throw AppError.message("Overlapping reset accepted") } catch is RemoteHTTPError { }
             let memberAlias = UUID().uuidString
-            let memberReceipt = try await clearFixtureAction(engine, ["owner": UUID().uuidString, "tool": "clear_group_member",
-                "groupID": group.id.uuidString, "requestID": memberAlias, "sessionID": sessions[0].id, "memberID": members[1].id.uuidString])
+            let memberReceipt = try await engine.mcpAction(["owner": UUID().uuidString, "tool": "clear_group_member",
+                "groupID": group.id.uuidString, "requestID": memberAlias, "waitSeconds": 0, "sessionID": sessions[0].id, "memberID": members[1].id.uuidString])
             try expectEqual(memberReceipt["activeRequestID"] as? String, request)
             try expectEqual(memberReceipt["total"] as? Int, 1)
             try expectEqual(try await call("get_group_clear_status", requestID: memberAlias)["memberID"] as? String, members[1].id.uuidString)
@@ -350,7 +338,7 @@ extension ApprovalTests {
                 try await Task.sleep(for: .milliseconds(100))
             }
             try expectEqual(result["status"] as? String, "completed", String(describing: result))
-            let latest = try await clearFixtureAction(engine,["owner":UUID().uuidString,"tool":"get_group_clear_status","groupID":group.id.uuidString,"sessionID":sessions[0].id])
+            let latest = try await engine.mcpAction(["owner":UUID().uuidString,"tool":"get_group_clear_status","groupID":group.id.uuidString,"sessionID":sessions[0].id])
             try expectEqual((latest["requestID"] as? String)?.lowercased(),request.lowercased())
             try expectEqual(fixture.counts(), [1,1,0])
             _ = try await call("clear_session_group"); try expectEqual(fixture.counts(), [1,1,0])
@@ -398,6 +386,76 @@ extension ApprovalTests {
         try expectEqual(fixture.counts(), [0,0,0], "Observation sends no /clear")
     }
 
+    @MainActor func testGroupClearReturnsVerifiedThreadToWaitingLeaderAndNewSession() async throws {
+        let fixture = GroupClearFixture(leader: .claude)
+        let records = fixture.records
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-clear-mcp-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessions = records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/project", terminal: .iterm) }
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) }) },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { target, _, _, input in
+                let result = try fixture.send(target, input)
+                if input.text == "/clear" { fixture.draft(1, enabled: true) }
+                return result
+            })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { processes in
+            processes.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") }
+        }, processReader: { records }, screenAdapters: [.iterm: adapter], codexGroupReader: { _ in nil },
+           codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.groupClearInterval = 0.4
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let before = fixture.id(1), owner = UUID().uuidString
+        func proof(_ id: String) -> JSONObject {
+            ["tool": "get_session_groups", "owner": owner, "agentKind": "codex", "conversationID": id,
+             "codexCallerConversationID": id, "codexCallerRuntimeID": sessions[1].id,
+             "codexCallerHome": "/fixture/home", "codexCallerSource": "codex_mcp_metadata"]
+        }
+        _ = try await engine.mcpAction(proof(before))
+        let live = try await engine.sessionGroupSessions()
+        let members = try sessions.prefix(2).map { session -> SessionGroupMember in
+            guard let row = live.first(where: { $0.id == session.id }) else { throw AppError.message("Missing fixture terminal") }
+            return row.member
+        }
+        let store = SessionGroupStore(directory: directory)
+        let group = SessionGroup(name: "clear response", members: members, leaderMemberID: members[0].id)
+        try store.save([group])
+        let request = UUID().uuidString
+        let args: JSONObject = ["tool": "clear_group_member", "owner": UUID().uuidString, "sessionID": sessions[0].id,
+            "groupID": group.id.uuidString, "memberID": members[1].id.uuidString, "requestID": request]
+        for invalid: Any in [-1, 21, true, "6"] as [Any] {
+            do { _ = try await engine.mcpAction(args.merging(["waitSeconds": invalid]) { _, new in new }); throw AppError.message("Accepted invalid wait") }
+            catch let error as RemoteHTTPError { try expectEqual(error.status, 400) }
+        }
+        let waiting = Task { @MainActor in try await engine.mcpAction(args) }
+        defer { waiting.cancel() }
+        for _ in 0..<120 where fixture.counts()[1] == 0 { try await Task.sleep(for: .milliseconds(25)) }
+        let after = fixture.id(1)
+        try expect(before != after)
+        var status = proof(after)
+        status["tool"] = "get_group_clear_status"; status["requestID"] = request; status["groupID"] = group.id.uuidString
+        var unbound = status
+        unbound.removeValue(forKey: "codexCallerRuntimeID")
+        do { _ = try await engine.mcpAction(unbound); throw AppError.message("Unbound new thread read a transition receipt") }
+        catch let error as RemoteHTTPError { try expectEqual(error.status, 403) }
+        status["waitSeconds"] = 5
+        let fromNew = try await engine.mcpAction(status)
+        let fromLeader = try await waiting.value
+        for receipt in [fromLeader, fromNew] {
+            try expectEqual(receipt["status"] as? String, "completed", String(describing: receipt))
+            try expectEqual(receipt["newConversationID"] as? String, after)
+            try expectEqual(receipt["requestID"] as? String, request)
+        }
+        _ = try await engine.mcpAction(proof(before))
+        try expectEqual(try await engine.sessionGroupSessions().first { $0.id == sessions[1].id }?.conversationID, after)
+        try expectEqual(try store.load().first?.members.last?.conversationID, after)
+        try expectEqual(try await engine.mcpAction(args)["newConversationID"] as? String, after)
+        try expectEqual(fixture.counts(), [0,1,0])
+        try expectEqual(fixture.queries(), 0, "Bound thread evidence on both sides needs no status commands")
+    }
+
     @MainActor func testGroupClearSelectedMemberOnlyAndRequestScope() async throws {
         for leader in [AgentKind.codex, .claude] {
             let fixture = GroupClearFixture(leader: leader, loseFirstReply: true)
@@ -422,7 +480,8 @@ extension ApprovalTests {
             func call(_ tool: String = "clear_group_member", member: String? = nil, caller: Int = 0, requestID: String? = nil) async throws -> JSONObject {
                 var args: JSONObject = ["owner": UUID().uuidString, "tool": tool, "groupID": group.id.uuidString, "requestID": requestID ?? request, "sessionID": sessions[caller].id]
                 if let member { args["memberID"] = member }
-                return try await clearFixtureAction(engine,args)
+                if tool == "clear_group_member" { args["waitSeconds"] = 0 }
+                return try await engine.mcpAction(args)
             }
             for member in [nil, "bad-id"] as [String?] {
                 do { _ = try await call(member: member); throw AppError.message("Invalid target accepted") } catch let error as RemoteHTTPError { try expectEqual(error.status, 400) }
@@ -613,7 +672,7 @@ extension ApprovalTests {
         engine.updateDiscovery(sessions, records: fixture.records)
         var result: JSONObject = [:]
         for _ in 0..<100 {
-            result = try await clearFixtureAction(engine,["owner": UUID().uuidString, "tool": "get_group_clear_status", "groupID": group.id.uuidString, "requestID": job.id.uuidString, "sessionID": sessions[0].id])
+            result = try await engine.mcpAction(["owner": UUID().uuidString, "tool": "get_group_clear_status", "groupID": group.id.uuidString, "requestID": job.id.uuidString, "sessionID": sessions[0].id])
             if result["done"] as? Bool == true { break }; try await Task.sleep(for: .milliseconds(100))
         }
         try expectEqual(result["status"] as? String, didClear ? "completed" : "needs_review")
@@ -630,7 +689,7 @@ extension ApprovalTests {
             let fields: JSONObject = ["owner": UUID().uuidString, "groupID": group.id.uuidString,
                                       "memberID": members[1].id.uuidString, "sessionID": sessions[0].id, "requestID": request]
             func call(_ tool: String) async throws -> JSONObject {
-                try await clearFixtureAction(engine, fields.merging(["tool": tool, "task": "Read the handoff file"]) { _, new in new })
+                try await engine.mcpAction(fields.merging(["tool": tool, "task": "Read the handoff file", "waitSeconds": 0]) { _, new in new })
             }
             do { _ = try await call("assign_group_task"); throw AppError.message("Assignment overtook an unconfirmed clear") }
             catch let error as RemoteHTTPError { try expectEqual(error.diagnostics?["nextTool"], "clear_group_member", error.message) }
