@@ -464,9 +464,9 @@ public enum SessionGroupMatching {
         return matches.count == 1 ? matches[0] : nil
     }
 
-    static func followingTerminals(_ group: SessionGroup, live: [SessionGroupLiveSession], agents: Set<AgentKind>) -> SessionGroup {
+    static func followingTerminals(_ group: SessionGroup, live: [SessionGroupLiveSession], agents: Set<AgentKind>, excluding: Set<UUID> = []) -> SessionGroup {
         var result = group
-        for (index, member) in group.members.enumerated() where agents.contains(member.agent) {
+        for (index, member) in group.members.enumerated() where agents.contains(member.agent) && !excluding.contains(member.id) {
             guard let row = currentTerminal(member, in: live), let home = row.providerHome,
                   let conversation = row.conversationID.flatMap(UUID.init(uuidString:)),
                   permitsIdentityRefresh(member, candidate: row, conversation: conversation, live: live) else { continue }

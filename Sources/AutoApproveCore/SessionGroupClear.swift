@@ -19,6 +19,10 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public var detail: String?
     public var identityAttempts = 0
     public var terminal: Bool { ["completed", "failed", "needs_review"].contains(phase) }
+    func identifies(_ session: AgentSession) -> Bool {
+        runtimeID == session.id && pid == session.pid && started == session.started &&
+            tty == session.tty && cwd == session.cwd && agent == session.agent.rawValue
+    }
     public init(member: SessionGroupMember, live: SessionGroupLiveSession?) {
         memberID = member.id; runtimeID = live?.id ?? member.runtimeID ?? ""
         pid = live?.session.pid ?? 0; started = live?.session.started ?? ""; tty = live?.session.tty ?? ""

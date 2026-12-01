@@ -3167,9 +3167,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
               let member = group.members.first(where: { $0.id == memberID }) else {
             throw AppError.message("갱신할 그룹 구성원을 찾지 못했습니다.")
         }
-        guard !groupClearActive(groupID) else { throw AppError.message("이 그룹의 초기화가 끝난 뒤 ID를 갱신해주세요.") }
+        func checkClear(_ runtime: String?) throws {
+            if (expectedGroup != nil || selectedReplacement != nil) && groupClearActive(groupID) {
+                throw AppError.message("이 그룹의 초기화가 끝난 뒤 연결을 변경해주세요.")
+            }
+            if let pending = pendingClear(groupID: groupID, memberID: memberID, runtime: runtime) {
+                throw AppError.message(pending.phase == "issued" ? "이 구성원의 초기화 후 새 세션 ID를 확인 중입니다." : "이 구성원은 초기화 대기 중입니다.")
+            }
+        }
+        try checkClear(member.runtimeID)
         if var expectedMember {
             if expectedMember.tabShell == nil { expectedMember.tabShell = member.tabShell }
+            if selectedReplacement == nil, expectedConversationID == nil, expectedRuntimeID == nil,
+               expectedMember.runtimeID != nil, expectedMember.runtimeID == member.runtimeID {
+                expectedMember.conversationID = member.conversationID
+            }
             guard expectedMember == member else { throw AppError.message("전체 갱신 도중 구성원 연결이 변경되어 이 항목을 보류했습니다.") }
         }
         let isCodex = member.agent == .codex
@@ -3189,14 +3201,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
             throw AppError.message("원래 터미널 연결을 확인해주세요. 다시 실행한 세션은 실행 중인 세션에 연결한 뒤 갱신할 수 있습니다.")
         }
         let runtime = original.id
+        try checkClear(runtime)
+        let receipt = latestMemberClear(groupID: groupID, memberID: memberID).flatMap { entry in
+            !replacing && entry.target.identifies(original) &&
+                entry.target.providerHome == connection.providerHome ? entry : nil
+        }
+        let review = receipt?.target.phase == "needs_review" ? receipt : nil
+        let confirmedClear = receipt?.target.phase == "completed" &&
+            receipt?.target.afterID.flatMap(UUID.init(uuidString:)) == UUID(uuidString: member.conversationID)
+        let superseded = (review != nil || confirmedClear ? receipt.flatMap { UUID(uuidString: $0.target.beforeID) } : nil) ??
+            groupStatusIdentities[runtime]?.contradictedRollout
+        let oldRollout = superseded != nil && connection.conversationID.flatMap(UUID.init(uuidString:)) == superseded
+        let needsStatus = isCodex && review != nil && review?.target.processVerifiedBefore != true && !connection.codexIdentityFromMCP
         guard expectedRuntimeID == nil || expectedRuntimeID == runtime else { throw AppError.message("호출한 그룹장 탭이 바뀌었습니다.") }
         let id: String
         var verifiedInTab = false
         var namedHome: String?
         var verifiedName: String?
-        if let confirmed = connection.conversationID, UUID(uuidString: confirmed) != nil {
+        if !oldRollout, !needsStatus, let confirmed = connection.conversationID, UUID(uuidString: confirmed) != nil {
             id = confirmed
-        } else if isCodex, !replacing, let named = await groupNamedConversation(original) {
+        } else if isCodex, !replacing, review == nil, !oldRollout, let named = await groupNamedConversation(original) {
             id = named.id
             namedHome = named.home
             verifiedName = named.name
@@ -3224,7 +3248,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let all = try await readSessionGroupSessions(reconcile: false, useStatusCache: false)
         guard let checked = all.first(where: { $0.id == runtime }), checked.session.tty == original.tty,
               checked.session.cwd == original.cwd, checked.providerHome == connection.providerHome,
-              checked.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? verifiedInTab,
+              checked.conversationID.map({ UUID(uuidString: $0) == uuid || (verifiedInTab && UUID(uuidString: $0) == superseded) }) ?? verifiedInTab,
               connection.tabShell.map({ $0.identifies(checked.tabShell) }) ?? true,
               SessionGroupMatching.permitsIdentityRefresh(member, candidate: checked, conversation: uuid, live: all) else {
             throw AppError.message("조회 중 원래 탭 또는 대화 ID가 바뀌었거나 다른 세션과 겹쳐 갱신을 보류했습니다.")
@@ -3255,10 +3279,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         confirmedMember.runtimeID = runtime
         confirmedMember.providerHome = home
         let latest = try store.load()
+        try checkClear(runtime)
         guard let gi = latest.firstIndex(where: { $0.id == groupID }),
               let mi = latest[gi].members.firstIndex(where: { $0.id == memberID }),
-              latest[gi].members[mi] == member || (isCodex && latest[gi].members[mi] == confirmedMember),
-              !groupClearActive(groupID) else {
+              latest[gi].members[mi] == member || (isCodex && latest[gi].members[mi] == confirmedMember) else {
             throw AppError.message("조회 중 그룹 연결이 바뀌었습니다. 다시 조회해주세요.")
         }
         if expectedGroup != nil {
@@ -3273,7 +3297,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var next = latest
         next[gi].members[mi] = confirmedMember
         if !conflicts.isEmpty {
-            guard replacing || SessionGroupMatching.ownsTerminal(member, checked), latest[gi].sameMembership(as: group), conflicts.count == 1, let duplicate = conflicts.first,
+            guard !groupClearActive(groupID), replacing || SessionGroupMatching.ownsTerminal(member, checked), latest[gi].sameMembership(as: group), conflicts.count == 1, let duplicate = conflicts.first,
                   duplicate.runtimeID == runtime, duplicate.agent == member.agent, duplicate.providerHome == home,
                   UUID(uuidString: duplicate.conversationID) == uuid,
                   !group.isLeader(duplicate.id), group.children(of: duplicate.id).isEmpty,
@@ -3290,11 +3314,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
             next[gi].members.removeAll { $0.id == duplicate.id }
         }
         if next != latest { try store.save(next, expected: latest) }
+        if let review, UUID(uuidString: review.target.beforeID) != uuid,
+           latestMemberClear(groupID: groupID, memberID: memberID)?.job.id == review.job.id {
+            try finishGroupClear(review.job, target: review.target, current: current, newID: uuid.uuidString.lowercased())
+            return SessionGroupIdentityRefresh(conversationID: uuid.uuidString.lowercased(), mergedMemberID: conflicts.first?.id, changed: UUID(uuidString: member.conversationID) != uuid)
+        }
         if verifiedInTab {
             let rollout = connection.conversationID.flatMap(UUID.init(uuidString:))
             groupStatusIdentities[runtime] = GroupStatusIdentity(session: current, conversationID: id, home: home,
                                                                contradictedRollout: rollout == uuid ? nil : rollout, terminalName: verifiedName)
-        } else if isCodex {
+        } else if isCodex, groupStatusIdentities[runtime]?.contradictedRollout == nil || UUID(uuidString: groupStatusIdentities[runtime]?.conversationID ?? "") != uuid {
             groupStatusIdentities.removeValue(forKey: runtime)
         }
         refreshSessionGroupBadges()
@@ -3418,20 +3447,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     /// Resolve only each already-discovered process. This never uses thread/list.
     public func refreshGroupTerminals(_ expected: SessionGroup) async throws -> SessionGroup {
-        let observed = try await readSessionGroupSessions(reconcile: false, useStatusCache: false)
         let store = SessionGroupStore(directory: paths.directory)
+        let before = try store.load().first { $0.id == expected.id }
+        let observed = try await readSessionGroupSessions(reconcile: false)
         let groups = try store.load()
-        guard !groupClearActive(expected.id), let index = groups.firstIndex(where: { $0.id == expected.id }) else {
+        guard let before, let index = groups.firstIndex(where: { $0.id == expected.id }),
+              Set(groups[index].members.map(\.id)) == Set(expected.members.map(\.id)) else {
             throw AppError.message("그룹 구성이 바뀌었습니다. 현재 그룹에서 다시 갱신해주세요.")
         }
-        if !groups[index].sameMembership(as: expected) {
-            let reconciled = SessionGroupMatching.followingTerminals(expected, live: observed, agents: [.codex, .claude, .agy])
-            guard groups[index].sameMembership(as: reconciled) else {
-                throw AppError.message("그룹 구성이 바뀌었습니다. 현재 그룹에서 다시 갱신해주세요.")
-            }
-            return groups[index]
+        let original = Dictionary(uniqueKeysWithValues: before.members.map { ($0.id, $0) })
+        let current = groups[index]
+        // A clear owns only its original tab. A newer saved binding also wins over a scan started before it changed.
+        let held = current.members.filter { member in
+            member != original[member.id] || pendingClear(groupID: current.id, memberID: member.id, runtime: member.runtimeID) != nil ||
+                latestMemberClear(groupID: current.id, memberID: member.id)?.target.phase == "needs_review"
         }
-        let updated = SessionGroupMatching.followingTerminals(groups[index], live: observed, agents: [.codex, .claude, .agy])
+        let updated = SessionGroupMatching.followingTerminals(current, live: observed, agents: [.codex, .claude, .agy], excluding: Set(held.map(\.id)))
         if updated != groups[index] {
             var next = groups
             next[index] = updated
@@ -7348,37 +7379,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 try saveGroupClearTarget(job.id, target); return
             }
             guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id], latest.pid == target.pid, latest.started == target.started, latest.tty == target.tty else { return }
-            let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
-            guard let latestMember = saved.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
-                  latestMember.runtimeID == nil || latestMember.runtimeID == target.runtimeID,
-                  [target.savedID, target.beforeID, newID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: latestMember.conversationID) }) else { throw AppError.message("ID 확인 중 그룹 연결이 바뀌어 덮어쓰지 않았습니다.") }
-            var updated = saved
-            for gi in updated.indices {
-                for mi in updated[gi].members.indices {
-                    let value = updated[gi].members[mi]
-                    guard value.agent == current.agent, value.runtimeID == target.runtimeID || (value.id == target.memberID && updated[gi].id == job.groupID),
-                          value.providerHome == nil || target.providerHome == nil || value.providerHome == target.providerHome,
-                          (value.id == target.memberID && updated[gi].id == job.groupID) || UUID(uuidString: value.conversationID) == UUID(uuidString: target.beforeID) else { continue }
-                    updated[gi].members[mi].conversationID = newID
-                    updated[gi].members[mi].runtimeID = target.runtimeID
-                }
-            }
-            try groupStore.save(updated, expected: saved)
-            groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID, home: target.providerHome,
-                                                                   contradictedRollout: UUID(uuidString: target.beforeID))
-            var state = try groupOrchestration()
-            for group in updated {
-                for member in group.members where member.runtimeID == current.id && member.conversationID == newID {
-                    state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID)
-                }
-            }
-            try saveGroupOrchestration(state)
-            groupConversationStarts[current.id] = (newID.lowercased(), Date())
-            groupConnectionObservation = nil
-            target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
-            try saveGroupClearTarget(job.id, target)
-            lastQueueScan = .distantPast
-            refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
+            try finishGroupClear(job, target: target, current: current, newID: newID)
         } catch {
             if let failure = error as? RemoteHTTPError, failure.diagnostics?["delivery"] == "not_started",
                failure.diagnostics?["reason"] == "terminal_focus" || failure.diagnostics?["retryable"] == "true" {
@@ -7392,6 +7393,41 @@ private struct ScreenAnalysisStorageKey: Hashable {
             target.detail = error.localizedDescription; try? saveGroupClearTarget(job.id, target)
         }
     }
+    private func finishGroupClear(_ job: SessionGroupClearOperation, target original: SessionGroupClearTarget, current: AgentSession, newID: String) throws {
+        var target = original
+        let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
+        guard let latestMember = saved.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
+              latestMember.runtimeID == nil || latestMember.runtimeID == target.runtimeID,
+              [target.savedID, target.beforeID, newID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: latestMember.conversationID) }) else { throw AppError.message("ID 확인 중 그룹 연결이 바뀌어 덮어쓰지 않았습니다.") }
+        var updated = saved
+        for gi in updated.indices {
+            for mi in updated[gi].members.indices {
+                let value = updated[gi].members[mi]
+                guard value.agent == current.agent, value.runtimeID == target.runtimeID || (value.id == target.memberID && updated[gi].id == job.groupID),
+                      value.providerHome == nil || target.providerHome == nil || value.providerHome == target.providerHome,
+                      (value.id == target.memberID && updated[gi].id == job.groupID) || UUID(uuidString: value.conversationID) == UUID(uuidString: target.beforeID) else { continue }
+                updated[gi].members[mi].conversationID = newID
+                updated[gi].members[mi].runtimeID = target.runtimeID
+            }
+        }
+        if updated != saved { try groupStore.save(updated, expected: saved) }
+        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID, home: target.providerHome,
+                                                               contradictedRollout: UUID(uuidString: target.beforeID))
+        var state = try groupOrchestration()
+        for group in updated {
+            for member in group.members where member.runtimeID == current.id && member.conversationID == newID {
+                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID)
+            }
+        }
+        try saveGroupOrchestration(state)
+        groupConversationStarts[current.id] = (newID.lowercased(), Date())
+        groupConnectionObservation = nil
+        target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
+        try saveGroupClearTarget(job.id, target)
+        lastQueueScan = .distantPast
+        refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
+    }
+
     private func groupModelSettings(_ groups: [SessionGroup], observed: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
         let targets = groups.flatMap(\.members).compactMap { SessionGroupMatching.match($0, in: observed) }
         return await sessionModelSettings(targets)
@@ -10436,7 +10472,23 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         if !groupClearDiscoveryReady {
             groupClearDiscoveryReady = true
-            if (try? loadGroupClears().contains { !$0.done }) == true { scheduleGroupClears() }
+            if let jobs = try? loadGroupClears() {
+                // A resumed Codex process can still advertise its pre-clear rollout on app restart.
+                let saved = (try? SessionGroupStore(directory: paths.directory).load()) ?? []
+                for job in jobs.reversed() {
+                    guard let group = saved.first(where: { $0.id == job.groupID }) else { continue }
+                    for target in job.targets where target.phase == "completed" && groupStatusIdentities[target.runtimeID] == nil {
+                        guard let current = sessions[target.runtimeID], target.identifies(current),
+                              let newID = target.afterID, let uuid = UUID(uuidString: newID),
+                              let member = group.members.first(where: { $0.id == target.memberID }),
+                              member.runtimeID == current.id, member.providerHome == target.providerHome,
+                              UUID(uuidString: member.conversationID) == uuid else { continue }
+                        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID,
+                            home: target.providerHome, contradictedRollout: UUID(uuidString: target.beforeID))
+                    }
+                }
+                if jobs.contains(where: { !$0.done }) { scheduleGroupClears() }
+            }
         }
         publish()
     }
@@ -12221,7 +12273,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
            CodexStatusIdentity.isWelcomeReset(raw) {
             profileConversationQueries.removeValue(forKey: sessionID)
             profileConversations.removeValue(forKey: sessionID)
-            groupStatusIdentities.removeValue(forKey: sessionID)
+            // On reconnect the very first frame can be the welcome screen left by the recorded clear.
+            // Invalidate that receipt only on an observed transition into a new welcome screen.
+            if groupStatusIdentities[sessionID]?.contradictedRollout == nil ||
+                previousFrame.map({ !CodexStatusIdentity.isWelcomeReset($0.raw) }) == true {
+                groupStatusIdentities.removeValue(forKey: sessionID)
+            }
             discardGroupMCPIdentities(for: sessionID)
         }
         // Registration and frame updates share this actor. A new observer starts

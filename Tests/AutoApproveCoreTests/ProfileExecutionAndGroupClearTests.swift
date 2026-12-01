@@ -61,6 +61,63 @@ private final class GroupClearFixture: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testBulkRefreshDuringAndAfterClear() async throws {
+        let fixture = GroupClearFixture(leader: .claude), records = fixture.records
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-refresh-clear-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let paths = AppPaths(directory: directory)
+        try paths.prepare()
+        let sessions = records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/project", terminal: .iterm) }
+        let oldIDs = records.indices.map(fixture.id)
+        let live = sessions.enumerated().map { SessionGroupLiveSession(session: $0.element, conversationID: oldIDs[$0.offset], providerHome: "/fixture/home") }
+        let original = SessionGroup(name: "bulk refresh", members: live.map(\.member))
+        let store = SessionGroupStore(directory: directory)
+        func job(_ index: Int, _ phase: String, after: String? = nil) -> SessionGroupClearOperation {
+            var target = SessionGroupClearTarget(member: original.members[index], live: live[index])
+            target.phase = phase; target.afterID = after
+            return .init(id: UUID(), groupID: original.id, callerMemberID: original.members[0].id,
+                         targets: [target], selectedMemberID: target.memberID)
+        }
+        fixture.draft(0, enabled: true)
+        fixture.resetIdentity(1); fixture.resetIdentity(2)
+        var saved = original
+        saved.members[2].conversationID = fixture.id(2)
+        saved.members[2].nickname = "updated name"
+        try store.save([saved])
+        let jobs = [job(0, "waiting"), job(1, "needs_review"), job(2, "completed", after: fixture.id(2))]
+        let ledger = try AuditStore(path: paths.database)
+        try ledger.set("sessionGroupClearOperations", String(decoding: JSONEncoder().encode(jobs), as: UTF8.self))
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) }) },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
+        let engine = try ApprovalEngine(paths: paths, processReader: { records }, screenAdapters: [.iterm:adapter],
+            codexGroupReader: { record in
+                guard record.agent == .codex, let index = records.firstIndex(where: { $0.key == record.key }) else { return nil }
+                return .init(threadID: oldIDs[index], database: "/fixture/home/state.sqlite")
+            }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records); await engine.connectScreenHost(.iterm)
+        let refreshed = try await engine.refreshGroupTerminals(original)
+        try expectEqual(refreshed, saved, "Use the saved clear result and keep subsequent edits")
+        do {
+            _ = try await engine.refreshSessionGroupMemberID(groupID: original.id, memberID: original.members[0].id)
+            throw AppError.message("Queried a pending clear")
+        } catch let error as AppError { try expect(error.localizedDescription.contains("초기화 대기")) }
+        for index in [1,2] {
+            let result = try await engine.refreshSessionGroupMemberID(groupID: original.id, memberID: original.members[index].id, expectedMember: refreshed.members[index])
+            try expectEqual(result.conversationID, fixture.id(index))
+        }
+        let finalJobs = try JSONDecoder().decode([SessionGroupClearOperation].self, from: Data((ledger.value("sessionGroupClearOperations") ?? "").utf8))
+        try expectEqual(finalJobs.map { $0.targets[0].phase }, ["waiting","completed","completed"])
+        try expectEqual(finalJobs[1].targets[0].afterID, fixture.id(1))
+        try expectEqual(try store.load()[0].members.map(\.conversationID), [oldIDs[0],fixture.id(1),fixture.id(2)])
+        try expectEqual(fixture.counts(), [0,0,0], "An identity refresh never repeats the clear")
+        var changed = try store.load()[0]; changed.members.removeLast()
+        try store.save([changed])
+        do { _ = try await engine.refreshGroupTerminals(original); throw AppError.message("Accepted a removed member") }
+        catch let error as AppError { try expect(error.localizedDescription.contains("그룹 구성이 바뀌었습니다")) }
+    }
+
     func testKeyboardTargetReadRejectsChangingAndAmbiguousFocus() throws {
         for values in [["/dev/one"],["/dev/one","/dev/two"],[]] {
             var reads=0
