@@ -13,6 +13,8 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public var savedID: String
     public var afterID: String?
     var processVerifiedBefore: Bool?
+    // Set only by a new self-clear request after an uncertain write.
+    var retryLeaderClearIfUnchanged: Bool?
     var issuedAt: Date?
     public var verifiedAt: Date?
     public var phase: String = "waiting"
@@ -22,6 +24,27 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     func identifies(_ session: AgentSession) -> Bool {
         runtimeID == session.id && pid == session.pid && started == session.started &&
             tty == session.tty && cwd == session.cwd && agent == session.agent.rawValue
+    }
+    func leaderHandoffPrompt() -> String? {
+        let file = URL(fileURLWithPath: cwd).appendingPathComponent("LEADER_HANDOFF.md")
+        let hasHandoff = (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let goal = agent == AgentKind.codex.rawValue ? providerHome.flatMap { try? CodexGoalTransport.readDatabase(home: $0, threadID: beforeID) } : nil
+        guard hasHandoff || goal?.status == .active else { return nil }
+        var prompt = "그룹장 자기 초기화가 완료되었습니다."
+        if hasHandoff { prompt += " 현재 작업 폴더의 LEADER_HANDOFF.md를 먼저 읽고 배정한 과제와 다음 할 일을 확인하세요." }
+        if let goal {
+            guard [.active, .paused].contains(goal.status) else { return nil }
+            // A new Goal has fresh counters. Carry only the unspent token budget.
+            if let budget = goal.tokenBudget {
+                guard budget > goal.tokensUsed else { return nil }
+                prompt += " 새 Goal의 토큰 예산은 남은 \(budget - goal.tokensUsed)개입니다."
+            }
+            prompt += " 이전 대화 \(beforeID)의 목표를 그대로 이어가세요."
+            if prompt.count + goal.objective.count + 150 <= SessionGroupOrchestration.maximumTaskLength {
+                prompt += " 목표 문장은 다음과 같습니다. " + goal.objective
+            }
+        }
+        return prompt + " 새 대화에 같은 Goal이 이미 있으면 이어서 진행하고, 없으면 같은 목표로 Goal을 만든 뒤 그룹 작업을 계속하세요."
     }
     public init(member: SessionGroupMember, live: SessionGroupLiveSession?) {
         memberID = member.id; runtimeID = live?.id ?? member.runtimeID ?? ""

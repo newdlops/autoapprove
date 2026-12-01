@@ -5892,6 +5892,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 ? "연결된 실행 세션을 식별하지 못했습니다." : "터미널은 확인했지만 저장된 대화 ID를 검증하지 못했습니다."
             throw RemoteHTTPError(409, recipient.diagnosticLabel + " · " + reason, diagnostics: ["delivery": "not_started"])
         }
+        if let key = message.sourceKey, key.hasPrefix("leaderHandoff:"),
+           !group.isLeader(recipient.id) || live.conversationID.flatMap(UUID.init(uuidString:)) != UUID(uuidString: String(key.dropFirst("leaderHandoff:".count))) {
+            try groupMailbox().noteAttempt(message.id, result: "superseded", retryAt: Date())
+            throw RemoteHTTPError(409, "그룹장의 인계 대상 대화가 바뀌었습니다.", diagnostics: ["delivery": "not_started"])
+        }
         if let key = message.sourceKey, key.hasPrefix(SessionGroupMailbox.priorityPrefix),
            let original = key.dropFirst(SessionGroupMailbox.priorityPrefix.count).split(separator: ":").first,
            try live.conversationID.flatMap(UUID.init(uuidString:)) != UUID(uuidString: String(original)) ||
@@ -7255,7 +7260,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     private func clearFrameReady(_ raw: String, agent: AgentKind) -> Bool {
         guard !RemoteMessageReadiness.hasMenu(raw, agent: agent), ActivityDetector.detect(raw, agent: agent).phase != .working else { return false }
-        return agent == .codex ? CodexProgressScreen.ready(raw) : agent == .agy ? AgyComposerReadiness.isEmpty(raw) : ClaudeComposerReadiness.isEmpty(raw)
+        return agent == .codex ? CodexGoalScreen.ready(raw) : agent == .agy ? AgyComposerReadiness.isEmpty(raw) : ClaudeComposerReadiness.isEmpty(raw)
     }
     private func advanceGroupClear(_ job: SessionGroupClearOperation, target initial: SessionGroupClearTarget) async {
         var target = initial
@@ -7288,6 +7293,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
                       let id = live.conversationID, let uuid = UUID(uuidString: id),
                       groupStatusIdentities[current.id]?.contradictedRollout != uuid else { return nil }
                 return id
+            }
+            let leaderSelfClear = target.memberID == job.callerMemberID && group.isLeader(target.memberID)
+            if leaderSelfClear, current.agent == .codex, target.phase == "issued", target.retryLeaderClearIfUnchanged == true {
+                guard try await readyFrame() != nil else { return }
+                let thread = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true)
+                guard UUID(uuidString: thread) == UUID(uuidString: target.beforeID) else {
+                    try finishGroupClear(job, target: target, current: current, newID: thread)
+                    return
+                }
+                target.phase = "waiting"
+                target.retryLeaderClearIfUnchanged = false
+                target.issuedAt = nil
+                target.verifiedAt = Date()
+                target.identityAttempts = 0
+                try saveGroupClearTarget(job.id, target)
             }
             if target.phase == "waiting" {
                 guard !groupWorkerActions.contains(current.id) else { return }
@@ -7325,7 +7345,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 target.detail = "초기화 전달 후 새 세션 ID를 확인합니다."
                 try saveGroupClearTarget(job.id, target)
                 do {
-                    _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, callerConfirmsCommand: true, preflight: { _ in
+                    _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, callerConfirmsCommand: !(leaderSelfClear && current.agent == .codex), preflight: { _ in
                         let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
                         let userPriority=await self.userInputHasPriority(current.id,backgroundOnly:true)
                         let latestGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == job.groupID }
@@ -7422,6 +7442,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try saveGroupOrchestration(state)
         groupConversationStarts[current.id] = (newID.lowercased(), Date())
         groupConnectionObservation = nil
+        if target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
+           let handoff = target.leaderHandoffPrompt() {
+            _ = try groupMailbox().enqueue(groupID: job.groupID, senderID: target.memberID, recipientID: target.memberID,
+                kind: .notice, text: handoff, sourceKey: "leaderHandoff:" + newID.lowercased(), priority: .urgent)
+        }
         target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
         try saveGroupClearTarget(job.id, target)
         lastQueueScan = .distantPast
@@ -7756,6 +7781,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                        previous.started == target.started, previous.tty == target.tty, previous.savedID == target.savedID {
                         var resume = previous
                         resume.phase = "issued"; resume.identityAttempts = 0
+                        resume.retryLeaderClearIfUnchanged = member.agent == .codex && group.isLeader(member.id) && member.id == callerMember.id
                         return resume
                     }
                     return target

@@ -61,6 +61,63 @@ private final class GroupClearFixture: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testLeaderSelfClearRetryAndHandoff() async throws {
+        for changed in [false, true] {
+            let fixture = GroupClearFixture(leader: .codex), record = fixture.records[0]
+            let directory = URL(fileURLWithPath: "/tmp/aa-leader-handoff-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let paths = AppPaths(directory: directory)
+            try paths.prepare()
+            try "목표와 미완료 과제".write(to: directory.appendingPathComponent("LEADER_HANDOFF.md"), atomically: true, encoding: .utf8)
+            let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                tty: "/dev/" + record.tty, cwd: directory.path, terminal: .iterm)
+            let before = fixture.id(0), live = SessionGroupLiveSession(session: session, conversationID: before, providerHome: directory.path)
+            let member = live.member, group = SessionGroup(name: "self clear", members: [member], leaderMemberID: member.id)
+            try SessionGroupStore(directory: directory).save([group])
+            var target = SessionGroupClearTarget(member: member, live: live)
+            target.phase = "needs_review"
+            let initial = SessionGroupClearOperation(id: UUID(), groupID: group.id, callerMemberID: member.id, targets: [target], selectedMemberID: member.id)
+            let audit = try AuditStore(path: paths.database)
+            try audit.set("sessionGroupClearOperations", String(decoding: JSONEncoder().encode([initial]), as: UTF8.self))
+            var db: OpaquePointer?
+            try expectEqual(sqlite3_open(directory.appendingPathComponent("goals_1.sqlite").path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            try expectEqual(sqlite3_exec(db, """
+                CREATE TABLE thread_goals(thread_id TEXT PRIMARY KEY,goal_id TEXT,objective TEXT,status TEXT,token_budget INTEGER,tokens_used INTEGER,time_used_seconds INTEGER,created_at_ms INTEGER,updated_at_ms INTEGER);
+                INSERT INTO thread_goals VALUES('\(before)','original','검증할 목표','paused',900,120,3,1000,2000);
+                """, nil, nil, nil), SQLITE_OK)
+            let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map {
+                .init(tty: $0.tty, contents: fixture.screen($0.tty).replacingOccurrences(of: "/project", with: directory.path))
+            }) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
+            let engine = try ApprovalEngine(paths: paths, processReader: { [record] }, screenAdapters: [.iterm: adapter],
+                codexGroupReader: { _ in .init(threadID: before, database: directory.appendingPathComponent("state.sqlite").path) },
+                codexGroupEnvironment: { _ in ["CODEX_HOME": directory.path] }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+            defer { engine.stop() }
+            engine.groupClearInterval = 0.05
+            engine.updateDiscovery([session], records: [record])
+            await engine.connectScreenHost(.iterm)
+            if changed { fixture.resetIdentity(0) }
+            let request = UUID(), args: JSONObject = ["tool":"clear_group_member","owner":UUID().uuidString,"sessionID":session.id,
+                "groupID":group.id.uuidString,"memberID":member.id.uuidString,"requestID":request.uuidString]
+            _ = try await engine.mcpAction(args)
+            var completed: SessionGroupClearTarget?
+            for _ in 0..<160 {
+                let jobs = try JSONDecoder().decode([SessionGroupClearOperation].self, from: Data((audit.value("sessionGroupClearOperations") ?? "").utf8))
+                completed = jobs.first { $0.id == request }?.targets.first
+                if completed?.terminal == true { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try expectEqual(completed?.phase, "completed", completed?.detail ?? "Missing receipt")
+            try expectEqual(completed?.afterID, fixture.id(0))
+            try expectEqual(fixture.counts()[0], changed ? 0 : 1)
+            let box = try SessionGroupMailbox(directory: directory)
+            let notices = try box.list(groupID: group.id, memberID: member.id, includeAcknowledged: true, limit: 10)
+                .filter { $0.sourceKey == "leaderHandoff:" + fixture.id(0) }
+            try expectEqual(notices.count, 1)
+            try expect(notices[0].text.contains("LEADER_HANDOFF.md") && notices[0].text.contains("검증할 목표") && notices[0].text.contains("780"))
+        }
+    }
+
     @MainActor func testBulkRefreshDuringAndAfterClear() async throws {
         let fixture = GroupClearFixture(leader: .claude), records = fixture.records
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-refresh-clear-" + UUID().uuidString)
