@@ -14,6 +14,7 @@ import AutoApproveCore
     var serverStatus:((String) async throws->CodexManagedServerStatus)? = nil
     var prepareServer:((String) async throws->CodexManagedServerStatus)? = nil
     var inspectAccount:((String) async throws->CodexAccountInspection)? = nil
+    var speedEngine: ApprovalEngine? = nil
     var homeNames:[String:String]=[:]
     var requestedHome:String?=nil
     var groupFocusRequest:String?=nil
@@ -103,7 +104,7 @@ import AutoApproveCore
                 }
             }},checkingServer:checkingServer,serverObservedAt:serverObservedAt,
             inspection:inspection,inspectionError:inspectionError,checkingAccount:checkingAccount,inspectionStale:inspectionStale,
-            inspectAccount:inspectAccount.map{_ in {requestAccountInspection(force:true)}},homeNames:homeNames,focusRequest:groupFocusRequest)
+            inspectAccount:inspectAccount.map{_ in {requestAccountInspection(force:true)}},speedEngine:speedEngine,homeNames:homeNames,focusRequest:groupFocusRequest)
         .onChange(of:GroupInputs(names:homeNames,home:requestedHome)){_,input in
             guard preferredHome==nil else{return}
             Task {
@@ -259,6 +260,7 @@ struct CodexLoginContent: View {
     var checkingAccount=false
     var inspectionStale=false
     var inspectAccount:(()->Void)? = nil
+    var speedEngine: ApprovalEngine? = nil
     var homeNames:[String:String]=[:]
     var focusRequest:String?=nil
     @FocusState private var groupFocused:Bool
@@ -276,6 +278,12 @@ struct CodexLoginContent: View {
                     .onChange(of:selected){_,home in
                         if let focusRequest,home==(try? CodexAccountTransitionTarget.canonicalHome(focusRequest)){groupFocused=true}
                     }
+            }
+            if let speedEngine {
+                let home = selected
+                CodexSpeedPicker(title: "새 세션의 기본 속도", load: { try await speedEngine.codexDefaultSpeed(home: home) },
+                                 apply: { try await speedEngine.codexDefaultSpeed(home: home, expected: $0, change: $1) })
+                    .id(home)
             }
             if homes.count==1,let name=homeNames[selected]{Text(name).font(.callout.weight(.semibold))}
             Text(active ? job?.home ?? selected : selected)

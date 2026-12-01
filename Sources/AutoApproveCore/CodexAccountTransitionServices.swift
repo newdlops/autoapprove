@@ -440,11 +440,21 @@ enum CodexAccountTransitionLocal {
 enum CodexAccountMetadataProcess {
     static func read(_ target: CodexAccountTransitionTarget,runtime:CodexAccountRuntime) throws -> String? {
         try runtime.validate(target)
+        let result = try withConnection(context: runtime.context, home: target.home) { request in
+            try CodexAccountTransitionLocal.account(request("accountSession/list", ["refreshWorkspaceMetadata": false]))
+        }
+        try runtime.validate(target)
+        return result
+    }
+
+    static func withConnection<T>(context: CodexCLIContext, home: String,
+                                  perform: ((String, JSONObject) throws -> JSONObject) throws -> T) throws -> T {
+        try context.verifyUnchanged()
         let process = Process(), input = Pipe(), output = Pipe(), exited = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: runtime.context.executable)
+        process.executableURL = URL(fileURLWithPath: context.executable)
         process.arguments = ["app-server", "--listen", "stdio://"]
-        process.environment = runtime.context.environment
-        process.currentDirectoryURL = URL(fileURLWithPath: target.home)
+        process.environment = context.environment
+        process.currentDirectoryURL = URL(fileURLWithPath: home)
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
         process.terminationHandler = { _ in exited.signal() }
         defer {
@@ -473,7 +483,8 @@ enum CodexAccountMetadataProcess {
                     let data = buffer[..<newline]; buffer.removeSubrange(...newline)
                     guard let value = try JSONSerialization.jsonObject(with: data) as? JSONObject else { throw AppError.message("로그인 조회 응답 형식을 확인하지 못했습니다.") }
                     if value["id"] as? Int != id { continue }
-                    guard value["error"] == nil, let result = value["result"] as? JSONObject else { throw AppError.message("이 Codex 버전의 로그인 조회를 지원하지 않습니다.") }
+                    if let error = value["error"] as? JSONObject { throw AppError.message(error["message"] as? String ?? "Codex가 요청을 처리하지 못했습니다.") }
+                    guard let result = value["result"] as? JSONObject else { throw AppError.message("Codex 응답 형식을 확인하지 못했습니다.") }
                     return result
                 }
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -492,9 +503,11 @@ enum CodexAccountMetadataProcess {
         }
         try send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "autoapprove-account-check", "version": RemoteWebVersion.current?.version ?? "0.2.231"], "capabilities": ["experimentalApi": true]]])
         _ = try response(1); try send(["method": "initialized"])
-        try send(["id": 2, "method": "accountSession/list", "params": ["refreshWorkspaceMetadata": false]])
-        let account=try CodexAccountTransitionLocal.account(response(2))
-        try runtime.validate(target)
-        return account
+        var id = 1
+        return try perform { method, params in
+            id += 1
+            try send(["id": id, "method": method, "params": params])
+            return try response(id)
+        }
     }
 }

@@ -1,0 +1,121 @@
+import Foundation
+
+public enum CodexProcessingSpeed: String, CaseIterable, Sendable {
+    case standard = "default", fast = "priority", ultrafast
+    public var title: String {
+        switch self { case .standard: return "일반"; case .fast: return "Fast"; case .ultrafast: return "Ultrafast" }
+    }
+    static func normalized(_ raw: String) -> String { raw == "fast" ? "priority" : raw }
+}
+
+public struct CodexSpeedSettings: Equatable, Sendable {
+    public let home: String
+    public let threadID: String?
+    public let model: String?
+    public let tier: String?
+    public let available: Set<CodexProcessingSpeed>
+}
+
+/// Uses the selected server's catalog and settings. Config writes are limited
+/// to one user-layer key; a thread update carries no model or effort override.
+package enum CodexSpeedControl {
+    package typealias Request = (String, JSONObject) throws -> JSONObject
+
+    package static func settings(home: String, threadID: String?, cwd: String?, expected: CodexSpeedSettings? = nil,
+                         change: CodexProcessingSpeed? = nil, request: Request) throws -> CodexSpeedSettings {
+        let model: String?, provider: String?
+        var tier: String?
+        if let id = threadID, let cwd {
+            let row = try request("thread/read", ["threadId": id, "includeTurns": false])["thread"] as? JSONObject
+            guard let row, row["id"] as? String == id, CodexQueueTransport.isLoadedRoot(row, cwd: cwd) else {
+                throw AppError.message("선택한 Codex 대화가 현재 연결되어 있는지 확인해주세요.")
+            }
+            model = row["model"] as? String
+            provider = row["modelProvider"] as? String
+            // thread/read omits the tier on established protocol versions.
+            // An attachment with no overrides reports the loaded settings.
+            tier = try currentTier(id: id, row: row, request: request)
+        } else {
+            guard threadID == nil, let config = try request("config/read", ["includeLayers": false])["config"] as? JSONObject else {
+                throw AppError.message("Codex 기본 설정을 읽지 못했습니다.")
+            }
+            model = config["model"] as? String
+            provider = config["model_provider"] as? String
+            tier = (config["service_tier"] as? String).map(CodexProcessingSpeed.normalized)
+        }
+        var cursor: String?, seen = Set<String>(), selected: JSONObject?
+        repeat {
+            var params: JSONObject = ["includeHidden": true, "limit": 100]
+            if let provider { params["modelProvider"] = provider }
+            if let cursor { params["cursor"] = cursor }
+            let page = try request("model/list", params)
+            guard let models = page["data"] as? [JSONObject] else { throw AppError.message("Codex 모델 목록을 확인하지 못했습니다.") }
+            selected = models.first { item in
+                if let model { return item["id"] as? String == model || item["model"] as? String == model }
+                return item["isDefault"] as? Bool == true
+            }
+            cursor = page["nextCursor"] as? String
+        } while selected == nil && cursor.map({ !$0.isEmpty && seen.insert($0).inserted }) == true
+        let tiers = (selected?["serviceTiers"] as? [JSONObject])?.compactMap { $0["id"] as? String } ?? []
+        let legacy = selected?["additionalSpeedTiers"] as? [String] ?? []
+        var available = Set((tiers.isEmpty ? legacy : tiers).compactMap { CodexProcessingSpeed(rawValue: CodexProcessingSpeed.normalized($0)) })
+        available.insert(.standard)
+        let effectiveModel = model ?? selected?["model"] as? String
+        if threadID == nil && tier == nil {
+            tier = CodexProcessingSpeed.normalized(selected?["defaultServiceTier"] as? String ?? "default")
+        }
+        if let change {
+            guard let expected, expected.home == home, expected.threadID == threadID, expected.model == effectiveModel else {
+                throw AppError.message("선택한 대화나 모델이 바뀌었습니다. 속도를 다시 확인해주세요.")
+            }
+            guard available.contains(change) else { throw AppError.message("현재 모델에서 지원하는 처리 속도를 선택해주세요.") }
+            if let id = threadID {
+                _ = try request("thread/settings/update", ["threadId": id, "serviceTier": change.rawValue])
+                if let applied = try currentTier(id: id, row: [:], request: request), applied != change.rawValue {
+                    throw AppError.message("Codex에 적용된 속도가 선택한 값과 다릅니다. 다시 확인해주세요.")
+                }
+                tier = change.rawValue
+            } else {
+                let reply = try request("config/value/write", ["keyPath": "service_tier", "value": change.rawValue, "mergeStrategy": "replace"])
+                let config = try request("config/read", ["includeLayers": false])["config"] as? JSONObject
+                guard reply["status"] as? String == "ok", let value = config?["service_tier"] as? String,
+                      CodexProcessingSpeed.normalized(value) == change.rawValue else {
+                    throw AppError.message("Codex가 적용한 기본 속도를 확인하지 못했습니다. 설정을 다시 확인해주세요.")
+                }
+                tier = change.rawValue
+            }
+        }
+        return .init(home: home, threadID: threadID, model: effectiveModel, tier: tier, available: available)
+    }
+
+    private static func currentTier(id: String, row: JSONObject, request: Request) throws -> String? {
+        if let tier = row["serviceTier"] as? String { return CodexProcessingSpeed.normalized(tier) }
+        do {
+            let resumed = try request("thread/resume", ["threadId": id, "excludeTurns": true])
+            guard (resumed["thread"] as? JSONObject)?["id"] as? String == id else { throw AppError.message("Codex 대화가 바뀌었습니다.") }
+            return CodexProcessingSpeed.normalized(resumed["serviceTier"] as? String ?? "default")
+        } catch let failure as CodexControlRPCError where failure.code == -32600 && failure.reason == "no rollout found for thread id " + id {
+            // The first turn materializes the rollout. The server can already
+            // acknowledge a settings update on this loaded, empty conversation.
+            return nil
+        }
+    }
+
+    static func defaults(home: String, expected: CodexSpeedSettings?, change: CodexProcessingSpeed?) throws -> CodexSpeedSettings {
+        let home = try CodexAccountTransitionTarget.canonicalHome(home)
+        if CodexQueueTransport.isAvailable(home: home),
+           let connection = try? CodexQueueConnection(home: home, requestScopedDeadline: true) {
+            return try settings(home: home, threadID: nil, cwd: nil, expected: expected, change: change) {
+                try connection.request($0, $1, classifyError: true)
+            }
+        }
+        // New-session defaults must also be configurable before a shared daemon starts.
+        let executable = try CodexBundledRuntime.bundled()?.executable
+        guard let context = try CodexCLIContext.resolve(home: home, userHome: NSHomeDirectory(), executable: executable) else {
+            throw AppError.message("이 로그인 홈의 설정을 읽을 Codex 실행 파일이 필요합니다.")
+        }
+        return try CodexAccountMetadataProcess.withConnection(context: context, home: home) { request in
+            try settings(home: home, threadID: nil, cwd: nil, expected: expected, change: change, request: request)
+        }
+    }
+}

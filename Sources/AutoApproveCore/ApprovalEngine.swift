@@ -8980,6 +8980,33 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private func setManualGoalHold(_ id:String,_ value:String) throws {
         try store.set("manualGoalHold:"+id,value);manualGoalHoldCache[id]=value
     }
+    public func codexDefaultSpeed(home: String, expected: CodexSpeedSettings? = nil,
+                                  change: CodexProcessingSpeed? = nil) async throws -> CodexSpeedSettings {
+        try await Task.detached(priority: .userInitiated) {
+            try CodexSpeedControl.defaults(home: home, expected: expected, change: change)
+        }.value
+    }
+
+    public func codexSessionSpeed(_ id: String, expected: CodexSpeedSettings? = nil,
+                                  change: CodexProcessingSpeed? = nil) async throws -> CodexSpeedSettings {
+        guard let session = sessions[id], session.agent == .codex, session.phase != .ended else {
+            throw AppError.message("실행 중인 Codex 세션을 선택해주세요.")
+        }
+        let observed = try await readSessionGroupSessions(runtimeID: id, reconcile: false).first
+        guard observed?.providerIdentityAmbiguous != true else { throw AppError.message("이 터미널의 현재 대화 ID를 확인해주세요.") }
+        let target = try await codexGoalTarget(session, threadID: observed?.conversationID ?? session.codexApprovalBinding?.threadID)
+        let result = try await Task.detached(priority: .userInitiated) {
+            guard target.queueAvailable, CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home]) == target.home else {
+                throw AppError.message("이 대화의 속도를 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.")
+            }
+            let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
+            return try CodexSpeedControl.settings(home: target.home, threadID: target.threadID, cwd: session.cwd,
+                                                  expected: expected, change: change) { try connection.request($0, $1, classifyError: true) }
+        }.value
+        try validateCodexQueueSession(session, threadID: target.threadID)
+        return result
+    }
+
     public func remoteCodexGoal(sessionID:String,threadID:String?=nil) async throws -> RemoteCodexGoal {
         guard let session=sessions[sessionID],session.agent == .codex,session.phase != .ended else {throw RemoteHTTPError(404,"실행 중인 Codex 세션을 선택해주세요.")}
         let target=try await codexGoalTarget(session,threadID:threadID)

@@ -23,6 +23,11 @@ private struct CodexAccountLoginPresentation:Identifiable {
     @State private var linkingServer=false
     @State private var serverLinkError:String?
     var body:some View {
+        if engine.snapshot.sessions.contains(where: { $0.id == sessionID && $0.phase != .ended }) {
+            CodexSpeedPicker(title: "이 대화의 처리 속도", load: { try await engine.codexSessionSpeed(sessionID) },
+                             apply: { try await engine.codexSessionSpeed(sessionID, expected: $0, change: $1) })
+                .id(sessionID)
+        }
         CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held,
             refresh:{Task{await load()}},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
                 guard let account else{return}
