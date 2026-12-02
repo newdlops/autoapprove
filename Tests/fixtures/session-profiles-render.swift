@@ -80,6 +80,12 @@ import AutoApproveCore
         for scheme in [ColorScheme.light,.dark] {
             try await render(SessionProfileEditor(draft:draft,resolve:{_ in draft.candidates[0]},save:{_ in},cancel:{}),name:scheme == .dark ? "editor-dark":"editor-light",width:700,height:620,scheme:scheme,root:root)
         }
+        let dense = SessionProfileDraft(profileID: UUID(), name: "24개 세션", candidates: entries.enumerated().map {
+            TerminalProfileCandidate(id: String($0.offset), entry: $0.element)
+        }, capturesLiveSessions: true)
+        for scheme in [ColorScheme.light, .dark] {
+            try await render(SessionProfileEditor(draft:dense,save:{_ in},cancel:{}),name:scheme == .dark ? "editor-dense-dark":"editor-dense-light",width:700,height:620,scheme:scheme,root:root)
+        }
         var partial=draft
         partial.candidates[0].captureIssue = "배치를 읽는 동안 세션이 종료되었습니다."
         partial.candidates[0].entry.executionSettings = nil

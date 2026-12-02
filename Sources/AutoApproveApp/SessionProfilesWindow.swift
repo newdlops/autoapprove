@@ -250,6 +250,7 @@ struct SessionProfileEditor:View {
     let cancel:()->Void
     @State private var name:String
     @State private var rows:[ProfileDraftRow]
+    @State private var expandedRowID: String?
     @State private var resolving: String?
     @State private var lookupTask: Task<Void,Never>?
     @State private var saving=false
@@ -301,6 +302,133 @@ struct SessionProfileEditor:View {
     private var validationError:String? {
         do {_ = try profile;return nil} catch {return error.localizedDescription}
     }
+    private func sessionHeader(_ row: Binding<ProfileDraftRow>) -> some View {
+        let item = row.wrappedValue
+        let entry = item.entry
+        let title = entry.title.isEmpty ? entry.agentTitle : entry.title
+        let expanded = expandedRowID == item.id
+        let needsID = item.included && !item.startsNewCLI && UUID(uuidString: entry.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)) == nil
+        return HStack(spacing: 10) {
+            Toggle("저장에 포함", isOn: row.included)
+                .toggleStyle(.checkbox).labelsHidden()
+                .accessibilityLabel("\(title) 저장에 포함")
+            Button {
+                expandedRowID = expanded ? nil : item.id
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold)).frame(width: 12)
+                    Text(title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if resolving == item.id {
+                        ProgressView().controlSize(.small)
+                    } else if item.captureIssue != nil || needsID {
+                        Label(item.captureIssue == nil ? "ID 확인" : "캡처 확인", systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange).fixedSize()
+                    } else if item.startsNewCLI {
+                        Text("새 CLI").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(entry.agentTitle).font(.caption).foregroundStyle(.secondary)
+                    if entry.host == .terminal, let tab = entry.terminalTab {
+                        Text("창 \(tab.windowOrder + 1) · 탭 \(tab.tabOrder + 1)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(title) 세부 설정")
+            .accessibilityValue([expanded ? "펼침" : "접힘", entry.agentTitle, entry.terminalTabSummary,
+                                 item.captureIssue ?? (needsID ? "대화 ID 확인 필요" : "")].filter { !$0.isEmpty }.joined(separator: ", "))
+            .help([title, item.captureIssue ?? entry.conversationID].filter { !$0.isEmpty }.joined(separator: "\n"))
+        }
+        .frame(minHeight: 30)
+    }
+
+    @ViewBuilder private func sessionDetails(_ binding: Binding<ProfileDraftRow>) -> some View {
+        let row = binding.wrappedValue
+        if let issue = row.captureIssue {
+            Label(issue, systemImage:"exclamationmark.triangle")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+        if row.included || row.captureIssue == nil {
+            VStack(alignment:.leading,spacing:8) {
+                HStack {
+                    Text(row.entry.agentTitle).font(.callout)
+                    Spacer(minLength:8)
+                    Picker("복원 앱",selection:binding.entry.host) {
+                        Text("Terminal").tag(TerminalProfileEntry.Host.terminal)
+                        Text("iTerm2").tag(TerminalProfileEntry.Host.iterm)
+                    }.frame(width:180)
+                }
+                if !row.entry.terminalTabSummary.isEmpty {
+                    Text(row.entry.terminalTabSummary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+                TextField("작업 폴더",text:binding.entry.cwd).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("\(row.entry.title) 작업 폴더").help("이 대화를 다시 열 작업 폴더의 전체 경로")
+                if let home=row.entry.providerHome {Text("CLI 설정 폴더: "+home).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)}
+                TextField("모델 · 비워 두면 CLI 설정 유지",text:setting(binding.entry, \.model)).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("\(row.entry.title) 복원 모델")
+                HStack {
+                    Picker("추론 수준",selection:setting(binding.entry, \.reasoningEffort)) {
+                        Text("CLI 설정 유지").tag("")
+                        ForEach(row.entry.agent == "codex" ? ["none","minimal","low","medium","high","xhigh","max","ultra"] : ["low","medium","high","xhigh","max"],id:\.self) { Text($0).tag($0) }
+                    }
+                    if row.entry.agent == "codex" {
+                        Picker("처리 속도",selection:setting(binding.entry, \.serviceTier)) {
+                            Text("CLI 설정 유지").tag("")
+                            Text("Standard").tag("default")
+                            Text("Fast").tag("priority")
+                            Text("Ultrafast").tag("ultrafast")
+                            Text("Flex").tag("flex")
+                        }
+                    }
+                }
+                Text("확인한 실행 설정을 저장합니다. 비어 있는 항목은 CLI 설정을 유지합니다. 처리 속도는 모델·계정의 지원 범위에 따라 적용됩니다.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                Picker("복원 방식",selection:binding.startsNewCLI) {
+                    Text("대화 이어가기").tag(false)
+                    Text("새 CLI 실행").tag(true)
+                }.accessibilityLabel("\(row.entry.title) 복원 방식")
+                if row.startsNewCLI {
+                    Text("저장한 폴더에서 새 CLI를 엽니다. 이전 대화는 복원하지 않습니다.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                } else {
+                    if !row.choices.isEmpty {
+                        Picker("복원할 대화",selection:binding.entry.conversationID) {
+                            Text("이어갈 대화 선택").tag("")
+                            ForEach(row.choices) { choice in
+                                Text(verbatim: choice.pickerLabel)
+                                    .accessibilityLabel(Text(verbatim: choice.id + " " + choice.title))
+                                    .help(Text(verbatim: choice.title))
+                                    .tag(choice.id)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                    TextField("대화 ID",text:binding.entry.conversationID).textFieldStyle(.roundedBorder)
+                        .font(.system(.callout,design:.monospaced)).accessibilityLabel("\(row.entry.title) 대화 ID")
+                        .help("자동 확인한 대화를 저장하거나 이어갈 대화의 UUID를 입력하세요.")
+                    if !row.entry.resumesConversation {
+                        HStack {
+                            Label {Text("이어갈 대화를 확인해주세요").foregroundStyle(.primary)}
+                                icon: {Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)}
+                                .font(.caption)
+                            if draft.capturesLiveSessions, row.canQueryConversation, resolve != nil {
+                                if resolving == row.id { ProgressView().controlSize(.small); Text("조회 중…").font(.caption) }
+                                else {
+                                    Button("이 탭의 대화 ID 조회") { query(row.id) }
+                                        .controlSize(.small).disabled(resolving != nil || saving)
+                                        .help("이 탭의 대화를 확인합니다. 필요하면 빈 Codex 입력창에 /status를 보냅니다.")
+                                }
+                            }
+                        }
+                    }
+                    if let detail=row.detail {Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
+                }
+            }.padding(.leading,20).disabled(!row.included || resolving == row.id)
+        }
+    }
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             Text("세션 프로필 저장").font(.title2.weight(.semibold))
@@ -313,91 +441,14 @@ struct SessionProfileEditor:View {
             }
             Divider()
             ScrollView {
-                LazyVStack(alignment:.leading,spacing:16) {
-                    ForEach($rows) {$row in
-                        VStack(alignment:.leading,spacing:8) {
-                            Toggle(row.entry.title.isEmpty ? row.entry.agent:row.entry.title,isOn:$row.included)
-                                .toggleStyle(.checkbox).font(.headline)
-                            if let issue = row.captureIssue {
-                                Label(issue, systemImage:"exclamationmark.triangle")
-                                    .font(.callout).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal:false,vertical:true)
-                            }
-                            if row.included || row.captureIssue == nil {
-                            VStack(alignment:.leading,spacing:8) {
-                                HStack {
-                                    Text(row.entry.agentTitle).font(.callout)
-                                    Spacer(minLength:8)
-                                    Picker("복원 앱",selection:$row.entry.host) {
-                                        Text("Terminal").tag(TerminalProfileEntry.Host.terminal)
-                                        Text("iTerm2").tag(TerminalProfileEntry.Host.iterm)
-                                    }.frame(width:180)
-                                }
-                                if !row.entry.terminalTabSummary.isEmpty {
-                                    Text(row.entry.terminalTabSummary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                                }
-                                TextField("작업 폴더",text:$row.entry.cwd).textFieldStyle(.roundedBorder)
-                                    .accessibilityLabel("\(row.entry.title) 작업 폴더").help("이 대화를 다시 열 작업 폴더의 전체 경로")
-                                if let home=row.entry.providerHome {Text("CLI 설정 폴더: "+home).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)}
-                                TextField("모델 · 비워 두면 CLI 설정 유지",text:setting($row.entry, \.model)).textFieldStyle(.roundedBorder)
-                                    .accessibilityLabel("\(row.entry.title) 복원 모델")
-                                HStack {
-                                    Picker("추론 수준",selection:setting($row.entry, \.reasoningEffort)) {
-                                        Text("CLI 설정 유지").tag("")
-                                        ForEach(row.entry.agent == "codex" ? ["none","minimal","low","medium","high","xhigh","max","ultra"] : ["low","medium","high","xhigh","max"],id:\.self) { Text($0).tag($0) }
-                                    }
-                                    if row.entry.agent == "codex" {
-                                        Picker("처리 속도",selection:setting($row.entry, \.serviceTier)) {
-                                            Text("CLI 설정 유지").tag("")
-                                            Text("Standard").tag("default")
-                                            Text("Fast").tag("priority")
-                                            Text("Ultrafast").tag("ultrafast")
-                                            Text("Flex").tag("flex")
-                                        }
-                                    }
-                                }
-                                Text("확인한 실행 설정을 저장합니다. 비어 있는 항목은 CLI 설정을 유지합니다. 처리 속도는 모델·계정의 지원 범위에 따라 적용됩니다.")
-                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                                Picker("복원 방식",selection:$row.startsNewCLI) {
-                                    Text("대화 이어가기").tag(false)
-                                    Text("새 CLI 실행").tag(true)
-                                }.accessibilityLabel("\(row.entry.title) 복원 방식")
-                                if row.startsNewCLI {
-                                    Text("저장한 폴더에서 새 CLI를 엽니다. 이전 대화는 복원하지 않습니다.")
-                                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                                } else {
-                                if !row.choices.isEmpty {
-                                    Picker("복원할 대화",selection:$row.entry.conversationID) {
-                                        Text("이어갈 대화 선택").tag("")
-                                        ForEach(row.choices) { choice in
-                                            Text(verbatim: choice.pickerLabel)
-                                                .accessibilityLabel(Text(verbatim: choice.id + " " + choice.title))
-                                                .help(Text(verbatim: choice.title))
-                                                .tag(choice.id)
-                                        }
-                                    }.frame(maxWidth:.infinity,alignment:.leading)
-                                }
-                                TextField("대화 ID",text:$row.entry.conversationID).textFieldStyle(.roundedBorder)
-                                    .font(.system(.callout,design:.monospaced)).accessibilityLabel("\(row.entry.title) 대화 ID")
-                                    .help("자동 확인한 대화를 저장하거나 이어갈 대화의 UUID를 입력하세요.")
-                                if !row.entry.resumesConversation {
-                                    HStack {
-                                        Label {Text("이어갈 대화를 확인해주세요").foregroundStyle(.primary)}
-                                            icon: {Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)}
-                                            .font(.caption)
-                                        if draft.capturesLiveSessions, row.canQueryConversation, resolve != nil {
-                                            if resolving == row.id { ProgressView().controlSize(.small); Text("조회 중…").font(.caption) }
-                                            else {
-                                                Button("이 탭의 대화 ID 조회") { query(row.id) }
-                                                    .controlSize(.small).disabled(resolving != nil || saving)
-                                                    .help("이 탭의 대화를 확인합니다. 필요하면 빈 Codex 입력창에 /status를 보냅니다.")
-                                            }
-                                        }
-                                    }
-                                }
-                                if let detail=row.detail {Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
-                                }
-                            }.padding(.leading,20).disabled(!row.included || resolving == row.id)
+                LazyVStack(alignment:.leading,spacing:0) {
+                    ForEach($rows) { $row in
+                        VStack(alignment:.leading,spacing:0) {
+                            sessionHeader($row)
+                            if expandedRowID == row.id {
+                                VStack(alignment:.leading,spacing:8) {
+                                    sessionDetails($row)
+                                }.padding(.vertical,8)
                             }
                             Divider()
                         }
