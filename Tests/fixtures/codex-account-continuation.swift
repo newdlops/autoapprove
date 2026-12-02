@@ -6,7 +6,7 @@ import Foundation
         let args=CommandLine.arguments
         var target=CodexAccountTransitionTarget(home:args[1],executable:args[2])
         let scenario=args.count>3 ? args[3]:"normal"
-        let official=["official","official-switch"].contains(scenario),review=["blocked","lost-ack"].contains(scenario)
+        let official=["official","official-switch"].contains(scenario),review=scenario=="blocked"
         if official {
             guard target.home.hasPrefix("/private/tmp/aa-account-real-cli-"),args.count==7 else {throw AppError.message("Three owned temporary TUIs required")}
             let pids=Set(args.dropFirst(4).compactMap(Int32.init))

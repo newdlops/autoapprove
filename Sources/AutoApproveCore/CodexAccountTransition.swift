@@ -62,9 +62,17 @@ public struct CodexAccountTransitionObservation: Sendable {
         self.savedAccount = savedAccount; self.serverAccount = serverAccount; self.serverID = serverID; self.threads = threads
     }
 }
+// Live adapters report this only before their first mutating request.
+package struct CodexTransitionNotSent: LocalizedError {
+    let cause: Error
+    package init(cause: Error) { self.cause = cause }
+    package var errorDescription: String? { cause.localizedDescription }
+}
+
 @MainActor public struct CodexAccountTransitionServices {
     public var observe: (CodexAccountTransitionTarget) async throws -> CodexAccountTransitionObservation
     package var observeForIdleCheck: ((CodexAccountTransitionTarget) async throws -> CodexAccountTransitionObservation)?
+    var observeAfterRestart: ((CodexAccountTransitionTarget) async throws -> CodexAccountTransitionObservation)?
     public var interrupt: (CodexAccountTransitionTarget, String, String, String) async throws -> Void
     public var restart: (CodexAccountTransitionTarget, CodexAccountTransitionObservation) async throws -> Void
     public var verify: (CodexAccountTransitionTarget, [CodexAccountTransitionWitness], [CodexAccountTransitionThread]) async throws -> Int
@@ -133,7 +141,8 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         do {
             let explicitLogin = loginRequestID != nil && loginRequestID != state.loginRequestID
             let idleCheck = !state.held && !explicitLogin && (preStoppedGoals.isEmpty || loginRequestID != nil)
-            let observe = idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
+            let observe = state.held && state.restartReserved ? (services.observeAfterRestart ?? services.observe)
+                : idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
             let observed = try await observe(target)
             try Task.checkCancellation()
             let replacesWaitingLogin = explicitLogin && state.waitingBeforeRestart
@@ -233,14 +242,14 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 guard observed.savedAccount == state.account else {
                     throw AppError.message("전환 중 로그인이 다시 바뀌었습니다. 현재 계정과 연결을 확인해주세요.")
                 }
-                if observed.serverID != state.serverID, observed.serverAccount == state.account, reconnectedThreads(observed) {
+                if observed.serverID != state.serverID, observed.serverAccount == state.account {
                     let verified = try await services.verify(target, state.witnesses, state.threads)
                     state.verified = verified
                     if verified == state.witnesses.count {
-                        let fresh = try await services.observe(target)
+                        let fresh = try await observe(target)
                         try Task.checkCancellation()
                         guard fresh.serverID == observed.serverID, fresh.serverAccount == state.account,
-                              fresh.savedAccount == state.account, reconnectedThreads(fresh) else {
+                              fresh.savedAccount == state.account else {
                             throw AppError.message("재연결 확인 중 계정·서버·원래 대화 상태가 바뀌었습니다. 전환 명령은 반복하지 않았습니다.")
                         }
                         if state.resumeEnabled==true,!continuations.isEmpty {
@@ -275,29 +284,38 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 let newlyActive = active.filter { state.reservations[$0.id] == nil }.sorted { $0.id < $1.id }
                 if !newlyActive.isEmpty {
                     state.since = now
-                    for thread in newlyActive {
-                        state.reservations[thread.id] = thread.stopToken
-                    }
                     state.phase = .waiting
-                    state.detail = "현재 로그인 서버의 작업 \(state.reservations.count)개에 중단 요청 중"
-                    try persist()
-                    let server = state.serverID
-                    let interrupt = services.interrupt
-                    let target = self.target
-                    try await withThrowingTaskGroup(of: Void.self) { group in
-                        for thread in newlyActive {
+                    let server = state.serverID, interrupt = services.interrupt, target = self.target
+                    let started = Date()
+                    var iterator = newlyActive.makeIterator()
+                    var failure: Error?
+                    try await withThrowingTaskGroup(of: (String, Error?).self) { group in
+                        @MainActor func scheduleNext() throws {
+                            try Task.checkCancellation()
+                            guard let thread = iterator.next() else { return }
+                            state.reservations[thread.id] = thread.stopToken
+                            state.detail = "현재 로그인 서버의 작업 \(state.reservations.count)개에 중단 요청 중"
+                            try persist()
                             group.addTask { @MainActor in
-                                try Task.checkCancellation()
-                                try await interrupt(target, server, thread.id, thread.stopToken)
+                                do {
+                                    try await interrupt(target, server, thread.id, thread.stopToken)
+                                    return (thread.id, nil)
+                                } catch { return (thread.id, error) }
                             }
                         }
-                        // Let each reserved interruption report its outcome even if another fails.
-                        var failure: Error?
-                        while let result = await group.nextResult() {
-                            if case let .failure(error) = result, failure == nil { failure = error }
+                        for _ in 0..<min(4, newlyActive.count) { try scheduleNext() }
+                        while let (id, error) = try await group.next() {
+                            if error is CodexTransitionNotSent {
+                                state.reservations.removeValue(forKey: id)
+                                try persist()
+                            }
+                            if failure == nil { failure = error }
+                            try scheduleNext()
                         }
-                        if let failure { throw failure }
                     }
+                    state.since = now.addingTimeInterval(max(0, Date().timeIntervalSince(started)))
+                    try persist()
+                    if let failure { throw failure }
                     return
                 }
                 if !active.isEmpty {
@@ -356,7 +374,11 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             try persist()
             fresh.loginRefreshRequested = state.loginRequestID != nil
             let lifecycleStarted=Date()
-            try await services.restart(target, fresh)
+            do { try await services.restart(target, fresh) }
+            catch let failure as CodexTransitionNotSent {
+                state.restartReserved = false
+                throw failure
+            }
             state.phase = .reconnecting
             state.since=now.addingTimeInterval(max(0,Date().timeIntervalSince(lifecycleStarted)))
             state.detail = "서버 전환 요청 완료 · 원래 창과 대화의 재연결을 확인합니다."
@@ -418,34 +440,42 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
               observed.savedAccount==state.account,observed.serverAccount==state.account,observed.serverID==state.resumeServerID else {
             throw AppError.message("작업을 이어가기 전 계정·서버 연결이 바뀌었습니다. 요청을 반복하지 않고 대기합니다.")
         }
-        let reservations=state.resumeReservations ?? [:],results=state.resumeResults ?? [:]
-        guard reservations.keys.allSatisfy({results[$0] != nil}) else {
-            throw AppError.message("이어서 진행 요청의 전달 결과를 확인하지 못했습니다. 같은 요청을 자동으로 다시 보내지 않습니다.")
+        var failure: Error?
+        let originals = continuations
+        for original in originals where state.resumeReservations?[original.id] == nil && state.resumeResults?[original.id] == nil {
+            try Task.checkCancellation()
+            let receipt = UUID().uuidString
+            state.phase = .resuming
+            state.resumeReservations = (state.resumeReservations ?? [:]).merging([original.id:receipt]) { _, new in new }
+            state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
+            try persist()
+            var originalTarget = target
+            originalTarget.witnesses = state.witnesses
+            do {
+                let result = try await resume(originalTarget, observed, original, receipt)
+                state.resumeResults = (state.resumeResults ?? [:]).merging([original.id:result]) { _, new in new }
+            } catch {
+                if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: original.id) }
+                failure = failure ?? error
+            }
+            try persist()
         }
-        guard let original=continuations.first(where:{results[$0.id]==nil}) else {
-            state.phase = .complete
-            let resumed=results.values.filter{$0 != .skipped}.count,skipped=results.count-resumed
-            state.detail="새 로그인으로 기존 창 \(state.verified)개 연결 · 중단 작업 \(resumed)개 이어가기 완료"+(skipped>0 ? " · 상태가 바뀐 \(skipped)개는 유지했습니다.":". 원래 대기 중이던 대화는 유지합니다.")
-            try persist();return
+        let results = state.resumeResults ?? [:]
+        if originals.contains(where: { results[$0.id] == nil && state.resumeReservations?[$0.id] == nil }) {
+            state.phase = .resuming
+            state.detail = "기존 창 \(state.verified)개 재연결 완료 · 아직 보내지 않은 작업 재개를 다시 확인합니다. " + (failure?.localizedDescription ?? "")
+            try persist()
+            return
         }
-        let receipt=UUID().uuidString
-        state.phase = .resuming
-        state.resumeReservations=reservations.merging([original.id:receipt]){_,new in new}
-        state.detail="전환으로 중단한 작업 이어가기 · \(results.count)/\(continuations.count)개"
-        try persist();try Task.checkCancellation()
-        var originalTarget=target;originalTarget.witnesses=state.witnesses
-        let result=try await resume(originalTarget,observed,original,receipt)
-        state.resumeResults=results.merging([original.id:result]){_,new in new}
+        // The account and the original clients have already been verified. A lost work
+        // acknowledgement must neither replay that turn nor keep the entire home on hold.
+        state.phase = .complete
+        let resumed = results.values.filter { $0 != .skipped }.count, skipped = results.count - resumed
+        let unresolved = originals.count - results.count
+        state.detail = "새 로그인으로 기존 창 \(state.verified)개 연결 · 중단 작업 \(resumed)개 이어가기 완료"
+        if skipped > 0 { state.detail += " · 상태가 바뀐 작업 \(skipped)개 유지" }
+        if unresolved > 0 { state.detail += " · 작업 \(unresolved)개는 재개 응답을 확인하지 못했습니다. 해당 대화에서 확인해주세요." }
         try persist()
-    }
-    private func reconnectedThreads(_ observed: CodexAccountTransitionObservation) -> Bool {
-        // Official TUIs resume their own in-memory thread IDs. The shared
-        // server owns rollout files, so a per-TUI rollout FD is not required.
-        // Require every original conversation and every original process,
-        // then repeat the full account/server/membership barrier before done.
-        (state.threads.isEmpty || !observed.threads.isEmpty) &&
-            Set(observed.threads.map(\.id)).isSubset(of:Set(state.threads.map(\.id))) &&
-            observed.threads.allSatisfy { !$0.active && $0.blocker == nil }
     }
     private func validate(_ observed: CodexAccountTransitionObservation) throws {
         guard observed.savedAccount == state.account, observed.serverID == state.serverID, observed.serverAccount == state.originalAccount,

@@ -13,6 +13,7 @@ const directory=await mkdtemp('/private/tmp/aa-account-continue-'),cli=directory
 const ids=[1,2,3].map(v=>'00000000-0000-4000-8000-'+String(v).padStart(12,'0'));
 const offscreen=process.argv.includes('--offscreen'),mode=process.argv.find(v=>v.startsWith('--race='))?.slice(7),lostAck=process.argv.includes('--lost-ack'),servers=[],clients=new Set();
 const active=[true,true,false],turns=['turn-1','turn-2','turn-3'];
+let slowInventoryReads = process.argv.includes('--slow-inventory') ? 3 : 0;
 let child,goalStatus='active',hydrated=!offscreen,goalPauses=0,goalResumes=0,ordinaryResumes=0,loads=0,raced=false;
 const goal=status=>({threadId:ids[0],objective:raced&&mode==='goal'?'Replacement user Goal':'Finish the owned task',status,createdAt:raced&&mode==='goal'?200:100,updatedAt:100,tokenBudget:20000,tokensUsed:200,timeUsedSeconds:12});
 const account={activeSessionId:'session-a',sessions:[{sessionId:'session-a',isActive:true,userId:'fixture-user',selectedWorkspaceAccountId:'workspace'}]};
@@ -65,7 +66,11 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
       assert.equal(m.params.model,undefined);assert.equal(m.params.cwd,undefined);ordinaryResumes++;active[index]=true;turns[index]='resumed-ordinary';if(lostAck){socket.close();return;}result={turn:{id:turns[index],status:'inProgress',items:[]}};break;
      default:throw Error('Unexpected continuation RPC '+m.method);
     }
-    socket.send(JSON.stringify({id:m.id,result}));
+    const reply = JSON.stringify({id:m.id,result});
+    if (serverNumber === 1 && m.method === 'thread/read' && seen.has('thread/loaded/list') && slowInventoryReads > 0) {
+     slowInventoryReads--;
+     setTimeout(() => socket.send(reply), 3100);
+    } else { socket.send(reply); }
    });
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(directory+'/daemon-'+serverNumber+'.sock',resolve);});
@@ -75,6 +80,7 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
  child=spawn(directory+'/check',[directory,cli,scenario],{env:{HOME:directory,ZDOTDIR:directory,PATH:'/usr/bin:/bin'},stdio:['ignore','pipe','pipe']});let output='',error='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>error+=c);
  const status=await new Promise(resolve=>child.once('exit',resolve));assert.equal(status,0,error.slice(0,1800));
  assert.equal(JSON.parse(output).verified,true);assert.equal(goalPauses,1);assert.equal(goalResumes,blocked||mode&&mode!=='completed'?0:1);assert.equal(ordinaryResumes,blocked||mode==='completed'?0:1);assert.equal(loads,offscreen&&mode!=='completed'?1:0);
+ assert.equal(slowInventoryReads, 0);
  console.log(JSON.stringify({verified:true,goalResumes,ordinaryResumes,idlePausedControlUntouched:!active[2],offscreen,mode,lostAck,loads,noConfigOverrides:true,noDuplicateOnRestore:true}));
 }finally{
  if(child&&child.exitCode===null)child.kill();for(const socket of clients)socket.terminate();for(const {server,websocket} of servers){websocket.close();server.close();}await rm(directory,{recursive:true,force:true});

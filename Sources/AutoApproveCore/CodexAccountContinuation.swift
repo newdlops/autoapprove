@@ -6,7 +6,7 @@ public enum CodexAccountContinuationResult:String,Codable,Sendable {case goal,co
 /// its terminal or changing its saved model, working directory or draft.
 enum CodexAccountContinuationLocal {
     static func resume(_ target:CodexAccountTransitionTarget,runtime:CodexAccountRuntime,expected:CodexAccountTransitionObservation,
-                       original:CodexAccountTransitionThread,receipt:String) async throws -> CodexAccountContinuationResult {
+                       original:CodexAccountTransitionThread,receipt:String,willMutate: () -> Void = {}) async throws -> CodexAccountContinuationResult {
         guard UUID(uuidString:original.id) != nil,UUID(uuidString:receipt) != nil,original.continuable==true,
               original.active || original.goal?.status == .active,let account=expected.savedAccount,expected.serverAccount==account else {
             throw AppError.message("전환으로 중단한 원래 작업과 재개 기록을 확인하지 못했습니다.")
@@ -72,10 +72,11 @@ enum CodexAccountContinuationLocal {
                 let selected=CodexReplyTarget(executable:runtime.context.executable,home:target.home,threadID:owner.rootThreadID)
                 let child=CodexSubagentGoal(rootThreadID:owner.rootThreadID,threadID:original.id,parentThreadID:owner.parentThreadID,
                     goal:paused,executionState:"idle",turnID:stopped.turnID)
+                willMutate()
                 _ = try await CodexSubagentGoalTransport.resumeOfficial(target:selected,cwd:owner.rootCwd,expected:child,
                     requestID:UUID(uuidString:receipt)!,stateDirectory:paths.directory,authorize:{
                         try verifyAccount(target,runtime:runtime,expected:expected,account:account)
-                        let connection=try CodexQueueConnection(home:target.home)
+                        let connection=try CodexQueueConnection(home:target.home,requestScopedDeadline:true)
                         let value=try CodexAccountTransitionLocal.thread(connection,id:original.id,home:target.home,allowSubagent:true)
                         guard value.subagent==owner,value.turnID==original.turnID,!value.active,
                               value.cwd==original.cwd,value.modelProvider==original.modelProvider,
@@ -98,6 +99,7 @@ enum CodexAccountContinuationLocal {
                     })
                 return .goal
             }
+            willMutate()
             let result=try connection.request("thread/goal/set",["threadId":original.id,"status":"active","origin":"automatic"])
             guard let goal=try CodexGoalTransport.decode(result,threadID:original.id),goal.status == .active,sameGoal(previous,goal),
                   goal.tokensUsed>=previous.tokensUsed,goal.timeUsedSeconds>=previous.timeUsedSeconds else {
@@ -106,6 +108,7 @@ enum CodexAccountContinuationLocal {
             return .goal
         }
         guard original.subagent==nil else{return .skipped}
+        willMutate()
         let result=try connection.request("turn/start",["threadId":original.id,"clientUserMessageId":receipt,
             "input":[["type":"text","text":"이어서 진행하자."]]])
         guard let turn=result["turn"] as? JSONObject,let id=turn["id"] as? String,!id.isEmpty,id.utf8.count<=256,
@@ -118,7 +121,7 @@ enum CodexAccountContinuationLocal {
     private static func verifyAccount(_ target:CodexAccountTransitionTarget,runtime:CodexAccountRuntime,
                                       expected:CodexAccountTransitionObservation,account:String) throws {
         try Task.checkCancellation()
-        let connection=try CodexQueueConnection(home:target.home)
+        let connection=try CodexQueueConnection(home:target.home,requestScopedDeadline:true)
         guard try CodexAccountTransitionLocal.identity(target,runtime:runtime)==expected.serverID,
               try CodexAccountMetadataProcess.read(target,runtime:runtime)==account,
               try CodexAccountTransitionLocal.account(connection.request("accountSession/list",["refreshWorkspaceMetadata":false]))==account else {

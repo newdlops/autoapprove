@@ -28,7 +28,11 @@ if(args.join(' ')!=='app-server --listen stdio://')process.exit(91);
 for await(const line of readline.createInterface({input:process.stdin})){const m=JSON.parse(line);if(m.method==='initialized')continue;let result;if(m.method==='initialize')result={userAgent:'fixture'};else if(m.method==='accountSession/list'&&m.params.refreshWorkspaceMetadata===false)result={activeSessionId:'session-new',sessions:[{sessionId:'session-new',isActive:true,userId:'user-new',selectedWorkspaceAccountId:'workspace'}]};else process.exit(92);console.log(JSON.stringify({id:m.id,result}));}
 `);
  await chmod(cli,0o700);
- execFileSync('/usr/bin/xcrun',['swiftc','-parse-as-library','-module-cache-path',path.resolve('.build/cache/AccountTransport'),'-I',build+'/Modules','-I',path.resolve('Sources/CSQLite'),'-lsqlite3',...await coreLinkArguments(build),...await coreSwiftObjects(build),'Tests/fixtures/codex-account-transition-transport.swift','-o',directory+'/check'],{stdio:'inherit',timeout:120000});
+ const compileArgs=['swiftc','-package-name','autoapprove','-parse-as-library','-module-cache-path',path.resolve('.build/cache/AccountTransport'),'-I',build+'/Modules','-I',path.resolve('Sources/CSQLite'),'-lsqlite3',...await coreLinkArguments(build),...await coreSwiftObjects(build)];
+ for (const [fixture, binary] of [['transport','check'],['scale','scale']]) {
+  execFileSync('/usr/bin/xcrun',[...compileArgs,'Tests/fixtures/codex-account-transition-'+fixture+'.swift','-o',directory+'/'+binary],{stdio:'inherit',timeout:120000});
+ }
+ execFileSync(directory+'/scale',[],{stdio:'inherit',timeout:30000});
  server.on('upgrade',(request,socket,head)=>websocket.handleUpgrade(request,socket,head,connection=>websocket.emit('connection',connection)));
  websocket.on('connection',socket=>{
   let reads=0;

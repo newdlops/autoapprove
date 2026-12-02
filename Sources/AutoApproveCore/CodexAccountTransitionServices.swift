@@ -34,33 +34,38 @@ extension CodexAccountTransitionServices {
             }
         }, interrupt: { target, server, thread, turn in
             try await CodexAccountBackground.runAsync {
-                let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
-                guard try CodexAccountTransitionLocal.identity(target,runtime:runtime) == server else { throw AppError.message("중단 직전 Codex 서버가 바뀌었습니다.") }
-                try Task.checkCancellation()
-                // Quiescence includes awaiting the native abort/accounting
-                // lifecycle. Bound each RPC without expiring the idle socket
-                // during that wait or taking over approval callbacks.
-                let connection = try CodexQueueConnection(home: target.home,requestScopedDeadline:true)
-                try await CodexAccountTransitionLocal.quiesce(connection,target:target,runtime:runtime,server:server,id:thread,token:turn)
+                try await trackingDispatch { willMutate in
+                    let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    guard try CodexAccountTransitionLocal.identity(target,runtime:runtime) == server else { throw AppError.message("중단 직전 Codex 서버가 바뀌었습니다.") }
+                    try Task.checkCancellation()
+                    // Quiescence includes awaiting the native abort/accounting
+                    // lifecycle. Bound each RPC without expiring the idle socket
+                    // during that wait or taking over approval callbacks.
+                    let connection = try CodexQueueConnection(home: target.home,requestScopedDeadline:true)
+                    try await CodexAccountTransitionLocal.quiesce(connection,target:target,runtime:runtime,server:server,id:thread,token:turn,willMutate:willMutate)
+                }
             }
         }, restart: { target, expected in
             try await CodexAccountBackground.run {
-                let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
-                let fresh = try CodexAccountTransitionLocal.observe(target,runtime:runtime)
-                guard fresh.serverID == expected.serverID, fresh.savedAccount == expected.savedAccount,
-                      fresh.serverAccount == expected.serverAccount,
-                      fresh.savedAccount != nil, fresh.serverAccount != fresh.savedAccount || expected.loginRefreshRequested,
-                      fresh.threads == expected.threads, fresh.threads.allSatisfy({ !$0.active && $0.blocker == nil }) else {
-                    throw AppError.message("서버 전환 직전 계정·작업·대기 입력이 바뀌었습니다. 전환을 보류했습니다.")
-                }
-                for witness in target.witnesses {
-                    guard CodexAccountTransitionLocal.sameProcess(witness),
-                          CodexServerLocation.connectedHome(pid: witness.pid, hints: [target.home]) == target.home else {
-                        throw AppError.message("기존 Codex 창의 서버 연결이 바뀌었습니다. 서버 전환을 보류했습니다.")
+                let runtime: CodexAccountRuntime
+                do {
+                    runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    let fresh = try CodexAccountTransitionLocal.observe(target,runtime:runtime)
+                    guard fresh.serverID == expected.serverID, fresh.savedAccount == expected.savedAccount,
+                          fresh.serverAccount == expected.serverAccount,
+                          fresh.savedAccount != nil, fresh.serverAccount != fresh.savedAccount || expected.loginRefreshRequested,
+                          fresh.threads == expected.threads, fresh.threads.allSatisfy({ !$0.active && $0.blocker == nil }) else {
+                        throw AppError.message("서버 전환 직전 계정·작업·대기 입력이 바뀌었습니다. 전환을 보류했습니다.")
                     }
-                }
-                guard try CodexAccountTransitionLocal.identity(target,runtime:runtime) == expected.serverID else { throw AppError.message("전환할 서버가 바뀌었습니다.") }
-                try Task.checkCancellation()
+                    for witness in target.witnesses {
+                        guard CodexAccountTransitionLocal.sameProcess(witness),
+                              CodexServerLocation.connectedHome(pid: witness.pid, hints: [target.home]) == target.home else {
+                            throw AppError.message("기존 Codex 창의 서버 연결이 바뀌었습니다. 서버 전환을 보류했습니다.")
+                        }
+                    }
+                    guard try CodexAccountTransitionLocal.identity(target,runtime:runtime) == expected.serverID else { throw AppError.message("전환할 서버가 바뀌었습니다.") }
+                    try Task.checkCancellation()
+                } catch { throw CodexTransitionNotSent(cause: error) }
                 // Official 0.166 defaults to a 60s graceful stop, permits
                 // 300s, then allows forced-exit and readiness checks. A 30s
                 // wrapper kills a valid restart before its drain completes.
@@ -71,15 +76,17 @@ extension CodexAccountTransitionServices {
             try await CodexAccountBackground.run {
                 let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
                 let before = try CodexAccountTransitionLocal.identity(target,runtime:runtime)
-                let connection=try CodexQueueConnection(home:target.home)
+                let connection=try CodexQueueConnection(home:target.home,requestScopedDeadline:true)
                 let serverPID=try connection.peerProcessID()
                 // Background conversations are reattached by the official
                 // TUI on selection. Verify retained history without resuming
                 // it or requiring every offscreen thread to become loaded.
                 for thread in threads {
-                    guard let response=try? connection.request("thread/read",["threadId":thread.id,"includeTurns":false]),
-                          let row=response["thread"] as? JSONObject,row["id"] as? String==thread.id,
-                          let status=(row["status"] as? JSONObject)?["type"] as? String,["idle","notLoaded"].contains(status) else{return 0}
+                    let response = try connection.request("thread/read",["threadId":thread.id,"includeTurns":false])
+                    guard let row=response["thread"] as? JSONObject,row["id"] as? String==thread.id,
+                          let status=(row["status"] as? JSONObject)?["type"] as? String,["idle","notLoaded","active","systemError"].contains(status) else {
+                        throw AppError.message("원래 대화의 저장 기록을 아직 확인하지 못했습니다. 같은 서버에서 다시 확인합니다.")
+                    }
                 }
                 var verified = 0
                 for witness in witnesses {
@@ -92,10 +99,18 @@ extension CodexAccountTransitionServices {
             }
         },resume:{target,expected,original,receipt in
             try await CodexAccountBackground.runAsync {
-                let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
-                return try await CodexAccountContinuationLocal.resume(target,runtime:runtime,expected:expected,original:original,receipt:receipt)
+                try await trackingDispatch { willMutate in
+                    let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    return try await CodexAccountContinuationLocal.resume(target,runtime:runtime,expected:expected,original:original,receipt:receipt,willMutate:willMutate)
+                }
             }
         })
+        services.observeAfterRestart = { target in
+            try await CodexAccountBackground.run {
+                let runtime = try CodexAccountRuntime(target, verifyExecutable: verifyExecutable)
+                return try CodexAccountTransitionLocal.observe(target, runtime: runtime, accountOnly: true)
+            }
+        }
         let idleProbe = CodexAccountIdleProbe()
         services.observeForIdleCheck = { target in
             try await CodexAccountBackground.run {
@@ -104,6 +119,15 @@ extension CodexAccountTransitionServices {
             }
         }
         return services
+    }
+}
+
+private func trackingDispatch<Value>(_ operation: (() -> Void) async throws -> Value) async throws -> Value {
+    var started = false
+    do { return try await operation { started = true } }
+    catch {
+        if !started { throw CodexTransitionNotSent(cause: error) }
+        throw error
     }
 }
 
@@ -191,15 +215,16 @@ enum CodexAccountTransitionLocal {
         return digest([user, workspace])
     }
     static func observe(_ target: CodexAccountTransitionTarget, runtime: CodexAccountRuntime,
-                        idleCheck: Bool = false, reportVerified: ((String, [String]) -> Void)? = nil) throws -> CodexAccountTransitionObservation {
+                        idleCheck: Bool = false, accountOnly: Bool = false, reportVerified: ((String, [String]) -> Void)? = nil) throws -> CodexAccountTransitionObservation {
         let before = try identity(target,runtime:runtime, reportVerified: reportVerified)
         let saved = try CodexAccountMetadataProcess.read(target,runtime:runtime)
-        let connection = try CodexQueueConnection(home: target.home)
+        let connection = try CodexQueueConnection(home: target.home,requestScopedDeadline:true)
         let current = try account(connection.request("accountSession/list", ["refreshWorkspaceMetadata": false]))
-        if idleCheck && (saved == nil || saved == current) {
+        if accountOnly || (idleCheck && (saved == nil || saved == current)) {
             try runtime.validate(target)
             let peer = try runtime.connectedServerIdentity(connection)
-            guard try runtime.connectedServerIdentity(home: target.home) == peer else {
+            guard try runtime.connectedServerIdentity(home: target.home) == peer,
+                  (try !accountOnly || identity(target, runtime: runtime) == before) else {
                 throw AppError.message("계정 확인 중 공통 서버가 바뀌었습니다.")
             }
             return .init(savedAccount: saved, serverAccount: current, serverID: before, threads: [])
@@ -235,7 +260,7 @@ enum CodexAccountTransitionLocal {
         guard let cursor = value as? String, !cursor.isEmpty, cursor.utf8.count <= 8192 else { throw AppError.message("목록의 다음 위치를 확인하지 못했습니다.") }
         return cursor
     }
-    static func quiesce(_ connection:CodexQueueConnection,target:CodexAccountTransitionTarget,runtime:CodexAccountRuntime,server:String,id:String,token:String) async throws {
+    static func quiesce(_ connection:CodexQueueConnection,target:CodexAccountTransitionTarget,runtime:CodexAccountRuntime,server:String,id:String,token:String,willMutate: () -> Void = {}) async throws {
         func current() throws -> CodexAccountTransitionThread {
             try Task.checkCancellation()
             guard try identity(target,runtime:runtime)==server else {throw AppError.message("작업 정리 중 Codex 서버가 바뀌었습니다.")}
@@ -253,17 +278,18 @@ enum CodexAccountTransitionLocal {
                     let expected=CodexSubagentGoal(rootThreadID:owner.rootThreadID,threadID:id,parentThreadID:owner.parentThreadID,
                         goal:goal,executionState:latest.active ? "active":"idle",turnID:latest.turnID)
                     let pausedRevision:String = {var paused=goal;paused.status = .paused;return paused.revision}()
+                    willMutate()
                     _ = try await CodexSubagentGoalTransport.pauseOfficial(target:selected,cwd:owner.rootCwd,expected:expected,authorize:{
                         try Task.checkCancellation()
                         guard try identity(target,runtime:runtime)==server else {throw AppError.message("하위 Goal 중단 직전 Codex 서버가 바뀌었습니다.")}
-                        let value=try thread(CodexQueueConnection(home:target.home),id:id,home:target.home,allowSubagent:true)
+                        let value=try thread(CodexQueueConnection(home:target.home,requestScopedDeadline:true),id:id,home:target.home,allowSubagent:true)
                         guard value.stopToken==token,value.subagent==owner,value.goal?.revision==goal.revision else {
                             throw AppError.message("하위 Goal·부모·실행 차례가 바뀌었습니다. 새 작업은 중단하지 않았습니다.")
                         }
                     },authorizePaused:{
                         try Task.checkCancellation()
                         guard try identity(target,runtime:runtime)==server else {throw AppError.message("하위 Goal 저장 뒤 Codex 서버가 바뀌었습니다.")}
-                        let value=try thread(CodexQueueConnection(home:target.home),id:id,home:target.home,allowSubagent:true)
+                        let value=try thread(CodexQueueConnection(home:target.home,requestScopedDeadline:true),id:id,home:target.home,allowSubagent:true)
                         guard value.stopToken==token,!value.active,value.subagent==owner,
                               value.goal?.revision==pausedRevision,
                               value.goal?.tokensUsed ?? -1 >= goal.tokensUsed,
@@ -272,6 +298,7 @@ enum CodexAccountTransitionLocal {
                         }
                     })
                 }else{
+                willMutate()
                 let paused=try connection.request("thread/goal/set",["threadId":id,"status":"paused","origin":"automatic"])
                 guard (paused["goal"] as? JSONObject)?["status"] as? String == "paused" else {throw AppError.message("Goal 일시정지 결과를 확인하지 못했습니다. 같은 요청은 반복하지 않습니다.")}
                 }
@@ -294,6 +321,7 @@ enum CodexAccountTransitionLocal {
         // partial/unknown delivery none of its mutations are replayed.
         for process in processes.sorted() {
             _ = try current();try Task.checkCancellation()
+            willMutate()
             let result=try connection.request("thread/backgroundTerminals/terminate",["threadId":id,"processId":process])
             guard result["terminated"] is Bool else {throw AppError.message("백그라운드 작업 종료 결과를 확인하지 못했습니다.")}
         }
@@ -302,6 +330,7 @@ enum CodexAccountTransitionLocal {
             guard let turn=value.turnID else {throw AppError.message("중단할 실행 차례를 확인하지 못했습니다.")}
             try Task.checkCancellation()
             do {
+                willMutate()
                 _ = try connection.request("turn/interrupt",["threadId":id,"turnId":turn],classifyError:true)
             } catch let error as CodexControlRPCError where error.method == "turn/interrupt" && error.code == -32600 && error.reason == "no active turn to interrupt" {
                 // Goal pause can finish this turn between inspection and the
