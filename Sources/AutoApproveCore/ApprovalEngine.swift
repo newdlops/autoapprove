@@ -9162,17 +9162,38 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard let session = sessions[id], session.agent == .codex, session.phase != .ended else {
             throw AppError.message("실행 중인 Codex 세션을 선택해주세요.")
         }
-        let observed = try await readSessionGroupSessions(runtimeID: id, reconcile: false).first
-        guard observed?.providerIdentityAmbiguous != true else { throw AppError.message("이 터미널의 현재 대화 ID를 확인해주세요.") }
-        let target = try await codexGoalTarget(session, threadID: observed?.conversationID ?? session.codexApprovalBinding?.threadID)
-        let result = try await Task.detached(priority: .userInitiated) {
-            guard target.queueAvailable, CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home]) == target.home else {
-                throw AppError.message("이 대화의 속도를 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.")
+        let conversationStarted = groupConversationStarts[id]?.since
+        func validateSession() throws {
+            try Task.checkCancellation()
+            try validateCodexQueueSession(session, threadID: nil)
+            guard groupConversationStarts[id]?.since == conversationStarted,
+                  sessions[id]?.codexApprovalBinding?.threadID == session.codexApprovalBinding?.threadID else {
+                throw AppError.message("설정을 확인하는 동안 현재 대화가 바뀌었습니다.")
             }
+        }
+        guard let observed = try await readSessionGroupSessions(runtimeID: id, reconcile: false).first,
+              !observed.providerIdentityAmbiguous else { throw AppError.message("이 터미널의 현재 대화 ID를 확인해주세요.") }
+        var server = try await questionTransport.queueHome(session)
+        guard server.queueAvailable else { throw AppError.message("이 대화의 설정을 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.") }
+        if let known = observed.conversationID ?? session.codexApprovalBinding?.threadID {
+            server.threadID = known
+        } else if let named = await groupNamedConversation(session), named.home == server.home {
+            server.threadID = named.id
+        } else {
+            try validateSession()
+            server.threadID = try await statusConversationID(session, backgroundOnly: true, markRepeatedCard: true)
+        }
+        let target = server
+        guard UUID(uuidString: target.threadID) != nil else { throw AppError.message("설정을 변경할 현재 대화 ID를 확인하지 못했습니다.") }
+        try validateSession()
+        let result = try await Task.detached(priority: .userInitiated) {
             let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
+            guard CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home], peerPID: try connection.peerProcessID()) == target.home else {
+                throw AppError.message("이 대화의 설정을 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.")
+            }
             return try operation(target, session.cwd, connection)
         }.value
-        try validateCodexQueueSession(session, threadID: target.threadID)
+        try validateSession()
         return result
     }
 
