@@ -223,7 +223,26 @@ public struct SessionGroup: Codable, Equatable, Identifiable, Sendable {
         return result
     }
 
-    public var treeOrder: [SessionGroupTreeEntry] {
+    fileprivate struct Topology {
+        let members: [UUID: SessionGroupMember]
+        let leaders: Set<UUID>
+        var parents: [UUID: [UUID]] = [:]
+        var children: [UUID: [SessionGroupMember]] = [:]
+        init(_ group: SessionGroup) {
+            leaders = Set(group.leaderMemberIDs)
+            members = Dictionary(group.members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for member in group.members {
+                let ids = member.assignedParentIDs ??
+                    (member.parentMemberID ?? (leaders.contains(member.id) ? nil : group.leaderMemberID)).map { [$0] } ?? []
+                parents[member.id] = ids
+                for id in ids { children[id, default: []].append(member) }
+            }
+        }
+    }
+
+    public var treeOrder: [SessionGroupTreeEntry] { treeOrder(using: Topology(self)) }
+
+    fileprivate func treeOrder(using topology: Topology) -> [SessionGroupTreeEntry] {
         guard !leaderMemberIDs.isEmpty else {
             return members.map { SessionGroupTreeEntry(member: $0, depth: 0) }
         }
@@ -232,10 +251,10 @@ public struct SessionGroup: Codable, Equatable, Identifiable, Sendable {
         func visit(_ member: SessionGroupMember, _ depth: Int) {
             guard visited.insert(member.id).inserted else { return }
             result.append(SessionGroupTreeEntry(member: member, depth: depth))
-            for child in children(of: member.id) { visit(child, depth + 1) }
+            for child in topology.children[member.id] ?? [] { visit(child, depth + 1) }
         }
-        for id in leaderMemberIDs where parentID(of: id) == nil { if let root = members.first(where: { $0.id == id }) { visit(root, 0) } }
-        for id in leaderMemberIDs where !visited.contains(id) { if let leader = members.first(where: { $0.id == id }) { visit(leader, 0) } }
+        for id in leaderMemberIDs where topology.parents[id]?.first == nil { if let root = topology.members[id] { visit(root, 0) } }
+        for id in leaderMemberIDs where !visited.contains(id) { if let leader = topology.members[id] { visit(leader, 0) } }
         for member in members where !visited.contains(member.id) { visit(member, 0) }
         return result
     }
@@ -794,18 +813,30 @@ public struct SessionGroupBadge: Codable, Equatable, Sendable {
     public static func badges(groups: [SessionGroup], live: [SessionGroupLiveSession]) -> [String: SessionGroupBadge] {
         var candidates: [String: [SessionGroupBadge]] = [:]
         for group in groups {
-            let depths = Dictionary(group.treeOrder.map { ($0.member.id, $0.depth) }, uniquingKeysWith: { first, _ in first })
+            let topology = SessionGroup.Topology(group)
+            let rootLeaders = topology.leaders.filter { topology.parents[$0]?.first == nil }
+            var sharedWorkers = 0, directCounts: [UUID: Int] = [:]
+            for member in group.members {
+                let parents = topology.parents[member.id] ?? []
+                if member.assignedParentIDs == nil, !topology.leaders.contains(member.id),
+                   let parent = parents.first, rootLeaders.contains(parent) {
+                    sharedWorkers += 1
+                } else {
+                    for parent in Set(parents) where parent != member.id { directCounts[parent, default: 0] += 1 }
+                }
+            }
+            let depths = Dictionary(group.treeOrder(using: topology).map { ($0.member.id, $0.depth) }, uniquingKeysWith: { first, _ in first })
             for member in group.members {
                 // List membership follows the original process while its conversation
                 // identity is being refreshed. Task delivery still uses strict matching.
                 guard let session = SessionGroupMatching.connection(member, in: live) else { continue }
                 let role: Role = group.leaderMemberID == nil ? .unranked : group.isLeader(member.id) ? .leader : .member
-                let parent = group.parentID(of: member.id).flatMap { id in group.members.first { $0.id == id } }
+                let parent = topology.parents[member.id]?.first.flatMap { topology.members[$0] }
                 candidates[session.id, default: []].append(SessionGroupBadge(
                     groupID: group.id, groupName: group.name, memberID: member.id, role: role,
                     depth: role == .unranked ? 0 : depths[member.id] ?? 0, parentTitle: parent?.title,
                     parentMemberID: role == .unranked ? nil : parent?.id,
-                    childCount: role == .unranked ? 0 : group.members.filter { group.canDirect(member.id, worker: $0.id) }.count))
+                    childCount: role == .unranked ? 0 : (directCounts[member.id] ?? 0) + (rootLeaders.contains(member.id) ? sharedWorkers : 0)))
             }
         }
         let rank: [Role: Int] = [.leader: 0, .member: 1, .unranked: 2]

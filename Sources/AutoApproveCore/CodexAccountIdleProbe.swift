@@ -60,6 +60,9 @@ final class CodexAccountIdleProbe: @unchecked Sendable {
         let environment: Environment
         let serverID: String
         let checkedAt: TimeInterval
+        var credential: CredentialStamp?
+        var savedAccount: String?
+        var metadataAt: TimeInterval
     }
 
     private let lock = NSLock()
@@ -71,13 +74,25 @@ final class CodexAccountIdleProbe: @unchecked Sendable {
         let environment = Environment(target: target, runtime: runtime, peer: peer)
         let entry = lock.withLock { entries[target.home] }
         let now = ProcessInfo.processInfo.systemUptime
+        let credential = Self.credentialStamp(target.home)
         if let entry, let environment, entry.environment == environment, now - entry.checkedAt < 300 {
-            let saved = try CodexAccountMetadataProcess.read(target, runtime: runtime)
+            let reuseMetadata = credential != nil && credential == entry.credential && now - entry.metadataAt < 15
+            let saved = reuseMetadata ? entry.savedAccount : try CodexAccountMetadataProcess.read(target, runtime: runtime)
             let current = try CodexAccountTransitionLocal.account(connection.request("accountSession/list", ["refreshWorkspaceMetadata": false]))
             try runtime.validate(target)
             if saved == nil || saved == current {
                 let finalPeer = try runtime.connectedServerIdentity(home: target.home)
-                if Environment(target: target, runtime: runtime, peer: finalPeer) == environment {
+                if Environment(target: target, runtime: runtime, peer: finalPeer) == environment,
+                   Self.credentialStamp(target.home) == credential {
+                    if !reuseMetadata {
+                        lock.withLock {
+                            guard var current = entries[target.home], current.checkedAt == entry.checkedAt else { return }
+                            current.credential = credential
+                            current.savedAccount = saved
+                            current.metadataAt = now
+                            entries[target.home] = current
+                        }
+                    }
                     return .init(savedAccount: saved, serverAccount: current, serverID: entry.serverID, threads: [])
                 }
             }
@@ -94,7 +109,7 @@ final class CodexAccountIdleProbe: @unchecked Sendable {
            Environment(target: target, runtime: runtime, peer: try runtime.connectedServerIdentity(home: target.home)) == environment {
             lock.withLock {
                 if entries.count >= 32, entries[target.home] == nil { entries.removeAll(keepingCapacity: true) }
-                entries[target.home] = Entry(environment: environment, serverID: result.serverID, checkedAt: now)
+                entries[target.home] = Entry(environment: environment, serverID: result.serverID, checkedAt: now, credential: credential == Self.credentialStamp(target.home) ? credential : nil, savedAccount: result.savedAccount, metadataAt: now)
             }
         }
         return result

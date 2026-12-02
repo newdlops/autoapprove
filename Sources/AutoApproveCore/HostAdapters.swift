@@ -250,11 +250,13 @@ public enum OrcaAdapter {
     static func cliPath() throws -> String {
         lock.lock(); let cached = cachedCLI; lock.unlock()
         if let cached, FileManager.default.isExecutableFile(atPath: cached) { return cached }
-        let suffix = "/Orca.app/Contents/MacOS/Orca"
-        let running = ((try? ProcessDiscovery.read()) ?? []).first { $0.executable.hasSuffix(suffix) }
-        let bundles = (running.map { [String($0.executable.dropLast(suffix.count - "/Orca.app".count))] } ?? [])
-            + ["/Applications/Orca.app", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Orca.app").path]
-        guard running != nil else { throw OrcaAdapterError.notRunning }
+        let running = NSWorkspace.shared.runningApplications.first {
+            $0.executableURL?.path.hasSuffix("/Orca.app/Contents/MacOS/Orca") == true
+        }
+        guard let running else { throw OrcaAdapterError.notRunning }
+        let candidates: [String?] = [running.bundleURL?.path, "/Applications/Orca.app",
+                       FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Orca.app").path]
+        let bundles = candidates.compactMap { $0 }
         guard let path = bundles.map({ $0 + "/Contents/Resources/bin/orca" }).first(where: FileManager.default.isExecutableFile) else {
             throw AppError.message("Orca 명령줄 도구를 찾지 못했습니다. Orca를 다시 설치해주세요.")
         }
@@ -296,17 +298,36 @@ public enum OrcaAdapter {
         try screen(from: call(["terminal", "read", "--terminal", handle, "--screen"], timeout: 5))
     }
     public static func screens(targets: [ScreenTarget]) throws -> TerminalSnapshot {
-        var snapshot = TerminalSnapshot()
-        for target in targets {
-            guard let handle = target.handle else {
-                snapshot.failures.append(TerminalReadFailure(tty: target.tty, message: "Orca 터미널 핸들을 확인하지 못했습니다."))
-                continue
+        guard !targets.isEmpty else { return TerminalSnapshot() }
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 3
+        let results = ScreenResults(count: targets.count)
+        for (index, target) in targets.enumerated() {
+            queue.addOperation {
+                let result: Result<String, Error> = Result {
+                    guard let handle = target.handle else { throw AppError.message("Orca 터미널 핸들을 확인하지 못했습니다.") }
+                    return try readScreen(handle: handle)
+                }
+                results.store(result, at: index)
             }
-            do { snapshot.screens.append(TerminalScreen(tty: target.tty, contents: try readScreen(handle: handle))) }
-            catch OrcaAdapterError.notRunning { throw OrcaAdapterError.notRunning }
-            catch { snapshot.failures.append(TerminalReadFailure(tty: target.tty, message: error.localizedDescription)) }
+        }
+        queue.waitUntilAllOperationsAreFinished()
+        var snapshot = TerminalSnapshot()
+        for (target, result) in zip(targets, results.ordered) {
+            switch result {
+            case .success(let contents): snapshot.screens.append(TerminalScreen(tty: target.tty, contents: contents))
+            case .failure(OrcaAdapterError.notRunning): throw OrcaAdapterError.notRunning
+            case .failure(let error): snapshot.failures.append(TerminalReadFailure(tty: target.tty, message: error.localizedDescription))
+            }
         }
         return snapshot
+    }
+    private final class ScreenResults: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slots: [Result<String, Error>?]
+        init(count: Int) { slots = Array(repeating: nil, count: count) }
+        func store(_ value: Result<String, Error>, at index: Int) { lock.withLock { slots[index] = value } }
+        var ordered: [Result<String, Error>] { lock.withLock { slots.map { $0! } } }
     }
     static func normalize(_ value: String) -> String {
         value.precomposedStringWithCanonicalMapping.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")

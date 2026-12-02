@@ -48,6 +48,7 @@ extension SessionGroupMailbox {
     private func waitRows(_ filter: String, _ values: [String] = []) throws -> [GroupWaitRecord] {
         let query = try statement("SELECT request,state,deadline,external_ready,detail FROM group_waits " + filter, values)
         defer { sqlite3_finalize(query) }
+        let decoder = JSONDecoder()
         var result: [GroupWaitRecord] = []
         while true {
             let status = sqlite3_step(query)
@@ -56,7 +57,7 @@ extension SessionGroupMailbox {
                 throw AppError.message("그룹 대기 기록을 읽지 못했습니다.")
             }
             let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, 0)))
-            result.append(try GroupWaitRecord(request: JSONDecoder().decode(GroupWaitRequest.self, from: data),
+            result.append(try GroupWaitRecord(request: decoder.decode(GroupWaitRequest.self, from: data),
                 state: String(cString: sqlite3_column_text(query, 1)), deadline: Date(timeIntervalSince1970: sqlite3_column_double(query, 2)),
                 externalReady: sqlite3_column_int(query, 3) != 0, detail: String(cString: sqlite3_column_text(query, 4))))
         }
@@ -99,7 +100,13 @@ extension SessionGroupMailbox {
     }
 
     func canAutomaticallyAnswer(_ question: UUID) throws -> Bool {
-        try !waitRows("WHERE state IN ('waiting','ready','expired')").contains { $0.request.decision == question }
+        let query = try statement("SELECT 1 FROM group_waits WHERE state IN ('waiting','ready','expired') AND json_extract(CAST(request AS TEXT),'$.decision') = ? COLLATE NOCASE LIMIT 1", [question.uuidString])
+        defer { sqlite3_finalize(query) }
+        switch sqlite3_step(query) {
+        case SQLITE_DONE: return true
+        case SQLITE_ROW: return false
+        default: throw AppError.message("그룹 대기 결정을 확인하지 못했습니다.")
+        }
     }
 
     func resumedWait(for notice: SessionGroupMessage) throws -> GroupWaitRequest? {

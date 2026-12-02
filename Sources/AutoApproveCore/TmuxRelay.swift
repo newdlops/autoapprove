@@ -66,6 +66,7 @@ public struct TmuxPaneHandle: Codable, Equatable, Sendable {
 public final class TmuxRelay: @unchecked Sendable {
     public static let shared = TmuxRelay()
     private let lock = NSLock()
+    private var pendingLinks: [String: (generation: UUID, count: Int)] = [:]
     private var links: [String: TmuxControlConnection] = [:]
     private struct CachedScreen {
         let handle: String
@@ -151,12 +152,31 @@ public final class TmuxRelay: @unchecked Sendable {
     }
     private func link(_ handle: TmuxPaneHandle, tty: String) throws -> TmuxControlConnection {
         let key = handle.encoded
-        lock.lock(); defer { lock.unlock() }
-        if let link = links[key], link.isRunning { return link }
+        lock.lock()
+        if let current = links[key], current.isRunning { lock.unlock(); return current }
+        let pending = pendingLinks[key] ?? (generation: UUID(), count: 0)
+        pendingLinks[key] = (pending.generation, pending.count + 1)
+        lock.unlock()
+        defer {
+            lock.withLock {
+                if let entry = pendingLinks[key], entry.generation == pending.generation {
+                    pendingLinks[key] = entry.count > 1 ? (entry.generation, entry.count - 1) : nil
+                }
+            }
+        }
         guard let executable = Self.executable else { throw AppError.message("이 Mac에 tmux를 설치해주세요.") }
         let pane = try Pane(run(handle, ["display-message", "-p", "-t", handle.pane, Self.metadataFormat]), handle: handle, tty: tty)
         let link = try TmuxControlConnection(executable: executable, socket: handle.socket, session: pane.session, pane: handle.pane)
-        links[key] = link
+        lock.lock()
+        guard pendingLinks[key]?.generation == pending.generation else {
+            lock.unlock(); link.stop(); throw CancellationError()
+        }
+        if let current = links[key], current.isRunning {
+            lock.unlock(); link.stop(); return current
+        }
+        let previous = links.updateValue(link, forKey: key)
+        lock.unlock()
+        previous?.stop()
         return link
     }
     public func screen(_ target: ScreenTarget, fresh: Bool = false) throws -> TerminalScreen {
@@ -195,6 +215,7 @@ public final class TmuxRelay: @unchecked Sendable {
     }
     public func retain(handles: Set<String>) {
         lock.lock()
+        pendingLinks = pendingLinks.filter { handles.contains($0.key) }
         let obsolete = links.filter { key, _ in !handles.contains(key) }
         for key in obsolete.keys { links.removeValue(forKey: key) }
         cached = cached.filter { _, value in handles.contains(value.handle) }
@@ -274,7 +295,7 @@ public final class TmuxRelay: @unchecked Sendable {
         return false
     }
     public func stop() {
-        lock.lock(); let current = Array(links.values); links.removeAll(); cached.removeAll(); lock.unlock()
+        lock.lock(); let current = Array(links.values); pendingLinks.removeAll(); links.removeAll(); cached.removeAll(); lock.unlock()
         for link in current { link.stop() }
     }
 }
@@ -347,8 +368,11 @@ fileprivate final class TmuxControlConnection: @unchecked Sendable {
         guard !closed else { return }
         buffer.append(bytes)
         guard buffer.count <= 4_000_000 else { closed = true; condition.broadcast(); return }
-        while let newline = buffer.firstIndex(of: 10) {
-            let data = buffer[..<newline]; buffer.removeSubrange(...newline)
+        var consumed = buffer.startIndex
+        defer { buffer.removeSubrange(buffer.startIndex..<consumed) }
+        while let newline = buffer[consumed...].firstIndex(of: 10) {
+            let data = buffer[consumed..<newline]
+            consumed = buffer.index(after: newline)
             let line = String(decoding: data, as: UTF8.self)
             if let id = responseID {
                 if line == "%end " + id || line == "%error " + id {

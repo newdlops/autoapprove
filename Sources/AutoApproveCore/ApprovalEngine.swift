@@ -144,6 +144,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var systemSafetyTasks: [String: UUID] = [:]
     private let osPermissionServices:OSPermissionServices
     private let osPermissionMonitoringEnabled:Bool
+    private var osPermissionOwnerObservers: [NSObjectProtocol] = []
     private var osPermissionTask:Task<Void,Never>?
     private var osPermissionScanning=false
     private var osPermissionRequests:[String:OSPermissionRequest]=[:]
@@ -210,6 +211,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var groupRecoveryAt = Date.distantPast
     private let groupClaudeCompletionReader: @Sendable (SessionGroupLiveSession, Date, String) -> WorkCompletion?
     private let terminalProcessReader: @Sendable (String, Int32) throws -> [ProcessRecord]
+    private let usesNativeGroupProcessReader: Bool
     private let groupProcessReader: @Sendable (Set<Int32>) throws -> [ProcessRecord]
     private let singleProcessReader: @Sendable (Int32) throws -> [ProcessRecord]
     private let discoveryReader: @Sendable () throws -> [ProcessRecord]
@@ -505,7 +507,35 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var gitBranchTargets: [String: String] = [:]
     private var gitBranchRefreshUptime: TimeInterval = 0
     private var peers: [String: SocketConnection] = [:]
-    private var bridges: [String: [JSONObject]] = [:]
+    private struct BridgeProcess: Equatable { let pid: Int32; let tty: String }
+    private var bridgeAncestryRecords: [ProcessRecord] = []
+    private var bridgeAncestrySessions: [String: BridgeProcess] = [:]
+    private var bridgeAncestors: [String: Set<Int32>] = [:]
+    private struct BridgeBinding: Equatable {
+        let pid: Int32
+        let tty: String
+        let terminal: TerminalKind
+        let peer: String?
+        let terminalID: String?
+        let title: String?
+        let channel: ApprovalChannel
+        let phase: SessionPhase
+
+        init(_ session: AgentSession) {
+            pid = session.pid
+            tty = session.tty
+            terminal = session.terminal
+            peer = session.bridgeID
+            terminalID = session.terminalID
+            title = session.terminalTitle
+            channel = session.channel
+            phase = session.phase
+        }
+    }
+    private var bridges: [String: [JSONObject]] = [:] {
+        didSet { lastDiscoveryBridgeBindings = nil }
+    }
+    private var lastDiscoveryBridgeBindings: [String: BridgeBinding]?
     private var screens: [String: ScreenState] = [:]
     private var activityTrackers: [String: ActivityTracker] = [:]
     private var codexProgressTrackers:[String:CodexProgressTracker]=[:]
@@ -843,6 +873,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         self.groupClaudeCompletionReader = groupClaudeCompletionReader ?? { modelReader.completion($0, after: $1, task: $2) }
         if let processReader { self.terminalProcessReader = { _, _ in try processReader() } }
         else { self.terminalProcessReader = { try ProcessDiscovery.terminalRecords(tty: $0, including: $1) } }
+        self.usesNativeGroupProcessReader = processReader == nil && singleProcessReader == nil
         if let processReader { self.groupProcessReader = { _ in try processReader() } }
         else { self.groupProcessReader = { try ProcessDiscovery.sessionRecords(for: $0) } }
         if let singleProcessReader { self.singleProcessReader = singleProcessReader }
@@ -1073,10 +1104,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
             appUpdates.start()
             startCodexAccountTransitionPolling()
             startCodexManagedServerPolling()
-            if osPermissionMonitoringEnabled {osPermissionTask=Task { [weak self] in
+            if osPermissionMonitoringEnabled {
+                let signal = RemoteTerminalChangeSignal()
+                let observation = signal.observe()
+                osPermissionOwnerObservers = OSPermissionAutomation.watchOwnerActivation { signal.notify() }
+                osPermissionTask=Task { [weak self] in
+                await observation.waitForChange(timeout: 0)
                 while !Task.isCancelled {
                     await self?.refreshOSPermissions()
-                    do {try await Task.sleep(for:.seconds(1))} catch {break}
+                    let pending = self?.osPermissionRequests.values.contains(where: \.isPending) == true || self?.osPermissionTransitions.isEmpty == false
+                    await observation.waitForChange(timeout: pending ? 1 : 2)
                 }
             }}
             pollTask = Task { [weak self] in
@@ -1142,6 +1179,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         osPermissionEpoch=UUID()
         osPermissionTransitions.removeAll()
         osPermissionTask?.cancel();osPermissionTask=nil
+        OSPermissionAutomation.removeOwnerObservers(osPermissionOwnerObservers)
+        osPermissionOwnerObservers.removeAll()
         accountPINReader.invalidate()
         diagnosticPreparationTask?.cancel()
         for (id,var job) in diagnosticPreparations where job.phase=="running" {job.phase="cancelled";job.message="앱 종료로 진단 준비를 취소했습니다.";diagnosticPreparations[id]=job}
@@ -1785,8 +1824,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if session.agent == .codex {
             let pid = session.pid
             return try? await Task.detached {
-                let files = try CommandRunner.run("/usr/sbin/lsof", ["-a", "-p", String(pid), "-Fpn"], timeout: 5)
-                return try CodexThreadLocation.locate(paths: CodexThreadLocation.openFiles(files.output)[pid] ?? []).threadID
+                let paths = try ProcessOpenFiles.codexRolloutPaths(pid: pid, expectedStart: session.started)
+                return try CodexThreadLocation.locate(paths: paths).threadID
             }.value
         }
         let registryReader = claudeRegistryReader, key = session.id
@@ -3613,7 +3652,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return try readGroup(selectedPIDs)
         }
         let registry = claudeRegistryReader, codexReader = codexGroupReader, codexEnvironment = codexGroupEnvironment
-        let records = try await Task.detached(priority: priority) { ProcessDiscovery.index(try reader()) }.value
+        // Discovery already recorded the process identities. Resolve metadata
+        // from those records, then verify against the OS after the async reads.
+        let discovered = ProcessDiscovery.index(self.records)
+        let records: [Int32: ProcessRecord]
+        if usesNativeGroupProcessReader, originals.allSatisfy({ original in
+            guard let record = discovered[original.pid] else { return false }
+            return record.key == original.id && record.agent == original.agent && "/dev/" + record.tty == original.tty
+        }) {
+            records = discovered
+        } else {
+            records = try await Task.detached(priority: priority) { ProcessDiscovery.index(try reader()) }.value
+        }
         let agySnapshot = agyEvents
         let inputs = originals.compactMap { original -> (AgentSession, ProcessRecord)? in
             guard let record = records[original.pid], record.key == original.id, record.agent == original.agent,
@@ -10221,9 +10271,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             self.screenReadAt[id] = finished
                         }
                     }
-                    let currentTargets = self.pollingTargets(host)
+                    let currentTargets = due.isEmpty ? targets : self.pollingTargets(host)
+                    let nextIntervals = due.isEmpty ? intervals : self.screenReadIntervals(host, targets: currentTargets)
                     let delay = RemoteTerminalPolling.nextReadDelay(currentTargets.map(\.id),
-                        intervals: self.screenReadIntervals(host, targets: currentTargets), lastRead: self.screenReadAt,
+                        intervals: nextIntervals, lastRead: self.screenReadAt,
                         now: ProcessInfo.processInfo.systemUptime)
                     await observation.waitForChange(timeout: refreshPending.isEmpty ? delay : min(0.1, delay))
                 }
@@ -10809,6 +10860,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         pruneExpiredRemoteFrames()
         let previousPolling = pollingIdentities()
         let previousCodex = Set(sessions.values.lazy.filter { $0.agent == .codex && $0.phase != .ended }.map(\.id))
+        let recordsChanged = !bridges.isEmpty && self.records != records
+        let previousSessions = sessions
         self.records = records
         let codexPIDs = Set(found.lazy.filter { $0.agent == .codex }.map(\.pid))
         foregroundCodexSessions = Set(records.lazy.filter { codexPIDs.contains($0.pid) && $0.isForeground }.map(\.key))
@@ -10879,7 +10932,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if let event = agyEvents[session.id] { applyAgyState(event, to: &session) }
                 else { session.providerID = agyIDs[session.id] }
             }
-            sessions[session.id] = session
+            if sessions[session.id] != session { sessions[session.id] = session }
             rememberExitContext(session,records:records,byPID:&recoveryProcesses)
         }
         for key in Array(sessions.keys) where key.hasPrefix("process:") && !live.contains(key) {
@@ -10896,7 +10949,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let registrations = claudeRegistrations ?? claudeRegistryReader(records)
         reconcileClaudeParents(registrations: registrations)
         reconcileClaudeActivities(registrations)
-        for (bridge, terminals) in bridges { matchBridge(bridge, terminals: terminals) }
+        if !bridges.isEmpty {
+            let bindings = sessions.mapValues(BridgeBinding.init)
+            if recordsChanged || lastDiscoveryBridgeBindings != bindings {
+                for (bridge, terminals) in bridges { matchBridge(bridge, terminals: terminals) }
+                lastDiscoveryBridgeBindings = sessions.mapValues(BridgeBinding.init)
+            }
+        }
         for (id, observed) in screenObservedAt where Date().timeIntervalSince(observed) > 10 {
             if sessions[id]?.channel != .hook {
                 sessions[id]?.setPhase(.unknown, detail: "새 화면을 받지 못해 현재 상태를 확인할 수 없습니다.")
@@ -10958,7 +11017,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if jobs.contains(where: { !$0.done }) { scheduleGroupClears() }
             }
         }
-        publish()
+        // Active approval, capacity and activity projections can expire even
+        // when the process inventory and the underlying session rows stay equal.
+        let hasProjectionWork = !inboxes.isEmpty || !capacityStates.isEmpty || !liveClaudeHooks.isEmpty ||
+            !claudePromptChannels.isEmpty || !claudeParents.isEmpty || !registrations.isEmpty ||
+            !sessionGroupBadges.isEmpty || !automaticQuestionReplies.isEmpty ||
+            sessions.values.contains {
+                $0.codexActivity != nil || $0.codexApprovalBinding != nil || $0.completion != nil ||
+                $0.queuedQuestions?.isEmpty == false || $0.interruption != nil || $0.pendingSummary != nil ||
+                $0.systemSafety != nil || $0.claudeApprovals?.isEmpty == false || $0.capacityResume != nil ||
+                $0.agent == .claude
+            }
+        if hasProjectionWork || sessions != previousSessions || snapshot.sessions.count != sessions.count {
+            publish()
+        }
     }
 
     /// Discard pending automation synchronously. The original CLI, user drafts,
@@ -12613,11 +12685,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func matchBridge(_ peerID: String, terminals: [JSONObject]) {
         guard !terminals.isEmpty else { return }
-        let byPID = Dictionary(records.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
-        for id in Array(sessions.keys) where sessions[id]?.phase != .ended {
-            guard let session = sessions[id] else { continue }
-            let tty = session.tty.replacingOccurrences(of: "/dev/", with: "")
-            let ancestry = Set(ProcessDiscovery.ancestors(of: session.pid, byPID: byPID).prefix { $0.tty == "??" || $0.tty == tty }.map(\.pid))
+        let candidates = sessions.values.filter { $0.phase != .ended }
+        let identities = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, BridgeProcess(pid: $0.pid, tty: $0.tty)) })
+        if bridgeAncestryRecords != records || bridgeAncestrySessions != identities {
+            let byPID = ProcessDiscovery.index(records)
+            bridgeAncestryRecords = records
+            bridgeAncestrySessions = identities
+            bridgeAncestors = identities.mapValues { identity in
+                let tty = identity.tty.replacingOccurrences(of: "/dev/", with: "")
+                return Set(ProcessDiscovery.ancestors(of: identity.pid, byPID: byPID)
+                    .prefix { $0.tty == "??" || $0.tty == tty }.map(\.pid))
+            }
+        }
+        for session in candidates {
+            let id = session.id
+            guard let ancestry = bridgeAncestors[id] else { continue }
             let matches = terminals.filter { terminal in
                 guard let shellPID = (terminal["shellPID"] as? NSNumber)?.int32Value else { return false }
                 return ancestry.contains(shellPID)

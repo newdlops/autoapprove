@@ -17,6 +17,19 @@ public final class OSPermissionAutomation:@unchecked Sendable {
     private struct VerifiedOwner {let launch:Date?;let path:String;let started:String;let at:TimeInterval}
     private var verifiedOwners:[pid_t:VerifiedOwner]=[:]
     private static let ownerCacheLifetime:TimeInterval=300
+    static func watchOwnerActivation(_ changed: @escaping @Sendable () -> Void) -> [NSObjectProtocol] {
+        let center = NSWorkspace.shared.notificationCenter
+        return [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification].map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { notification in
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let id = app.bundleIdentifier, owners.contains(id) else { return }
+                changed()
+            }
+        }
+    }
+    static func removeOwnerObservers(_ observers: [NSObjectProtocol]) {
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
     private static let owners:Set<String> = ["com.apple.UserNotificationCenter","com.apple.CoreServicesUIAgent","com.apple.coreservices.uiagent","com.apple.SecurityAgent","com.apple.systemuiserver","com.apple.notificationcenterui","com.apple.systempreferences","com.apple.controlcenter","com.apple.tccd"]
     private struct Handle {var request:OSPermissionRequest;var window:AXUIElement;var button:AXUIElement}
     private struct Node {var element:AXUIElement;var role:String;var texts:[String];var children:[Node];var enabled:Bool;var value:String

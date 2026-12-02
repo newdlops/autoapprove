@@ -26,6 +26,20 @@ extension ApprovalTests {
         let question = try send(child.id, .question, "open question")
         try box.acknowledge([question.id], groupID: child.id, recipientID: receiver)
         let untouched = try send(other.id, .message, "other")
+        let mixed = try box.inboxOperations(groupID: root.id)[receiver]
+        try expectEqual(mixed?.unacknowledgedCount, 1)
+        try expectEqual(mixed?.queuedCount, 1)
+        try expectEqual(mixed?.lastAcknowledgedAt, try box.message(history.id)?.acknowledgedAt)
+        try expectEqual(mixed?.firstPendingAt, try box.message(flight.id)?.createdAt)
+        try expectEqual(mixed?.hasNotificationHead, true)
+        let acknowledged = try box.inboxOperations(groupID: child.id)[receiver]
+        try expectEqual(acknowledged?.unacknowledgedCount, 0)
+        try expectEqual(acknowledged?.lastAcknowledgedAt, try box.message(question.id)?.acknowledgedAt)
+        try expectNil(acknowledged?.firstPendingAt)
+        let pending = try box.inboxOperations(groupID: other.id)[receiver]
+        try expectNil(pending?.lastAcknowledgedAt)
+        try expectEqual(pending?.firstPendingAt, try box.message(untouched.id)?.createdAt)
+        try expectEqual(pending?.hasParkedMessage, false)
         let claimed = try box.claimDelivery(flight, retryAt: Date())
         try expectEqual(claimed?.id, flight.id)
         try box.recordSubmission(flight.id, conversation: "original", prompt: "pending")

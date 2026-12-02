@@ -164,7 +164,13 @@ extension ApprovalTests {
             let id = UUID(uuidString: compact["messageID"] as! String)!
             receipt["text"] = try box.message(id)?.text
             compact["receipt"] = receipt
-            func data(_ result: JSONObject) throws -> Data { try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) }
+            func data(_ result: JSONObject) throws -> Data {
+                var stable = result
+                let timestamp = stable.removeValue(forKey: "deliveryObservedAt") as? String
+                // Each call observes delivery at its own time, including across a second boundary.
+                try expectNotNil(timestamp.flatMap { ISO8601DateFormatter().date(from: $0) })
+                return try JSONSerialization.data(withJSONObject: stable, options: [.sortedKeys])
+            }
             try expectEqual(try data(compact), try data(full))
             try expectEqual(try data(explicit), try data(full))
         }

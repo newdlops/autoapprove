@@ -298,6 +298,8 @@ public final class SessionGroupMailbox {
                 CREATE INDEX IF NOT EXISTS wait_notification_member ON group_waits(group_id,\(Self.waitMember),state) WHERE \(Self.compoundWait);
                 CREATE INDEX IF NOT EXISTS message_notification_candidates ON messages(group_id,recipient_id,sequence) WHERE \(Self.notificationCandidate);
                 CREATE INDEX IF NOT EXISTS message_receipt_due ON messages(next_attempt) WHERE \(Self.awaitingReceipt);
+                CREATE INDEX IF NOT EXISTS message_operation_pending ON messages(group_id,recipient_id) WHERE acknowledged IS NULL AND \(Self.operationFilter);
+                CREATE INDEX IF NOT EXISTS message_operation_ack ON messages(group_id,recipient_id,acknowledged) WHERE acknowledged IS NOT NULL AND \(Self.operationFilter);
                 CREATE INDEX IF NOT EXISTS message_group_sequence ON messages(group_id,sequence);
                 CREATE INDEX IF NOT EXISTS message_graph_questions ON messages(group_id,kind,sequence,id) WHERE kind='question' AND last_result IS NOT 'superseded';
                 CREATE INDEX IF NOT EXISTS message_open_questions ON messages(sequence) WHERE kind='question' AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired';
@@ -896,24 +898,30 @@ public final class SessionGroupMailbox {
 
     /// Measure the whole inbox without materializing conversation bodies. The
     /// head uses the same eligibility and priority as the delivery worker.
+    private static let operationFilter = "kind NOT IN ('waitNotice','notice') AND last_result IS NOT 'answered' AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired'"
+
     public func inboxOperations(groupID: UUID) throws -> [UUID: InboxOperation] {
         let query = try statement("""
-            WITH inbox AS (
-                SELECT recipient_id, sum(acknowledged IS NULL) AS pending, max(acknowledged) AS last_ack,
-                       sum(acknowledged IS NULL AND (last_result IS NULL OR last_result IN ('not_started','redeliver','undelivered'))) AS queued,
-                       min(CASE WHEN acknowledged IS NULL THEN created END) AS first_pending,
-                       max(CASE WHEN acknowledged IS NULL AND last_result='undelivered' THEN last_error END) AS parked
-                FROM messages
-                WHERE group_id=? AND kind NOT IN ('waitNotice','notice') AND last_result IS NOT 'answered' AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired'
-                GROUP BY recipient_id
+            WITH pending AS (
+                SELECT recipient_id, count(*) AS count,
+                       sum(last_result IS NULL OR last_result IN ('not_started','redeliver','undelivered')) AS queued,
+                       min(created) AS first_pending, max(CASE WHEN last_result='undelivered' THEN last_error END) AS parked
+                FROM messages WHERE group_id=?1 AND acknowledged IS NULL AND \(Self.operationFilter) GROUP BY recipient_id
+            ), acknowledged AS (
+                SELECT recipient_id, max(acknowledged) AS last_ack FROM messages
+                WHERE group_id=?1 AND acknowledged IS NOT NULL AND \(Self.operationFilter) GROUP BY recipient_id
+            ), recipients AS (
+                SELECT recipient_id FROM pending UNION SELECT recipient_id FROM acknowledged
             ), heads AS (
                 SELECT m.recipient_id, m.last_result, m.last_error,
                        row_number() OVER (PARTITION BY m.recipient_id ORDER BY \(Self.notificationOrder)) AS position
-                FROM messages m WHERE m.group_id=? AND \(Self.notificationFilter)
+                FROM messages m WHERE m.group_id=?1 AND \(Self.notificationFilter)
             )
-            SELECT inbox.recipient_id, pending, last_ack, first_pending, heads.position, heads.last_result, heads.last_error, inbox.parked, inbox.queued
-            FROM inbox LEFT JOIN heads ON heads.recipient_id=inbox.recipient_id AND heads.position=1
-            """, [groupID.uuidString, groupID.uuidString])
+            SELECT recipients.recipient_id, coalesce(pending.count,0), last_ack, first_pending, heads.position,
+                   heads.last_result, heads.last_error, parked, coalesce(queued,0)
+            FROM recipients LEFT JOIN pending USING(recipient_id) LEFT JOIN acknowledged USING(recipient_id)
+            LEFT JOIN heads ON heads.recipient_id=recipients.recipient_id AND heads.position=1
+            """, [groupID.uuidString])
         defer { sqlite3_finalize(query) }
         func date(_ column: Int32) -> Date? {
             sqlite3_column_type(query, column) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(query, column))

@@ -182,7 +182,19 @@ extension ApprovalTests {
         try expectEqual(partial.first?.conversationID, "after-partial", "A transient partial read cannot poison the cache")
         rewritten["pid"] = 900001
         try JSONSerialization.data(withJSONObject: rewritten).write(to: file, options: .atomic)
-        try expect(read().isEmpty, "Retries must still reject another process")
+        var malformedReads = 0
+        func invalidRegistration() -> [ClaudeSessionRegistration] {
+            ClaudeSessionRegistry.read(records: [process], directory: directory, readFile: { url in
+                malformedReads += 1
+                return try Data(contentsOf: url)
+            })
+        }
+        try expect(invalidRegistration().isEmpty && invalidRegistration().isEmpty, "Stable invalid PID remains unverified")
+        try expectEqual(malformedReads, 1, "Repeating an invalid registration must reuse its file identity")
+        rewritten["pid"] = process.pid
+        try JSONSerialization.data(withJSONObject: rewritten).write(to: file, options: .atomic)
+        try expectEqual(invalidRegistration().first?.conversationID, "after-partial")
+        try expectEqual(malformedReads, 2, "Replacement must invalidate the failed registration")
 #endif
     }
 

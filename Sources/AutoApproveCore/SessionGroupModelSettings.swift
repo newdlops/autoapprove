@@ -172,12 +172,10 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
     private func agy(brain: URL, id: String) -> SessionGroupModelSettings? {
         let directory = brain.appendingPathComponent(id + "/.system_generated/logs").standardizedFileURL
         guard directory.resolvingSymlinksInPath().path == directory.path else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
         for filename in ["transcript.jsonl", "transcript_full.jsonl"] {
             let path = directory.appendingPathComponent(filename).path
             guard let identity = Identity(path) else { continue }
-            if let cached = cache[path], cached.identity == identity {
+            if let cached = lock.withLock({ cache[path] }), cached.identity == identity {
                 if let value = cached.value { return value }
                 continue
             }
@@ -201,7 +199,10 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                     source: "agy_transcript", recordedAt: (row["created_at"] as? String).flatMap(Self.date))
                 if settings.model != nil { value = settings; break }
             }
-            cache[path] = Cached(path: path, identity: identity, value: value, fields: [.model])
+            lock.withLock {
+                if cache.count >= 256, cache[path] == nil, let oldest = cache.keys.first { cache.removeValue(forKey: oldest) }
+                cache[path] = Cached(path: path, identity: identity, value: value, fields: [.model])
+            }
             if let value { return value }
         }
         return nil
@@ -267,16 +268,16 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
     }
 
     private func claude(_ cwd: String, home: String, id: String, field: Field) -> Cached? {
-        lock.lock(); defer { lock.unlock() }
         let key = home + "\n" + id
-        if let previous = cache[key], let identity = Identity(previous.path), previous.identity == identity,
+        let previous = lock.withLock { cache[key] }
+        if let previous, let identity = Identity(previous.path), previous.identity == identity,
            previous.fields.contains(field) { return previous }
         let projects = URL(fileURLWithPath: home).appendingPathComponent("projects", isDirectory: true)
         let encoded = cwd.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "-", options: .regularExpression)
         let direct = projects.appendingPathComponent(encoded, isDirectory: true).appendingPathComponent(id + ".jsonl").path
         let path: String
         if Identity(direct) != nil { path = direct }
-        else if let previous = cache[key], Identity(previous.path) != nil { path = previous.path }
+        else if let previous, Identity(previous.path) != nil { path = previous.path }
         else {
             guard let children = try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil), children.count <= 2048 else { return nil }
             let matches = children.map { $0.appendingPathComponent(id + ".jsonl").path }.filter { Identity($0) != nil }
@@ -294,23 +295,27 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
             guard let first = bytes.firstIndex(of: 10) else { return nil }
             bytes = Data(bytes[bytes.index(after: first)...])
         }
-        var result: Cached
-        if let previous = cache[key], previous.path == path, previous.identity == before {
-            result = previous
-        } else {
-            result = Cached(path: path, identity: before, value: nil)
-        }
+        var parsed = Cached(path: path, identity: before, value: nil)
         switch field {
-        case .model: result.value = Self.claude(bytes, id: id)
-        case .completion: result.finalTurn = Self.claudeCompletion(bytes, id: id)
-        case .groupTurns: result.groupTurns = Self.groupTurns(bytes, id: id)
-        case .goal: result.goal = ClaudeGroupGoalEvidence.read(bytes, id: id, complete: start == 0)
+        case .model: parsed.value = Self.claude(bytes, id: id)
+        case .completion: parsed.finalTurn = Self.claudeCompletion(bytes, id: id)
+        case .groupTurns: parsed.groupTurns = Self.groupTurns(bytes, id: id)
+        case .goal: parsed.goal = ClaudeGroupGoalEvidence.read(bytes, id: id, complete: start == 0)
         }
         guard Identity(path) == before else { return nil }
-        result.fields.insert(field)
-        if cache.count >= 256, cache[key] == nil { cache.removeAll(keepingCapacity: true) }
-        cache[key] = result
-        return result
+        return lock.withLock {
+            var result = cache[key].flatMap { $0.path == path && $0.identity == before ? $0 : nil } ?? parsed
+            switch field {
+            case .model: result.value = parsed.value
+            case .completion: result.finalTurn = parsed.finalTurn
+            case .groupTurns: result.groupTurns = parsed.groupTurns
+            case .goal: result.goal = parsed.goal
+            }
+            result.fields.insert(field)
+            if cache.count >= 256, cache[key] == nil, let oldest = cache.keys.first { cache.removeValue(forKey: oldest) }
+            cache[key] = result
+            return result
+        }
     }
 
     static func agyEffort(_ model: String) -> String? {

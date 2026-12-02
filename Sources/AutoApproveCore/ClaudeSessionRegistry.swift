@@ -105,7 +105,8 @@ public enum ClaudeSessionRegistry {
                 if currentState == cached.state { return cached.registration }
             }
 
-            var registration = (try? readFile(file)).flatMap { decode($0, process:process, dates:&dates) }
+            let bytes = try? readFile(file)
+            var registration = bytes.flatMap { decode($0, process:process, dates:&dates) }
             var stateIdentity: FileIdentity?, cacheable = true
             if let value = registration, value.kind == "bg", let job = value.jobID, let activity = value.activity,
                activity.status == "waiting", activity.waitingFor == "input needed" {
@@ -119,9 +120,9 @@ public enum ClaudeSessionRegistry {
             }
             let afterSession = FileIdentity(url:file)
             // Atomic replacement or an in-place rewrite can race a read. Never
-            // publish old bytes under the new file's identity or cache a failed
-            // decode. Retry briefly, then leave identity unverified.
-            if identity != afterSession || registration == nil {
+            // cache bytes under a different file identity. Retry transient I/O.
+            // Stable malformed bytes stay invalid until the file changes.
+            if identity != afterSession || bytes?.count != Int(identity.size) {
                 if attempt < 2 { Thread.sleep(forTimeInterval: 0.005); continue }
                 return nil
             }
