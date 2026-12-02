@@ -865,12 +865,21 @@ extension ApprovalTests {
             providerHome:dir.path,host:.terminal,terminalTab:.init(window:UUID(),windowOrder:0,tabOrder:0,customTitle:"Fixture"))
         let candidates = try await engine.terminalProfileSaveCandidates(readWindowLayout:false,savedEntries:[saved])
         try expectEqual(candidates.count,2)
-        try expectEqual(candidates.filter(\.pendingConversationLookup).map(\.tty), ["/dev/test1"])
+        let expectedTTYs: Set<String> = ["/dev/test1", "/dev/test2"]
+        try expectEqual(Set(candidates.filter(\.pendingConversationLookup).compactMap(\.tty)), expectedTTYs)
         try expectEqual(await counter.lists,1)
         for candidate in candidates {
             try expectEqual(candidate.conversations.map(\.id),[wanted])
             try expectEqual(candidate.conversations.first?.title,"Saved thread")
             try expectEqual(candidate.entry.conversationID,"", "History alone must not bind the tab")
+        }
+        for readLayout in [true, false] {
+            let fresh = try await engine.terminalProfileSaveCandidates(readWindowLayout: readLayout)
+            try expectEqual(Set(fresh.filter(\.pendingConversationLookup).compactMap(\.tty)), expectedTTYs)
+            if readLayout {
+                try expectEqual(fresh.map { $0.entry.terminalTab?.tabOrder }, [0, 1])
+                try expectEqual(fresh.map { $0.entry.terminalTab?.windowOrder }, [0, 0])
+            }
         }
     }
 

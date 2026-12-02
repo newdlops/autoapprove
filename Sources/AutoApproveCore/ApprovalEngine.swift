@@ -1459,7 +1459,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         func observe() async throws -> SessionGroupLiveSession {
             let rows = try await readSessionGroupSessions(runtimeID: runtime, reconcile: false, useStatusCache: false, priority: .userInitiated)
             try Task.checkCancellation()
-            guard observationEpoch == epoch, profileConversationQueries[runtime] == ticket, var row = rows.first, row.id == runtime, !row.providerIdentityAmbiguous,
+            guard observationEpoch == epoch, profileConversationQueries[runtime] == ticket, var row = rows.first, row.id == runtime,
                   row.session.pid == original.pid, row.session.started == original.started,
                   row.session.tty == original.tty, row.session.cwd == original.cwd, row.session.terminal == original.terminal else { throw changed }
             if let expected = candidate.entry.providerHome, row.providerHome != expected {
@@ -1473,16 +1473,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let id: String
         var name: String?
         var confirmedHome = first.providerHome
-        if let known = first.conversationID.flatMap(UUID.init(uuidString:)) {
+        var readStatus = false
+        if !first.providerIdentityAmbiguous, let known = first.conversationID.flatMap(UUID.init(uuidString:)) {
             id = known.uuidString.lowercased()
         } else {
             guard remoteCanRead(original) else { throw AppError.message("연결 설정에서 이 탭의 터미널 앱을 연결한 뒤 다시 조회해주세요.") }
-            if let named = await profileNamedConversation(original, home: first.providerHome) {
+            if !first.providerIdentityAmbiguous, let named = await profileNamedConversation(original, home: first.providerHome) {
                 confirmedHome = named.home
                 id = named.id
                 name = named.name
             } else {
                 id = try await statusConversationID(original, backgroundOnly: true, markRepeatedCard: true)
+                readStatus = true
             }
         }
         guard let uuid = UUID(uuidString: id) else { throw changed }
@@ -1492,7 +1494,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let settingsReader = profileExecutionSettingsReader
         let settings = await Task.detached(priority: .userInitiated) { [evidence] in settingsReader(evidence) }.value
         let last = try await observe()
-        guard last.providerHome == first.providerHome || last.providerHome == confirmedHome,
+        guard !last.providerIdentityAmbiguous || readStatus,
+              last.providerHome == first.providerHome || last.providerHome == confirmedHome,
               last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil)
         else { throw changed }
         // /status and a process-bound UUID identify the live tab independently
@@ -1774,7 +1777,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         namedCodexBindings[candidate.id] = name.precomposedStringWithCanonicalMapping
                         layoutNamedBindings.insert(candidate.id)
                     } else if let title, !title.isEmpty, namedCodexBindings[candidate.id] != nil {
-                        result[index] = try unresolved(candidate, "대화를 확인하는 동안 Terminal 탭 제목이 바뀌었습니다. 이 탭의 대화 ID를 다시 확인해주세요.")
+                        let reason = "대화를 확인하는 동안 Terminal 탭 제목이 바뀌었습니다. 이 탭의 대화 ID를 다시 확인해주세요."
+                        if collectChoices, let session = targetsByID[candidate.id], remoteCanRead(session) {
+                            namedCodexBindings.removeValue(forKey: candidate.id)
+                            result[index].entry.conversationID = ""
+                            result[index].entry.executionSettings = nil
+                            result[index].detail = reason
+                        } else {
+                            result[index] = try unresolved(candidate, reason)
+                        }
                         continue
                     } else if entry.agent == "codex", prior != nil, entry.conversationID.isEmpty || profileRevisions[candidate.id] != nil,
                               let session = targetsByID[candidate.id], remoteCanRead(session) {
@@ -1783,7 +1794,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         if collectChoices {
                             result[index].entry.conversationID = ""
                             result[index].entry.executionSettings = nil
-                            result[index].pendingConversationLookup = true
                             if !exactLayout { result[index].entry.terminalTab = prior?.terminalTab }
                             continue
                         }
@@ -1854,8 +1864,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
         }
         for index in result.indices where result[index].captureIssue == nil {
-            do { try validate(result[index]) }
-            catch { result[index] = try unresolved(result[index], error.localizedDescription) }
+            do {
+                let candidate = result[index]
+                try validate(candidate)
+                // The live process and its TTY identify the tab to query on the
+                // first capture too. A previous profile is only a layout hint.
+                if collectChoices, candidate.canQueryConversation, !candidate.entry.resumesConversation,
+                   let session = sessions[candidate.id], remoteCanRead(session) {
+                    result[index].pendingConversationLookup = true
+                }
+            } catch { result[index] = try unresolved(result[index], error.localizedDescription) }
         }
         return result
     }

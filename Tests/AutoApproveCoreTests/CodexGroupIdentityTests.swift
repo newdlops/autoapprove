@@ -675,7 +675,28 @@ extension ApprovalTests {
         catch { try expect(error.localizedDescription.contains("입력")) }
         try expect(screen.inputs.isEmpty)
         screen.setScreen(card + footer)
-        try expectEqual(try await engine.resolveProfileConversation(candidate).entry.conversationID, screen.id, "Repeated status card identifies the selected tab")
+        let profileEngine = try ApprovalEngine(paths: .init(directory: home.appendingPathComponent("first-capture")),
+            questionTransport: reply, processReader: { [record] }, screenAdapters: [.terminal: adapter], codexQueue: queue,
+            codexGroupReader: { _ in throw CodexThreadLocationFailure.ambiguous },
+            codexGroupEnvironment: { _ in ["CODEX_HOME": home.path] }, nativeKeyboardActivity: .inactive,
+            terminalProfileLayoutReader: { ttys in ttys.map { .init(tty: $0, windowID: 42, windowOrder: 1, tabOrder: 3) } })
+        defer { profileEngine.stop() }
+        profileEngine.updateDiscovery([session], records: [record])
+        await profileEngine.connectScreenHost(.terminal)
+        let freshRows = try await profileEngine.terminalProfileSaveCandidates(readWindowLayout: true)
+        guard let located = freshRows.first, located.pendingConversationLookup else {
+            throw AppError.message("First capture skipped the located tab's ID lookup")
+        }
+        try expectEqual(located.entry.terminalTab?.windowOrder, 1)
+        try expectEqual(located.entry.terminalTab?.tabOrder, 3)
+        let resolvedTab = try await profileEngine.resolveProfileConversation(located)
+        try expectEqual(resolvedTab.entry.conversationID, screen.id, "Fresh status belongs to the located tab")
+        try expectEqual(resolvedTab.entry.terminalTab, located.entry.terminalTab)
+        let profiles = TerminalProfileStore(directory: home.appendingPathComponent("saved"))
+        let saved = try profiles.save(TerminalSessionProfile(name: "First capture", entries: [resolvedTab.entry]).validatedForSaving(newCLIIDs: []))
+        let reopened = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
+        try expectEqual(reopened.entries.first?.conversationID, screen.id)
+        try expectEqual(reopened.entries.first?.terminalTab, located.entry.terminalTab)
         try expectEqual(screen.inputs, ["/pwd\r", "/status\r"])
     }
 
