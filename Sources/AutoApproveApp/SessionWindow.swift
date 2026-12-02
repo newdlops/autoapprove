@@ -26,6 +26,7 @@ import AutoApproveCore
     @State private var showing = false
     /// Collapsed group and member rows, kept across launches. Everything starts expanded.
     @AppStorage("sessionListCollapsed") private var collapsedRows = ""
+    @AppStorage("sessionListGroupOrder") private var savedGroupOrder = ""
     @State private var confirmingRestart: [String]?
     @State private var confirmingMCP: [String]?
     @State private var restartForMCP = false
@@ -173,15 +174,21 @@ import AutoApproveCore
                     } else {
                         let tree = SessionListTree.build(visible)
                         let displayed = tree.ungrouped
+                        let groupIDs = orderedGroupIDs()
+                        let groupsByID = Dictionary(uniqueKeysWithValues: tree.groups.map { ($0.id, $0) })
+                        let groups = groupIDs.compactMap { groupsByID[$0] }
                         List(selection: $selection) {
                             if tree.groups.isEmpty {
                                 ungroupedRows(displayed)
                             } else {
                                 Section("세션 그룹") {
-                                    ForEach(tree.groups) { group in
+                                    ForEach(groups) { group in
                                         DisclosureGroup(isExpanded: expansion(group.id)) { treeRows(group.roots) } label: {
                                             SessionGroupHeader(group: group, expanded: !collapsed.contains(group.id))
                                         }
+                                    }
+                                    .onMove { offsets, destination in
+                                        moveGroups(groups.map(\.id), from: offsets, to: destination)
                                     }
                                 }
                                 if !displayed.isEmpty { Section("그룹 밖 세션") { ungroupedRows(displayed) } }
@@ -321,7 +328,7 @@ import AutoApproveCore
             reveal: { reveal(session) })
             .tag(session.id)
             .padding(.vertical, 2)
-            .help((grouped ? "그룹 안의 순서는 상위 구성원 관계를 따릅니다. 세션 그룹 창에서 바꿀 수 있습니다.\n" : "드래그하면 목록 순서를 바꿉니다.\n")
+            .help((grouped ? (session.sessionGroup?.role == .leader ? "그룹장은 그룹의 첫 행에 표시됩니다.\n" : "같은 단계의 세션 사이로 드래그해 순서를 바꿉니다.\n") : "드래그하면 목록 순서를 바꿉니다.\n")
                 + (session.canReveal ? "더블클릭하면 이 터미널을 열고 강조합니다." : AppHelp.reveal(session, opening: false)))
     }
     private func ungroupedRows(_ displayed: [AgentSession]) -> some View {
@@ -330,15 +337,68 @@ import AutoApproveCore
                 perform { try engine.moveSessions(fromOffsets: offsets, toOffset: destination, visibleIDs: displayed.map(\.id)) }
             }
     }
-    /// A member with members of its own can be collapsed like its group.
-    private func treeRows(_ nodes: [SessionListTree.Node]) -> AnyView {
-        AnyView(ForEach(nodes) { node in
-            if node.children.isEmpty {
-                sessionRow(node.session, grouped: true)
-            } else {
-                DisclosureGroup(isExpanded: expansion(node.key)) { treeRows(node.children) } label: { sessionRow(node.session, grouped: true) }
+    private func orderedGroupIDs() -> [String] {
+        var seen = Set<String>()
+        let saved = savedGroupOrder.split(separator: "\n").map(String.init).filter { seen.insert($0).inserted }
+        var result = saved
+        for session in engine.snapshot.sessions {
+            if let badge = session.sessionGroup {
+                let id = "group:" + badge.groupID.uuidString
+                if seen.insert(id).inserted { result.append(id) }
             }
+        }
+        return result
+    }
+
+    private func moveGroups(_ visibleIDs: [String], from offsets: IndexSet, to destination: Int) {
+        let current = orderedGroupIDs()
+        let visibleSet = Set(visibleIDs)
+        guard current.filter(visibleSet.contains) == visibleIDs,
+              offsets.allSatisfy(visibleIDs.indices.contains), (0...visibleIDs.count).contains(destination) else { return }
+        var moved = visibleIDs
+        moved.move(fromOffsets: offsets, toOffset: destination)
+        guard moved != visibleIDs else { return }
+        var iterator = moved.makeIterator()
+        savedGroupOrder = current.map { visibleSet.contains($0) ? iterator.next()! : $0 }.joined(separator: "\n")
+    }
+
+    private func treeRows(_ nodes: [SessionListTree.Node]) -> AnyView {
+        let movable = nodes.filter { $0.session.sessionGroup?.role != .leader }
+        return AnyView(Group {
+            ForEach(nodes.filter { $0.session.sessionGroup?.role == .leader }) { node in treeRow(node) }
+            ForEach(movable) { node in treeRow(node) }
+                .onMove { offsets, destination in
+                    perform { try moveSiblings(movable, from: offsets, to: destination) }
+                }
         })
+    }
+
+    private func moveSiblings(_ nodes: [SessionListTree.Node], from offsets: IndexSet, to destination: Int) throws {
+        guard let first = offsets.first, offsets.allSatisfy(nodes.indices.contains),
+              (0...nodes.count).contains(destination), let source = nodes[first].session.sessionGroup else { return }
+        // A search can promote children of different hidden parents to the same visible level.
+        let siblingIndices = nodes.indices.filter { index in
+            let badge = nodes[index].session.sessionGroup
+            return badge?.groupID == source.groupID && badge?.parentMemberID == source.parentMemberID
+        }
+        let neighbor = destination > first ? destination - 1 : destination
+        let siblings = IndexSet(siblingIndices)
+        guard offsets.isSubset(of: siblings), siblings.contains(neighbor) else {
+            throw AppError.message("같은 상위 구성원 아래의 세션으로 옮겨주세요.")
+        }
+        let ids = siblingIndices.map { nodes[$0].id }
+        let moved = IndexSet(siblingIndices.indices.filter { offsets.contains(siblingIndices[$0]) })
+        try engine.moveSessions(fromOffsets: moved, toOffset: siblingIndices.prefix { $0 < destination }.count, visibleIDs: ids)
+    }
+
+    @ViewBuilder private func treeRow(_ node: SessionListTree.Node) -> some View {
+        if node.children.isEmpty {
+            sessionRow(node.session, grouped: true)
+        } else {
+            DisclosureGroup(isExpanded: expansion(node.key)) { treeRows(node.children) } label: {
+                sessionRow(node.session, grouped: true)
+            }
+        }
     }
     private var windowContent: some View {
         content.frame(minWidth: 780, minHeight: 560)
