@@ -223,24 +223,13 @@ private enum SessionListSort: String, CaseIterable {
                         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         let rows = sort.arrange(visible, ascending: ascending, settings: viewUpdates.displayValue)
-                        let byClient = groupByClient ? Dictionary(grouping: rows, by: \.agent) : [:]
-                        let clients = byClient.keys.sorted {
-                            let order = $0.title.localizedStandardCompare($1.title)
-                            return sort == .client && !ascending ? order == .orderedDescending : order == .orderedAscending
-                        }
-                        let tree = SessionListTree.build(manualLayout ? rows : [])
+                        let tree = SessionListTree.build(rows)
                         let displayed = tree.ungrouped
                         let groupIDs = orderedGroupIDs()
                         let groupsByID = Dictionary(uniqueKeysWithValues: tree.groups.map { ($0.id, $0) })
                         let groups = groupIDs.compactMap { groupsByID[$0] }
                         List(selection: $selection) {
-                            if groupByClient {
-                                ForEach(clients, id: \.self) { client in
-                                    Section(client.title) { sortedRows(byClient[client] ?? []) }
-                                }
-                            } else if !manualLayout {
-                                sortedRows(rows)
-                            } else if tree.groups.isEmpty {
+                            if tree.groups.isEmpty {
                                 ungroupedRows(displayed)
                             } else {
                                 Section("세션 그룹") {
@@ -249,9 +238,9 @@ private enum SessionListSort: String, CaseIterable {
                                             SessionGroupHeader(group: group, expanded: !collapsed.contains(group.id))
                                         }
                                     }
-                                    .onMove { offsets, destination in
+                                    .onMove(perform: manualLayout ? { offsets, destination in
                                         moveGroups(groups.map(\.id), from: offsets, to: destination)
-                                    }
+                                    } : nil)
                                 }
                                 if !displayed.isEmpty { Section("그룹 밖 세션") { ungroupedRows(displayed) } }
                             }
@@ -273,7 +262,7 @@ private enum SessionListSort: String, CaseIterable {
                                     perform { try engine.markNotificationsRead(session.id) }
                                 }.disabled(session.unreadNoticeCount == 0)
                                     .help("알림 배지를 지웁니다. 답변이 필요한 질문은 그대로 남습니다.")
-                                if let index = displayed.firstIndex(where: { $0.id == session.id }) {
+                                if manualLayout, let index = displayed.firstIndex(where: { $0.id == session.id }) {
                                     Divider()
                                     Button("위로 이동", systemImage: "arrow.up") {
                                         perform { try engine.moveSessions(fromOffsets: IndexSet(integer: index), toOffset: index - 1, visibleIDs: displayed.map(\.id)) }
@@ -287,10 +276,12 @@ private enum SessionListSort: String, CaseIterable {
                             }
                         } primaryAction: { ids in
                             let flatIDs: [String?]
-                            if groupByClient {
-                                flatIDs = clients.flatMap { [nil] + (byClient[$0] ?? []).map { Optional($0.id) } }
+                            if !groups.isEmpty {
+                                flatIDs = []
+                            } else if groupByClient {
+                                flatIDs = clientSections(rows, client: \.agent).flatMap { [nil] + $0.rows.map { Optional($0.id) } }
                             } else {
-                                flatIDs = tree.groups.isEmpty ? rows.map { $0.id } : []
+                                flatIDs = rows.map { $0.id }
                             }
                             if let session = primaryActionSession(ids, rowIDs: flatIDs) { reveal(session) }
                         }
@@ -303,6 +294,11 @@ private enum SessionListSort: String, CaseIterable {
                         Spacer()
                         Text(manualLayout ? "드래그로 순서 변경" : sortDescription).foregroundStyle(.secondary)
                             .help(manualLayout ? "행을 위아래로 드래그하면 순서를 저장합니다. 앱을 다시 열어도 유지됩니다. 검색·필터에서는 보이는 항목끼리만 이동합니다. 우클릭으로 위·아래 이동도 할 수 있습니다." : "상단 정렬 메뉴에서 기준과 방향을 변경합니다.")
+                        if !manualLayout {
+                            Button("정렬 해제", action: clearSort)
+                                .buttonStyle(.borderless)
+                                .help("기존 그룹과 드래그 순서로 돌아갑니다.")
+                        }
                     }.font(.caption).padding(12)
                 }.frame(minWidth: 300, idealWidth: 380, maxWidth: 500)
                 detail.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
@@ -404,6 +400,12 @@ private enum SessionListSort: String, CaseIterable {
         return groupByClient ? "클라이언트별 · " + order : order
     }
 
+    private func clearSort() {
+        sort = .manual
+        ascending = true
+        groupByClient = false
+    }
+
     private var sortMenu: some View {
         Menu {
             Picker("정렬 기준", selection: $sort) {
@@ -416,6 +418,8 @@ private enum SessionListSort: String, CaseIterable {
             }.pickerStyle(.inline).disabled(sort == .manual)
             Divider()
             Toggle("같은 클라이언트로 묶기", isOn: $groupByClient)
+            Divider()
+            Button("정렬 해제", action: clearSort).disabled(manualLayout)
         } label: {
             Label("정렬", systemImage: "arrow.up.arrow.down")
         }
@@ -424,15 +428,33 @@ private enum SessionListSort: String, CaseIterable {
         .help("세션 정렬 기준과 방향, 클라이언트별 묶음을 선택합니다.")
     }
 
-    private func sortedRows(_ rows: [AgentSession]) -> some View {
-        ForEach(rows) { session in sessionRow(session, grouped: false) }
+    private func clientSections<Item>(_ rows: [Item], client: (Item) -> AgentKind) -> [(client: AgentKind, rows: [Item])] {
+        let grouped = Dictionary(grouping: rows, by: client)
+        return grouped.sorted {
+            let order = $0.key.title.localizedStandardCompare($1.key.title)
+            return sort == .client && !ascending ? order == .orderedDescending : order == .orderedAscending
+        }.map { ($0.key, $0.value) }
     }
 
-    private func ungroupedRows(_ displayed: [AgentSession]) -> some View {
-        ForEach(displayed) { session in sessionRow(session, grouped: false) }
-            .onMove { offsets, destination in
-                perform { try engine.moveSessions(fromOffsets: offsets, toOffset: destination, visibleIDs: displayed.map(\.id)) }
-            }
+    private func clientRows<Item: Identifiable, Content: View>(_ rows: [Item], client: (Item) -> AgentKind,
+                                                               @ViewBuilder row: @escaping (Item) -> Content) -> some View {
+        ForEach(clientSections(rows, client: client), id: \.client) { section in
+            Text(section.client.title)
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader).selectionDisabled()
+            ForEach(section.rows, content: row)
+        }
+    }
+
+    @ViewBuilder private func ungroupedRows(_ displayed: [AgentSession]) -> some View {
+        if groupByClient {
+            clientRows(displayed, client: \.agent) { session in sessionRow(session, grouped: false) }
+        } else {
+            ForEach(displayed) { session in sessionRow(session, grouped: false) }
+                .onMove(perform: manualLayout ? { offsets, destination in
+                    perform { try engine.moveSessions(fromOffsets: offsets, toOffset: destination, visibleIDs: displayed.map(\.id)) }
+                } : nil)
+        }
     }
     private func orderedGroupIDs() -> [String] {
         var seen = Set<String>()
@@ -463,10 +485,14 @@ private enum SessionListSort: String, CaseIterable {
         let movable = nodes.filter { $0.session.sessionGroup?.role != .leader }
         return AnyView(Group {
             ForEach(nodes.filter { $0.session.sessionGroup?.role == .leader }) { node in treeRow(node) }
-            ForEach(movable) { node in treeRow(node) }
-                .onMove { offsets, destination in
-                    perform { try moveSiblings(movable, from: offsets, to: destination) }
-                }
+            if groupByClient {
+                clientRows(movable, client: { $0.session.agent }) { node in treeRow(node) }
+            } else {
+                ForEach(movable) { node in treeRow(node) }
+                    .onMove(perform: manualLayout ? { offsets, destination in
+                        perform { try moveSiblings(movable, from: offsets, to: destination) }
+                    } : nil)
+            }
         })
     }
 
