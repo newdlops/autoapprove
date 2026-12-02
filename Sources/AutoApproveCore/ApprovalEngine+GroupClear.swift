@@ -1,0 +1,538 @@
+import Foundation
+import Combine
+import CoreGraphics
+import TerminalInputSupport
+
+extension ApprovalEngine {
+
+    func loadGroupClears() throws -> [SessionGroupClearOperation] {
+        if let groupClearOperations { return groupClearOperations }
+        let values: [SessionGroupClearOperation]
+        if let saved = store.value("sessionGroupClearOperations") {
+            guard let bytes = saved.data(using: .utf8), let decoded = try? JSONDecoder().decode([SessionGroupClearOperation].self, from: bytes), decoded.count <= 40 else { throw AppError.message("그룹 초기화 기록을 읽지 못했습니다. 기존 기록은 유지합니다.") }
+            values = decoded
+        } else { values = [] }
+        groupClearOperations = values; return values
+    }
+    func saveGroupClears(_ values: [SessionGroupClearOperation]) throws {
+        try store.set("sessionGroupClearOperations", String(decoding: JSONEncoder().encode(values), as: UTF8.self))
+        groupClearOperations = values
+        groupClearChanges.notify()
+    }
+    func groupClearActive(_ id: UUID) -> Bool { (try? loadGroupClears().contains { $0.groupID == id && !$0.done }) == true }
+    func latestMemberClear(groupID: UUID, memberID: UUID) -> (job: SessionGroupClearOperation, target: SessionGroupClearTarget)? {
+        for job in ((try? loadGroupClears()) ?? []).reversed() where job.groupID == groupID {
+            if let target = job.targets.first(where: { $0.memberID == memberID }) { return (job, target) }
+        }
+        return nil
+    }
+
+    func clearForAssignment(groupID: UUID, member: SessionGroupMember) -> (id: UUID, target: SessionGroupClearTarget)? {
+        if let entry = latestMemberClear(groupID: groupID, memberID: member.id),
+           entry.target.agent == member.agent.rawValue, entry.target.cwd == member.cwd,
+           member.providerHome == nil || entry.target.providerHome == member.providerHome,
+           member.runtimeID == nil || member.runtimeID == entry.target.runtimeID,
+           !entry.target.terminal || entry.target.phase == "needs_review" {
+            return (entry.job.id, entry.target)
+        }
+        guard let runtime = member.runtimeID else { return nil }
+        for job in ((try? loadGroupClears()) ?? []).reversed() where !job.done {
+            if let target = job.targets.first(where: { !$0.terminal && $0.runtimeID == runtime && $0.agent == member.agent.rawValue && $0.providerHome == member.providerHome }) {
+                return (job.id, target)
+            }
+        }
+        return nil
+    }
+
+    func pendingClear(groupID: UUID, memberID: UUID, runtime: String? = nil) -> SessionGroupClearTarget? {
+        for job in (try? loadGroupClears()) ?? [] where !job.done {
+            if let target = job.targets.first(where: {
+                !$0.terminal && ((job.groupID == groupID && $0.memberID == memberID) || (runtime != nil && $0.runtimeID == runtime))
+            }) { return target }
+        }
+        return nil
+    }
+
+    func clearAllowsDelivery(_ message: SessionGroupMessage) throws -> Bool {
+        guard let target = pendingClear(groupID: message.groupID, memberID: message.recipientID) else { return true }
+        guard target.phase == "waiting" else { return false }
+        switch message.kind {
+        case .report, .choiceQuestion:
+            // A leader that clears itself last must still receive its workers' results and questions.
+            return true
+        case .reply, .waitNotice:
+            return try groupOrchestration().current(groupID: message.groupID, workerMemberID: message.recipientID)?.status == .working
+        default: return false
+        }
+    }
+
+    /// Call before reserving a new assignment. A failure is still a barrier for the old conversation.
+    func assignmentHold(groupID: UUID, member: SessionGroupMember, task: SessionGroupAssignment?,
+                                replacing: Bool = false) -> RemoteHTTPError? {
+        let detail = ["delivery": "not_started", "memberID": member.id.uuidString]
+        if let (job, target) = latestMemberClear(groupID: groupID, memberID: member.id),
+           !target.terminal || (target.phase != "completed" && target.savedID.caseInsensitiveCompare(member.conversationID) == .orderedSame) {
+            let retry = target.terminal
+            return RemoteHTTPError(409, retry ? "초기화가 완료되지 않았습니다. 결과를 확인하고 새 requestID로 초기화한 뒤 배정해주세요." : "현재 작업 보고와 세션 초기화가 끝날 때까지 다음 과제를 보류합니다.",
+                diagnostics: detail.merging(["requestID": job.id.uuidString, "phase": target.phase,
+                    "nextTool": retry ? "clear_group_member" : "get_group_clear_status"]) { _, new in new })
+        }
+        if pendingClear(groupID: groupID, memberID: member.id, runtime: member.runtimeID) != nil {
+            return RemoteHTTPError(409, "이 터미널의 세션 초기화가 끝난 뒤 배정해주세요.", diagnostics: detail)
+        }
+        guard let task, task.isDelivered, task.workerConversationID?.caseInsensitiveCompare(member.conversationID) == .orderedSame else { return nil }
+        if task.status == .working {
+            guard !replacing else { return nil }
+            return RemoteHTTPError(409, "현재 과제의 완료 보고를 기다려주세요. 진행 중인 과제를 명시적으로 교체하려면 replace_group_task를 사용하세요.",
+                diagnostics: detail.merging(["taskID": task.id.uuidString, "nextTool": "get_group_status"]) { _, new in new })
+        }
+        return RemoteHTTPError(409, "앞 과제 보고의 인계 파일을 확인하고 구성원의 세션을 초기화한 뒤 다음 과제를 배정해주세요.",
+            diagnostics: detail.merging(["taskID": task.id.uuidString, "nextTool": "clear_group_member"]) { _, new in new })
+    }
+
+    /// During /clear the verified terminal can move to its new ID before group membership is committed.
+    /// The exact terminal may inspect the active receipt it belongs to while membership catches up.
+    func transitioningClearMember(_ job: SessionGroupClearOperation?, group: SessionGroup, caller: SessionGroupLiveSession,
+                                         attribution: String, object: JSONObject, observed: [SessionGroupLiveSession]) -> SessionGroupMember? {
+        guard let job, job.groupID == group.id, caller.codexGroupDelegate == nil else { return nil }
+        let runtime: String
+        switch attribution {
+        case "process": runtime = caller.id
+        case "codex_mcp_metadata":
+            guard let bound = object["codexCallerRuntimeID"] as? String,
+                  let session = sessions[bound], let id = caller.conversationID.flatMap(UUID.init(uuidString:)),
+                  groupMCPIdentity(for: session, home: caller.providerHome)?.conversationID == id else { return nil }
+            runtime = bound
+        default: return nil
+        }
+        guard let live = observed.first(where: { $0.id == runtime }), !live.providerIdentityAmbiguous,
+              let target = job.targets.first(where: { $0.phase == "issued" && $0.runtimeID == runtime }),
+              target.agent == live.session.agent.rawValue, target.pid == live.session.pid, target.started == live.session.started,
+              target.tty == live.session.tty, target.cwd == live.session.cwd, target.providerHome == live.providerHome,
+              let member = group.members.first(where: { $0.id == target.memberID }),
+              member.agent == live.session.agent, member.runtimeID == runtime, member.providerHome == target.providerHome,
+              [target.savedID, target.beforeID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: member.conversationID) }) else { return nil }
+        return member
+    }
+
+    func groupClearReceipt(_ job: SessionGroupClearOperation, request: UUID, seconds: Int,
+                                   caller: SessionGroupMember) async throws -> JSONObject {
+        var result = job.receipt(for: request)
+        let selected = job.memberRequests?[request] ?? job.selectedMemberID
+        let awaitsOwnInput = (selected == nil || selected == caller.id) && job.targets.contains { $0.memberID == caller.id && $0.phase == "waiting" }
+        guard seconds > 0, !awaitsOwnInput, result["done"] as? Bool == false else { return result }
+        let signal = groupClearChanges.observe()
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(seconds)
+        while result["done"] as? Bool == false, !remoteInputStopped {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            await signal.waitForChange(timeout: remaining)
+            try Task.checkCancellation()
+            guard let current = try loadGroupClears().first(where: { $0.id == job.id }) else {
+                throw RemoteHTTPError(404, "초기화 요청을 찾지 못했습니다.")
+            }
+            result = current.receipt(for: request)
+        }
+        let group = try SessionGroupStore(directory: paths.directory).load().first { $0.id == job.groupID }
+        let member = group?.members.first { $0.id == caller.id }
+        let ownNewID = try loadGroupClears().first { $0.id == job.id }?.targets.first { $0.memberID == caller.id }?.afterID
+        guard let member, member.agent == caller.agent, member.providerHome == caller.providerHome,
+              member.runtimeID == caller.runtimeID, [caller.conversationID, ownNewID].compactMap({ $0 }).contains(where: {
+                  $0.caseInsensitiveCompare(member.conversationID) == .orderedSame
+              }) else { throw RemoteHTTPError(403, "초기화를 기다리는 동안 호출자의 그룹 연결이 바뀌었습니다.") }
+        return result
+    }
+
+    private func saveGroupClearTarget(_ request: UUID, _ target: SessionGroupClearTarget) throws {
+        var values = try loadGroupClears()
+        guard let ji = values.firstIndex(where: { $0.id == request }), let ti = values[ji].targets.firstIndex(where: { $0.memberID == target.memberID }) else { throw AppError.message("초기화 요청이 바뀌었습니다.") }
+        if values[ji].targets[ti] == target { return }
+        values[ji].targets[ti] = target; try saveGroupClears(values)
+    }
+    func scheduleGroupClears() {
+        // An empty inventory on startup does not establish that the original
+        // processes exited. Resume only after a successful discovery snapshot.
+        guard groupClearDiscoveryReady, groupClearTask == nil, !remoteInputStopped else { return }
+        let observation = groupClearChanges.observe()
+        groupClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            while !Task.isCancelled, let self, !self.remoteInputStopped {
+                guard let jobs = try? self.loadGroupClears(), jobs.contains(where: { !$0.done }) else { self.groupClearTask = nil; return }
+                if !self.snapshot.paused {
+                    for job in jobs where !job.done {
+                        for target in job.targets where !target.terminal {
+                            guard !Task.isCancelled, !self.remoteInputStopped else { return }
+                            await self.advanceGroupClear(job, target: target)
+                        }
+                    }
+                }
+                await observation.waitForChange(timeout: self.groupClearInterval)
+            }
+        }
+    }
+    private func clearFrameReady(_ raw: String, agent: AgentKind) -> Bool {
+        guard !RemoteMessageReadiness.hasMenu(raw, agent: agent), ActivityDetector.detect(raw, agent: agent).phase != .working else { return false }
+        return agent == .codex ? CodexGoalScreen.ready(raw) : agent == .agy ? AgyComposerReadiness.isEmpty(raw) : ClaudeComposerReadiness.isEmpty(raw)
+    }
+    private func advanceGroupClear(_ job: SessionGroupClearOperation, target initial: SessionGroupClearTarget) async {
+        var target = initial
+        do {
+            if target.memberID == job.callerMemberID, let current = try loadGroupClears().first(where: { $0.id == job.id }),
+               current.targets.contains(where: { $0.memberID != job.callerMemberID && !$0.terminal }) { return }
+            guard let current = sessions[target.runtimeID], current.pid == target.pid, current.started == target.started,
+                  current.tty == target.tty, current.cwd == target.cwd, current.agent.rawValue == target.agent, current.phase != .ended else {
+                target.phase = "failed"; target.detail = "원래 터미널이 종료되거나 교체되어 초기화하지 않았습니다."; try saveGroupClearTarget(job.id, target); return
+            }
+            guard let group = try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == job.groupID }),
+                  let member = group.members.first(where: { $0.id == target.memberID }), member.agent == current.agent,
+                  target.phase != "waiting" || group.leaderMemberID == nil || group.canManage(job.callerMemberID, member: target.memberID),
+                  member.runtimeID == nil || member.runtimeID == current.id, member.providerHome == nil || target.providerHome == nil || member.providerHome == target.providerHome else {
+                target.phase = "failed"; target.detail = "그룹 소속이나 원래 연결이 바뀌었습니다."; try saveGroupClearTarget(job.id, target); return
+            }
+            func readyFrame() async throws -> RemoteTerminalFrame? {
+                guard !(await userInputHasPriority(current.id,backgroundOnly:true)), !snapshot.paused, !automaticInputBusy(current.id),
+                      sessions[current.id]?.pendingInTerminal == false, sessions[current.id]?.phase != .approval,
+                      !sendingMessages.contains(current.id), !groupStatusQueries.contains(current.id) else { return nil }
+                let frame = try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                guard clearFrameReady(frame.screen, agent: current.agent) else { return nil }
+                return frame
+            }
+            func codexProcessID() async throws -> String? {
+                guard current.agent == .codex,
+                      let live = try await readSessionGroupSessions(runtimeID: current.id, reconcile: false, useStatusCache: false).first,
+                      live.session.started == target.started, live.session.tty == target.tty, live.session.cwd == target.cwd,
+                      live.providerHome == target.providerHome, !live.providerIdentityAmbiguous, live.codexIdentityFromMCP != true,
+                      let id = live.conversationID, let uuid = UUID(uuidString: id),
+                      groupStatusIdentities[current.id]?.contradictedRollout != uuid else { return nil }
+                return id
+            }
+            let leaderSelfClear = target.memberID == job.callerMemberID && group.isLeader(target.memberID)
+            if leaderSelfClear, current.agent == .codex, target.phase == "issued", target.retryLeaderClearIfUnchanged == true {
+                guard try await readyFrame() != nil else { return }
+                let thread = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true)
+                guard UUID(uuidString: thread) == UUID(uuidString: target.beforeID) else {
+                    try finishGroupClear(job, target: target, current: current, newID: thread)
+                    return
+                }
+                target.phase = "waiting"
+                target.retryLeaderClearIfUnchanged = false
+                target.issuedAt = nil
+                target.verifiedAt = Date()
+                target.identityAttempts = 0
+                try saveGroupClearTarget(job.id, target)
+            }
+            if target.phase == "waiting" {
+                guard !groupWorkerActions.contains(current.id) else { return }
+                if try groupOrchestration().assignments.contains(where: {
+                    $0.workerSessionID == current.id && $0.status == .working &&
+                    ($0.workerConversationID == nil || $0.workerConversationID?.caseInsensitiveCompare(target.savedID) == .orderedSame)
+                }) {
+                    target.detail = "현재 과제의 완료 보고를 기다립니다. 다음 과제는 초기화 후 전달합니다."
+                    try saveGroupClearTarget(job.id, target)
+                    return
+                }
+                guard let frame = try await readyFrame() else { return }
+                if target.verifiedAt.map({ Date().timeIntervalSince($0) > 10 }) ?? true {
+                    let id: String
+                    let processID = try await codexProcessID()
+                    // false records an empty pre-clear rollout lookup. nil is a legacy or conflicting baseline.
+                    target.processVerifiedBefore = current.agent == .codex && processID == nil ? false : nil
+                    if let fresh = processID, UUID(uuidString: fresh) == UUID(uuidString: target.savedID) {
+                        id = fresh
+                        target.processVerifiedBefore = true
+                    } else if current.agent == .codex, processID == nil, let bound = groupMCPIdentity(for: current, home: target.providerHome),
+                              bound.home == target.providerHome, let thread = bound.conversationID,
+                              thread == UUID(uuidString: target.savedID) {
+                        id = thread.uuidString.lowercased()
+                    } else if current.agent == .codex, processID == nil, let named = await groupNamedConversation(current),
+                              named.home == target.providerHome, UUID(uuidString: named.id) == UUID(uuidString: target.savedID) {
+                        id = named.id
+                    } else if current.agent == .claude || current.agent == .agy, let live = try await readSessionGroupSessions(runtimeID: current.id, reconcile: false, useStatusCache: false).first, !live.providerIdentityAmbiguous, let fresh = live.conversationID { id = fresh }
+                    else { id = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true) }
+                    target.beforeID = id; target.verifiedAt = Date(); target.identityAttempts = 0; try saveGroupClearTarget(job.id, target)
+                    if current.agent == .codex { try await waitForGroupStatusInput(current,backgroundOnly:true) }
+                }
+                let issued = Date()
+                target.phase = "issued"; target.issuedAt = issued
+                target.detail = "초기화 전달 후 새 세션 ID를 확인합니다."
+                try saveGroupClearTarget(job.id, target)
+                do {
+                    _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, callerConfirmsCommand: !(leaderSelfClear && current.agent == .codex), preflight: { _ in
+                        let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                        let userPriority=await self.userInputHasPriority(current.id,backgroundOnly:true)
+                        let latestGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == job.groupID }
+                        guard let latestGroup, latestGroup.leaderMemberID == nil || latestGroup.canManage(job.callerMemberID, member: target.memberID),
+                              let latestMember = latestGroup.members.first(where: { $0.id == target.memberID }),
+                              latestMember.runtimeID == nil || latestMember.runtimeID == current.id,
+                              latestMember.agent == current.agent,
+                              [target.savedID, target.beforeID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: latestMember.conversationID) }) else {
+                            throw RemoteHTTPError(409, "그룹 소속이나 초기화 권한이 바뀌어 입력하지 않았습니다.", diagnostics: ["delivery": "not_started"])
+                        }
+                        let reason = self.snapshot.paused ? "AutoApprove가 일시정지되었습니다." :
+                            userPriority ? "대상 세션의 사용자 입력 우선권을 기다립니다." :
+                            self.automaticInputBusy(current.id) ? "대상 세션의 자동 입력 완료를 기다립니다." :
+                            !self.clearFrameReady(latest.screen,agent:current.agent) ? "대상 화면에서 빈 입력창을 확인하지 못했습니다." : nil
+                        if let reason {throw RemoteHTTPError(409,reason,diagnostics:["delivery":"not_started"])}
+                    })
+                } catch {
+                    if (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" {
+                        target.phase = "waiting"; target.issuedAt = nil
+                    }
+                    target.detail = error.localizedDescription
+                    try saveGroupClearTarget(job.id, target)
+                }
+                guard target.phase == "issued" else { return }
+                groupStatusIdentities.removeValue(forKey: current.id)
+                // A call from the new thread may already have arrived during the terminal write.
+                groupMCPIdentities = groupMCPIdentities.filter {
+                    $0.value.runtimeID != current.id || $0.value.receivedAt >= issued
+                }
+            }
+            guard !Task.isCancelled, !remoteInputStopped else { return }
+            let newID: String?
+            if current.agent == .claude || current.agent == .agy {
+                let row = try await readSessionGroupSessions(runtimeID: current.id, reconcile: false, useStatusCache: false).first
+                newID = row?.providerIdentityAmbiguous == false && row?.providerHome == target.providerHome ? row?.conversationID : nil
+            }
+            else if let since = target.issuedAt, let bound = groupMCPIdentity(for: current, home: target.providerHome),
+                    bound.home == target.providerHome, bound.receivedAt >= since,
+                    let thread = bound.conversationID, thread != UUID(uuidString: target.beforeID) {
+                newID = thread.uuidString.lowercased()
+            }
+            else if target.processVerifiedBefore != nil, let fresh = try await codexProcessID(),
+                    UUID(uuidString: fresh) != UUID(uuidString: target.beforeID) { newID = fresh }
+            else {
+                guard try await readyFrame() != nil else { return }
+                newID = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true)
+            }
+            guard let newID, UUID(uuidString: newID) != nil, UUID(uuidString: newID) != UUID(uuidString: target.beforeID) else {
+                target.identityAttempts += 1
+                if target.identityAttempts >= 3 { target.phase = "needs_review"; target.detail = "새 ID를 확인하지 못했습니다. /clear는 다시 보내지 않습니다. 원래 터미널에서 세션 ID를 갱신해주세요." }
+                try saveGroupClearTarget(job.id, target); return
+            }
+            guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id], latest.pid == target.pid, latest.started == target.started, latest.tty == target.tty else { return }
+            try finishGroupClear(job, target: target, current: current, newID: newID)
+        } catch {
+            if let failure = error as? RemoteHTTPError, failure.diagnostics?["delivery"] == "not_started",
+               failure.diagnostics?["reason"] == "terminal_focus" || failure.diagnostics?["retryable"] == "true" {
+                // A read-only /status probe could not start. Keep the original clear phase, including after an issued write.
+                target.detail = failure.localizedDescription
+                try? saveGroupClearTarget(job.id, target)
+                return
+            }
+            target.identityAttempts += 1
+            if target.identityAttempts >= 3 { target.phase = target.phase == "issued" ? "needs_review" : "failed" }
+            target.detail = error.localizedDescription; try? saveGroupClearTarget(job.id, target)
+        }
+    }
+    func finishGroupClear(_ job: SessionGroupClearOperation, target original: SessionGroupClearTarget, current: AgentSession, newID: String) throws {
+        var target = original
+        let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
+        guard let latestMember = saved.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
+              latestMember.runtimeID == nil || latestMember.runtimeID == target.runtimeID,
+              [target.savedID, target.beforeID, newID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: latestMember.conversationID) }) else { throw AppError.message("ID 확인 중 그룹 연결이 바뀌어 덮어쓰지 않았습니다.") }
+        var updated = saved
+        for gi in updated.indices {
+            for mi in updated[gi].members.indices {
+                let value = updated[gi].members[mi]
+                guard value.agent == current.agent, value.runtimeID == target.runtimeID || (value.id == target.memberID && updated[gi].id == job.groupID),
+                      value.providerHome == nil || target.providerHome == nil || value.providerHome == target.providerHome,
+                      (value.id == target.memberID && updated[gi].id == job.groupID) || UUID(uuidString: value.conversationID) == UUID(uuidString: target.beforeID) else { continue }
+                updated[gi].members[mi].conversationID = newID
+                updated[gi].members[mi].runtimeID = target.runtimeID
+            }
+        }
+        if updated != saved { try groupStore.save(updated, expected: saved) }
+        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID, home: target.providerHome,
+                                                               contradictedRollout: UUID(uuidString: target.beforeID))
+        var state = try groupOrchestration()
+        for group in updated {
+            for member in group.members where member.runtimeID == current.id && member.conversationID == newID {
+                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID, savedID: target.savedID)
+            }
+        }
+        try saveGroupOrchestration(state)
+        groupConversationStarts[current.id] = (newID.lowercased(), Date())
+        groupConnectionObservation = nil
+        if target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
+           let handoff = target.leaderHandoffPrompt() {
+            _ = try groupMailbox().enqueue(groupID: job.groupID, senderID: target.memberID, recipientID: target.memberID,
+                kind: .notice, text: handoff, sourceKey: "leaderHandoff:" + newID.lowercased(), priority: .urgent)
+        }
+        target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
+        try saveGroupClearTarget(job.id, target)
+        autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
+                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID)
+        lastQueueScan = .distantPast
+        refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
+    }
+
+    func groupModelSettings(_ groups: [SessionGroup], observed: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
+        let targets = groups.flatMap(\.members).compactMap { SessionGroupMatching.match($0, in: observed) }
+        return await sessionModelSettings(targets)
+    }
+
+    public func modelDisplaySessions() async throws -> [SessionGroupLiveSession] {
+        let current = sessions.values.filter { $0.agent != .shell && $0.phase != .ended && $0.pid > 0 && !isBackgroundGroupSession($0) }
+        func matches(_ observed: [SessionGroupLiveSession]) -> Bool {
+            guard observed.count == current.count else { return false }
+            let byID = Dictionary(uniqueKeysWithValues: observed.map { ($0.id, $0.session) })
+            return current.allSatisfy { session in
+                guard let prior = byID[session.id] else { return false }
+                return prior.cwd == session.cwd && prior.tty == session.tty && prior.providerID == session.providerID &&
+                    prior.codexApprovalBinding?.threadID == session.codexApprovalBinding?.threadID
+            }
+        }
+        if let cached = groupConnectionObservation, Date().timeIntervalSince(cached.at) < 5, matches(cached.sessions) { return cached.sessions }
+        if let pending = groupIdentityObservationTask, let observed = try? await pending.value, matches(observed) { return observed }
+        return try await readSessionGroupSessions(reconcile: false)
+    }
+
+    public func sessionModelSettings(_ targets: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
+        let reader = groupModelSettingsReader
+        var settings = await Task.detached(priority: .utility) { reader(targets) }.value
+        for live in targets where live.session.agent == .agy {
+            if let event = agyEvents[live.id], event.conversationId == live.conversationID?.lowercased(), let name = event.modelName {
+                if let recorded = settings[live.id], recorded.model == name ||
+                    (recorded.recordedAt ?? .distantPast) >= (event.modelRecordedAt ?? .distantPast) { continue }
+                var setting = SessionGroupModelSettings(model: nil, reasoningEffort: SessionGroupModelSettingsReader.agyEffort(name), source: "agy_hook", recordedAt: event.modelRecordedAt)
+                setting.model = String(name.prefix(160)).components(separatedBy: .controlCharacters).joined()
+                settings[live.id] = setting
+            }
+        }
+        return settings
+    }
+
+    public func recentScreenModel(_ id: String) -> SessionGroupModelSettings? {
+        guard let session = sessions[id], session.phase != .ended, let host = ScreenHost(kind: session.terminal),
+              let entry = observedModels[id], let at = entry.value.recordedAt, Date().timeIntervalSince(at) < 30,
+              entry.generation == remoteGeneration(session, host: host),
+              entry.conversation == (session.providerID ?? session.codexApprovalBinding?.threadID),
+              (groupConversationStarts[id]?.since ?? .distantPast) <= at else { return nil }
+        return entry.value
+    }
+
+    func recordScreenModel(_ raw: String, session: AgentSession, host: ScreenHost, at date: Date, identicalTo: Date? = nil) {
+        let id = session.id
+        guard session.agent == .codex || session.agent == .claude else { return }
+        let generation = remoteGeneration(session, host: host)
+        let conversation = session.providerID ?? session.codexApprovalBinding?.threadID
+        let prior = observedModels[id]
+        guard (prior?.value.recordedAt ?? .distantPast) <= date else { return }
+        var value: SessionGroupModelSettings
+        if let identicalTo, let prior, prior.generation == generation, prior.conversation == conversation {
+            guard prior.value.recordedAt == identicalTo else { return }
+            value = prior.value
+        } else if let parsed = SessionGroupModelSettings.terminalDisplay(raw, agent: session.agent, at: date) {
+            value = parsed
+        } else { return }
+        let changed = prior?.generation != generation || prior?.conversation != conversation ||
+            prior?.value.model != value.model || prior?.value.reasoningEffort != value.reasoningEffort ||
+            prior?.value.serviceTier != value.serviceTier || date.timeIntervalSince(prior?.value.recordedAt ?? .distantPast) >= 30
+        value.recordedAt = date
+        observedModels[id] = ObservedModel(value: value, generation: generation, conversation: conversation)
+        if changed { screenModelChanges.send() }
+    }
+
+    public func displayModelSettings(_ targets: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
+        var values = await sessionModelSettings(targets)
+        let active = sessions.values.filter { $0.phase != .ended && $0.agent != .shell }
+        let byTTY = Dictionary(grouping: active, by: \.tty)
+        let missing = targets.compactMap { live -> AgentSession? in
+            let session = live.session, value = values[live.id]
+            guard session.agent == .codex || session.agent == .claude, byTTY[session.tty]?.count == 1,
+                  value?.model == nil || value?.reasoningEffort == nil || (session.agent == .codex && value?.serviceTier == nil),
+                  let current = sessions[live.id], current.tty == session.tty, current.started == session.started,
+                  remoteCanRead(current) else { return nil }
+            return current
+        }
+        let unread = missing.filter { groupStatusScreen($0) == nil }
+        for host in ScreenHost.allCases {
+            guard !Task.isCancelled else { return values }
+            await readGroupStatusBatch(unread.filter { $0.terminal == host.kind }, host: host)
+        }
+        for session in missing {
+            guard let current = sessions[session.id], current.phase != .ended, current.tty == session.tty,
+                  let frame = groupStatusScreen(current),
+                  let displayed = SessionGroupModelSettings.terminalDisplay(frame.raw, agent: current.agent, at: frame.observedAt) else { continue }
+            if var value = values[session.id] {
+                if value.model == nil { value.model = displayed.model }
+                if value.reasoningEffort == nil { value.reasoningEffort = displayed.reasoningEffort }
+                if value.serviceTier == nil { value.serviceTier = displayed.serviceTier }
+                values[session.id] = value
+            } else { values[session.id] = displayed }
+        }
+        return values
+    }
+
+    func finishSubgroupDissolution() throws {
+        let key = "pendingSubgroupDissolution"
+        guard let raw = store.value(key), let id = UUID(uuidString: raw) else { return }
+        if try !SessionGroupStore(directory: paths.directory).load().contains(where: { $0.id == id }) {
+            try groupMailbox().retireSubgroup(id)
+            let previous = try groupOrchestration()
+            var state = previous
+            state.retireSubgroup(id)
+            if state != previous { try saveGroupOrchestration(state) }
+            else { refreshGroupWaits() }
+        }
+        try store.set(key, "")
+    }
+
+    func manageSubgroup(_ object: JSONObject, source: SessionGroup, actor: UUID,
+                                groups: [SessionGroup], observed: [SessionGroupLiveSession]) throws -> JSONObject {
+        try finishSubgroupDissolution()
+        let groupStore = SessionGroupStore(directory: paths.directory)
+        let appointed = try GroupWaitRequest.uuid(object, "leaderMemberID")
+        let target = try GroupWaitRequest.uuid(object, "subgroupID")
+        let action = object["action"] as? String
+        var next = groups
+        var result: SessionGroup
+        if action == "create" {
+            guard target == nil, let name = object["name"] as? String,
+                  let strings = object["memberIDs"] as? [String] else { throw RemoteHTTPError(400, "name과 memberIDs를 지정해주세요.") }
+            let ids = strings.compactMap(UUID.init(uuidString:))
+            guard ids.count == strings.count else { throw RemoteHTTPError(400, "memberIDs에는 UUID를 지정해주세요.") }
+            result = try source.formingSubgroup(name: name, memberIDs: ids, leader: actor, appointed: appointed)
+            let existing = groups.filter { $0.subgroupParentID == source.id && $0.name == result.name }
+            if let saved = existing.first {
+                guard existing.count == 1, Set(saved.members.map(\.id)) == Set(ids), saved.leaderMemberIDs == result.leaderMemberIDs else {
+                    throw RemoteHTTPError(409, "같은 이름의 서브그룹이 있습니다. get_group_topology에서 확인해주세요.")
+                }
+                result = saved
+            } else { next.append(result) }
+        } else {
+            guard let target, let action, ["appoint", "dismiss", "dissolve"].contains(action),
+                  object["name"] == nil, object["memberIDs"] == nil else { throw RemoteHTTPError(400, "서브그룹 ID와 유효한 action을 지정해주세요.") }
+            guard let index = next.firstIndex(where: { $0.id == target }) else {
+                if action == "dissolve", appointed == nil { return ["changed": false, "subgroupID": target.uuidString, "dissolved": true] }
+                throw RemoteHTTPError(404, "서브그룹을 찾을 수 없습니다.")
+            }
+            guard source.managedSubgroups(for: actor, in: groups).contains(target) else { throw RemoteHTTPError(403, "담당하는 서브그룹을 선택해주세요.") }
+            result = next[index]
+            let changingSessions = result.members.compactMap { SessionGroupMatching.connection($0, in: observed)?.id }
+            guard groupWorkerActions.isDisjoint(with: changingSessions),
+                  !groupClearActive(target), try !activeGroupMailboxMessages.contains(where: { try groupMailbox().message($0)?.groupID == target }) else {
+                throw RemoteHTTPError(409, "서브그룹에서 전송 또는 초기화 중입니다. 완료 후 다시 시도해주세요.")
+            }
+            if action == "dissolve" {
+                guard appointed == nil else { throw RemoteHTTPError(400, "dissolve에는 leaderMemberID를 생략해주세요.") }
+                next = try SessionGroup.dissolvingSubgroup(result, in: groups)
+            } else {
+                guard let appointed, result.members.contains(where: { $0.id == appointed }) else {
+                    throw RemoteHTTPError(400, "서브그룹에 속한 leaderMemberID를 지정해주세요.")
+                }
+                result = action == "appoint" ? result.addingLeader(appointed) : result.removingLeader(appointed)
+                next[index] = result
+            }
+        }
+        if next != groups {
+            if action == "dissolve" { try store.set("pendingSubgroupDissolution", result.id.uuidString) }
+            try groupStore.save(next, expected: groups)
+            if action == "dissolve" { try finishSubgroupDissolution() }
+            refreshSessionGroupBadges()
+        }
+        return ["changed": next != groups, "subgroupID": result.id.uuidString, "name": result.name,
+                "dissolved": action == "dissolve", "leaderMemberIDs": action == "dissolve" ? [] : result.leaderMemberIDs.map(\.uuidString)]
+    }
+}
