@@ -813,6 +813,7 @@ private struct SessionDetail: View {
                 }
                 if session.agent == .codex, let approvalEngine {
                     CodexSessionAccountView(engine:approvalEngine,sessionID:session.id)
+                        .id(session.id)
                 }
                 Divider()
                 if session.agent != .shell {

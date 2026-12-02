@@ -14,6 +14,16 @@ private struct CodexAccountLoginPresentation:Identifiable {
     @State private var standaloneMove:CodexStandaloneSession?
     @State private var detachPresentation:CodexAccountLoginPresentation?
     @State private var loading=false
+    @State private var accountHome: String?
+    @State private var refreshRequest = UUID()
+    @State private var transition: Transition?
+    private struct Transition: Equatable {
+        let home: String
+        let account: String
+        let request: String?
+        let phase: CodexAccountTransitionState.Phase
+        var reconnecting: Bool { phase == .restarting || phase == .reconnecting }
+    }
     @State private var error:String?
     @State private var loginPresentation:CodexAccountLoginPresentation?
     @State private var movePresentation:CodexAccountLoginPresentation?
@@ -30,7 +40,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
         }
         DisclosureGroup("로그인 계정 및 서버 설정") {
             CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held,
-                refresh:{Task{await load()}},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
+                refresh:{refreshRequest = UUID()},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
                     guard let account else{return}
                     Task {
                         do {_ = try await verifiedTargets(account);try await engine.reconnectCodexLogin(home:account.target.home)}
@@ -43,15 +53,33 @@ private struct CodexAccountLoginPresentation:Identifiable {
                 serverLink:serverLink,serverLinkError:serverLinkError,linkingServer:linkingServer,
                 verifyServerLink:{verifyServerLink()})
                 .padding(.horizontal,24).padding(.vertical,12)
-                .task(id:sessionID) {
-                    account=nil;standalone=nil;error=nil
-                    while !Task.isCancelled {
-                        await load()
+                .task(id:refreshRequest) {
+                    let request = refreshRequest
+                    guard transition?.reconnecting != true else { return }
+                    while !Task.isCancelled && request == refreshRequest {
+                        await load(request)
                         do {try await Task.sleep(for:.seconds(30))} catch {return}
                     }
                 }
                 .onReceive(engine.$codexAccountTransitionBusy){busy=$0}
-                .onReceive(engine.$codexAccountTransitionStates){held=$0.values.contains(where:\.held)}
+                .onReceive(engine.$codexAccountTransitionStates) { states in
+                    held = states.values.contains(where: \.held)
+                    let entry = states.first { home, state in
+                        if let accountHome { return home == accountHome }
+                        return state.witnesses.contains { "process:\($0.pid):\($0.started)" == sessionID }
+                    }
+                    let next = entry.map { Transition(home: $0.key, account: $0.value.account,
+                                                      request: $0.value.loginRequestID, phase: $0.value.phase) }
+                    guard transition != next else { return }
+                    let wasReconnecting = transition?.reconnecting == true
+                    transition = next
+                    if next?.reconnecting == true {
+                        account=nil;standalone=nil;serverLink=nil;error=nil;loading=true
+                    }
+                    if wasReconnecting || next?.reconnecting == true || next?.phase == .complete || next?.phase == .resuming {
+                        refreshRequest = UUID()
+                    }
+                }
                 .sheet(item:$movePresentation) {presentation in
                     CodexSessionMoveView(engine:engine,source:presentation.account,close:{movePresentation=nil})
                 }
@@ -62,7 +90,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
                     CodexSessionDetachView(engine:engine,source:presentation.account,close:{detachPresentation=nil})
                 }
                 .sheet(item:$loginPresentation) {presentation in
-                        let account=presentation.account
+                        let account = self.account.flatMap { $0.target.home == presentation.account.target.home ? $0 : nil } ?? presentation.account
                         VStack(alignment:.leading,spacing:16) {
                             HStack {Text(account.individual ? "이 세션의 Codex 계정":"공유 Codex 계정").font(.title2.weight(.semibold));Spacer();Button("완료"){loginPresentation=nil}.keyboardShortcut(.cancelAction)}
                             ScrollView {
@@ -70,8 +98,9 @@ private struct CodexAccountLoginPresentation:Identifiable {
                                     Text(account.individual ? "이 서버에 연결된 열린 세션은 1개입니다.":"같은 서버의 열린 Codex \(account.sharedSessions)개에 함께 적용됩니다.")
                                         .fixedSize(horizontal:false,vertical:true)
                                     CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTargets(account)},
-                                        transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{},preferredHome:account.target.home,
+                                        transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},preferredHome:account.target.home,
                                         reconnect:{try await engine.reconnectCodexLogin(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)})
+                                        .id(account.serverPID)
                                     Divider()
                                     CodexAccountTransitionSettings(enabled:engine.codexAccountTransitionEnabled,busy:busy,
                                         states:engine.codexAccountTransitionStates,notice:engine.codexAccountTransitionNotice,error:error,
@@ -83,20 +112,28 @@ private struct CodexAccountLoginPresentation:Identifiable {
                 }
         }
     }
-    private func load() async {
-        guard !loading else{return}
-        loading=true;serverLink=nil;serverLinkError=nil;defer{loading=false}
+    private func load(_ request: UUID) async {
+        func isCurrent() -> Bool { !Task.isCancelled && request == refreshRequest }
+        guard isCurrent() else { return }
+        loading=true;serverLinkError=nil
+        defer { if isCurrent() { loading=false } }
         do {
             let value=try await engine.codexSessionAccount(sessionID:sessionID)
-            try Task.checkCancellation();account=value;standalone=nil;error=nil
+            guard isCurrent() else { return }
+            accountHome=value.target.home;account=value;standalone=nil;error=nil
             if serverLink?.sessionID != value.sessionID || serverLink?.serverPID != value.serverPID {serverLink=nil}
         } catch is CancellationError {} catch {
+            guard isCurrent() else { return }
             let accountError=error
-            account=nil
+            account=nil;serverLink=nil
             do {
                 let value=try await engine.codexStandaloneSession(sessionID:sessionID)
-                try Task.checkCancellation();standalone=value;self.error=nil
-            }catch is CancellationError {}catch {standalone=nil;self.error=accountError.localizedDescription}
+                guard isCurrent() else { return }
+                accountHome=value.home;standalone=value;self.error=nil
+            }catch is CancellationError {}catch {
+                guard isCurrent() else { return }
+                standalone=nil;self.error=accountError.localizedDescription
+            }
         }
     }
     private func verifyServerLink() {
@@ -106,7 +143,8 @@ private struct CodexAccountLoginPresentation:Identifiable {
             defer{linkingServer=false}
             do {
                 let value=try await engine.codexSessionServerLink(sessionID:sessionID)
-                try Task.checkCancellation();serverLink=value
+                try Task.checkCancellation()
+                if account?.sessionID == value.sessionID, account?.serverPID == value.serverPID { serverLink=value }
             } catch is CancellationError {} catch {serverLink=nil;serverLinkError=error.localizedDescription}
         }
     }
