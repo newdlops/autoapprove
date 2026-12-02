@@ -42,6 +42,12 @@ public final class RemoteGzipEncoder {
             return output
         }
     }
+    func independentMember(_ data: Data) throws -> Data {
+        guard deflateReset(stream) == Z_OK else { throw RemoteHTTPError(502, "전송 압축 상태를 초기화하지 못했습니다.") }
+        finished = false
+        return try encode(data, final: true)
+    }
+
     public static func accepts(_ header: String?) -> Bool {
         guard let header else { return false }
         var gzip: Double?, wildcard: Double?

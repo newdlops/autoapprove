@@ -69,6 +69,7 @@ public struct WebQuestionRequest: Codable, Equatable, Sendable {
 
 @MainActor public final class WebQuestionInbox {
     private struct Entry { var owner: String; var request: WebQuestionRequest }
+    var onInventoryChange: (() -> Void)?
     private var entries: [String: Entry] = [:]
     public init() {}
     public func pending(at now: Date = Date()) -> [WebQuestionRequest] {
@@ -84,6 +85,7 @@ public struct WebQuestionRequest: Codable, Equatable, Sendable {
         let request = WebQuestionRequest(id: UUID().uuidString, sessionID: object["sessionID"] as? String, title: title, questions: fields,
             expiresAt: now.addingTimeInterval(600), phase: "waiting")
         entries[request.id] = Entry(owner: owner, request: request)
+        onInventoryChange?()
         return request
     }
     public func get(_ id: String, owner: String, at now: Date = Date()) throws -> WebQuestionRequest {
@@ -96,16 +98,17 @@ public struct WebQuestionRequest: Codable, Equatable, Sendable {
         guard var entry = entries[id], entry.request.phase == "waiting", entry.request.expiresAt > now else { throw RemoteHTTPError(409, "질문이 이미 처리되었거나 만료되었습니다.") }
         entry.request.answers = try WebQuestionField.answers(answers, for: entry.request.questions)
         entry.request.phase = "answered"; entries[id] = entry
+        onInventoryChange?()
     }
     public func cancel(owner: String) {
-        for id in entries.keys where entries[id]?.owner == owner && entries[id]?.request.phase == "waiting" { entries[id]?.request.phase = "cancelled" }
+        for id in entries.keys where entries[id]?.owner == owner && entries[id]?.request.phase == "waiting" { entries[id]?.request.phase = "cancelled"; onInventoryChange?() }
     }
-    public func clear() { entries.removeAll() }
+    public func clear() { guard !entries.isEmpty else { return }; entries.removeAll(); onInventoryChange?() }
     private func expire(at now: Date) {
         for id in entries.keys {
             guard let entry = entries[id] else { continue }
             if entry.request.expiresAt.addingTimeInterval(600) <= now { entries.removeValue(forKey: id) }
-            else if entry.request.expiresAt <= now && entry.request.phase == "waiting" { entries[id]?.request.phase = "expired" }
+            else if entry.request.expiresAt <= now && entry.request.phase == "waiting" { entries[id]?.request.phase = "expired"; onInventoryChange?() }
         }
     }
 }

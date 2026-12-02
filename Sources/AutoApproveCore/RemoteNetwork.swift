@@ -321,14 +321,7 @@ struct RemoteTerminalUpdate: Encodable {
     }
     private var cachedLocalInventoryValidator: CachedLocalInventoryValidator?
     private var discoveryError: String?
-    private struct Receipt: Codable {
-        var id: String
-        var fingerprint: String
-        var response: Data?
-        var status: Int?
-    }
-    private var receipts: [Receipt] = []
-    private let receiptsURL: URL
+    private let receipts: RemoteReceipts
     private let manualURL: URL
     private struct ManualPeer: Codable { var id: String; var name: String; var address: String }
     private var manualPeers: [ManualPeer] = []
@@ -367,10 +360,9 @@ struct RemoteTerminalUpdate: Encodable {
         self.webVersion = webVersion?.isCompatible == true ? webVersion : nil
         self.onStatus = onStatus
         self.dashboardEncodingPreparation = dashboardEncodingPreparation
-        receiptsURL = engine.paths.directory.appendingPathComponent("web-requests.json")
+        receipts = RemoteReceipts(directory: engine.paths.directory)
         manualURL = engine.paths.directory.appendingPathComponent("web-peers.json")
         knownURL = engine.paths.directory.appendingPathComponent("web-known-peers.json")
-        receipts = (try? JSONDecoder().decode([Receipt].self, from: Data(contentsOf: receiptsURL))) ?? []
         manualPeers = (try? JSONDecoder().decode([ManualPeer].self, from: Data(contentsOf: manualURL))) ?? []
         for peer in manualPeers where !loopbackOnly {
             if let endpoint = try? RemoteNetworkAddress.endpoint(peer.address), peer.id != nodeID {
@@ -443,7 +435,8 @@ struct RemoteTerminalUpdate: Encodable {
             guard running,generation == epoch else { throw RemoteHTTPError(503,"웹 연결이 다시 시작됐습니다.") }
             let remaining=until-ProcessInfo.processInfo.systemUptime
             if remaining <= 0 { break }
-            await observation.waitForChange(timeout:min(1,remaining))
+            let expiry = dashboard ? stateReads.nextExpiration(in: remaining) : remaining
+            await observation.waitForChange(timeout: min(remaining, expiry))
             try Task.checkCancellation()
             guard running,generation == epoch else { throw RemoteHTTPError(503,"웹 연결이 다시 시작됐습니다.") }
             let coalesce=0.08-(ProcessInfo.processInfo.systemUptime-lastRead)
@@ -1625,20 +1618,20 @@ struct RemoteTerminalUpdate: Encodable {
                     if let expected = request.parameter("webNode"), expected != nodeID { throw RemoteHTTPError(409, "이 주소의 Mac이 바뀌었습니다. 원래 즐겨찾기나 Mac의 접속 링크로 다시 열어주세요.") }
                     // Every client owns its entry document. A newer/offline Mac
                     // cannot delay or redirect a phone's first byte or local alias.
-                    return try asset("index.html", type: "text/html; charset=utf-8")
-                case "/app.css": return try asset("app.css", type: "text/css; charset=utf-8")
-                case "/app.js": return try asset("app.js", type: "text/javascript; charset=utf-8")
-                case "/agent-accounts.js": return try asset("agent-accounts.js",type:"text/javascript; charset=utf-8")
-                case "/vendor/account-crypto.js": return try asset("vendor/account-crypto.js",type:"text/javascript; charset=utf-8")
+                    return try await asset("index.html", type: "text/html; charset=utf-8")
+                case "/app.css": return try await asset("app.css", type: "text/css; charset=utf-8")
+                case "/app.js": return try await asset("app.js", type: "text/javascript; charset=utf-8")
+                case "/agent-accounts.js": return try await asset("agent-accounts.js",type:"text/javascript; charset=utf-8")
+                case "/vendor/account-crypto.js": return try await asset("vendor/account-crypto.js",type:"text/javascript; charset=utf-8")
                 case "/api/agent-account/key":
                     if let forwarded=try await forward(request) {return forwarded}
                     guard let engine else {throw RemoteHTTPError(503,"Mac에 다시 연결해주세요.")}
                     return try await .object(engine.agentAccounts.hello(node:nodeID,pin:engine.readAccountPIN()))
-                case "/terminal-wire.js": return try asset("terminal-wire.js", type: "text/javascript; charset=utf-8")
-                case "/terminal-history.js": return try asset("terminal-history.js", type:"text/javascript; charset=utf-8")
-                case "/pty.js": return try asset("pty.js", type: "text/javascript; charset=utf-8")
-                case "/input-channel.js": return try asset("input-channel.js", type: "text/javascript; charset=utf-8")
-                case "/screen-control.js": return try asset("screen-control.js",type:"text/javascript; charset=utf-8")
+                case "/terminal-wire.js": return try await asset("terminal-wire.js", type: "text/javascript; charset=utf-8")
+                case "/terminal-history.js": return try await asset("terminal-history.js", type:"text/javascript; charset=utf-8")
+                case "/pty.js": return try await asset("pty.js", type: "text/javascript; charset=utf-8")
+                case "/input-channel.js": return try await asset("input-channel.js", type: "text/javascript; charset=utf-8")
+                case "/screen-control.js": return try await asset("screen-control.js",type:"text/javascript; charset=utf-8")
                 case "/api/input/socket":
                     let handshake = try RemoteWebSocketParser.handshake(request)
                     var response = RemoteHTTPResponse(status:101,body:Data())
@@ -1668,11 +1661,11 @@ struct RemoteTerminalUpdate: Encodable {
                         return await self.handle(input)
                     }))
                     return response
-                case "/vendor/xterm.js", "/vendor/xterm-fit.js": return try asset(String(request.path.dropFirst()), type: "text/javascript; charset=utf-8")
-                case "/vendor/xterm.css": return try asset("vendor/xterm.css", type: "text/css; charset=utf-8")
-                case "/favicon.svg": return try asset("favicon.svg", type: "image/svg+xml")
-                case "/diagnostics.js": return try asset("diagnostics.js",type:"text/javascript; charset=utf-8")
-                case "/diagnostics.css": return try asset("diagnostics.css",type:"text/css; charset=utf-8")
+                case "/vendor/xterm.js", "/vendor/xterm-fit.js": return try await asset(String(request.path.dropFirst()), type: "text/javascript; charset=utf-8")
+                case "/vendor/xterm.css": return try await asset("vendor/xterm.css", type: "text/css; charset=utf-8")
+                case "/favicon.svg": return try await asset("favicon.svg", type: "image/svg+xml")
+                case "/diagnostics.js": return try await asset("diagnostics.js",type:"text/javascript; charset=utf-8")
+                case "/diagnostics.css": return try await asset("diagnostics.css",type:"text/css; charset=utf-8")
                 case "/api/diagnostics":
                     if let forwarded=try await forward(request) {return forwarded}
                     guard let engine else{throw RemoteHTTPError(503,"Mac에 다시 연결해주세요.")}
@@ -1706,7 +1699,9 @@ struct RemoteTerminalUpdate: Encodable {
                 case "/api/test-screen":
                     if let forwarded = try await forward(request) { return forwarded }
                     guard let id = request.parameter("share"), let engine else { throw RemoteHTTPError(400, "화면 공유를 지정해주세요.") }
-                    return try await engine.testScreens.response(id,entityTag:request.headers["if-none-match"])
+                    var response = try await engine.testScreens.response(id,entityTag:request.headers["if-none-match"])
+                    response.skipCompression = true
+                    return response
                 case "/api/codex/history":
                     if let forwarded=try await forward(request) {return forwarded}
                     guard let id=request.parameter("session"),let engine else {throw RemoteHTTPError(400,"Codex 세션을 지정해주세요.")}
@@ -1722,7 +1717,7 @@ struct RemoteTerminalUpdate: Encodable {
                 case "/api/receipt":
                     if let forwarded = try await forward(request) { return forwarded }
                     guard let id = request.parameter("request"), UUID(uuidString: id) != nil else { throw RemoteHTTPError(400, "전송 요청을 지정해주세요.") }
-                    guard let receipt = receipts.first(where: { $0.id == id }) else { return try .object(["requestID": id, "phase": "missing"]) }
+                    guard let receipt = try await receipts.lookup(id) else { return try .object(["requestID": id, "phase": "missing"]) }
                     guard let body = receipt.response, let status = receipt.status else { return try .object(["requestID": id, "phase": "pending"]) }
                     return try .object(["requestID": id, "phase": "completed", "status": status,
                         "result": (try? JSONSerialization.jsonObject(with: body)) ?? [:]])
@@ -1744,7 +1739,9 @@ struct RemoteTerminalUpdate: Encodable {
                         try await engine.remoteTerminal(sessionID:id,renderWindow:request.parameter("view") == "screen",initial:request.parameter("initial") == "1")
                     }
                     return try RemoteTerminalPerformance.shared.measure(.responseEncoding) {
-                        try .terminalJSON(RemoteTerminalUpdate(frame, knownRevision:request.parameter("revision")))
+                        var response = try RemoteHTTPResponse.terminalJSON(RemoteTerminalUpdate(frame, knownRevision:request.parameter("revision")))
+                        response.skipCompression = frame.nativeDisplay != nil
+                        return response
                     }
                 case "/api/terminal/history":
                     if let forwarded=try await forward(request) {return forwarded}
@@ -1782,7 +1779,7 @@ struct RemoteTerminalUpdate: Encodable {
                     do {
                         output = try RemoteTerminalBodyStream(initial:frame,emitInitial:false,delta:delta,copy:request.parameter("copy") == "1",
                             resume:base,compact:request.parameter("compact") == "1" && !renderWindow,paced:true,binary:binary,wireVersion:wireVersion ?? 2,
-                            onCancel:{ subscription.cancel() }) { try await subscription.next() }
+                            onCancel:{ subscription.cancel() }, pacedRead:{ try await subscription.next(timeout: $0) }) { try await subscription.next() }
                     } catch { subscription.cancel(); throw error }
                     // The verified first event is ready. Send it with the headers,
                     // without another main-actor hop or a second small TCP write.
@@ -1869,13 +1866,11 @@ struct RemoteTerminalUpdate: Encodable {
                 if let forwarded = try await forward(request) { return forwarded }
                 guard let engine, let requestID = object["requestID"] as? String, UUID(uuidString: requestID) != nil else { throw RemoteHTTPError(400, "고유한 요청 ID가 필요합니다.") }
                 let fingerprint = PromptDetector.fingerprint(request.path + String(decoding: request.body, as: UTF8.self))
-                if let existing = receipts.first(where: { $0.id == requestID }) {
+                if let existing = try await receipts.reserve(requestID, fingerprint: fingerprint) {
                     guard existing.fingerprint == fingerprint else { throw RemoteHTTPError(409, "이미 사용한 요청 ID입니다.") }
                     if let body = existing.response { return RemoteHTTPResponse(status: existing.status ?? 200, body: body) }
                     throw RemoteHTTPError(409, "이미 전달을 시작한 요청입니다. 입력을 다시 보내지 말고 터미널 화면을 확인해주세요.")
                 }
-                receipts.append(Receipt(id: requestID, fingerprint: fingerprint)); if receipts.count > 1024 { receipts.removeFirst(receipts.count - 1024) }
-                do { try save(receipts, to: receiptsURL) } catch { receipts.removeAll { $0.id == requestID }; throw error }
                 let response: RemoteHTTPResponse
                 do {
                     if request.path == "/api/input" { response = try await .object(engine.remoteInput(object)) }
@@ -1891,11 +1886,7 @@ struct RemoteTerminalUpdate: Encodable {
                     else if request.path == "/api/pty/close" { response = try .object(engine.ptyClose(object)) }
                     else { response = try await .object(engine.remoteAction(object)) }
                 } catch { response = .error(error) }
-                if let index = receipts.firstIndex(where: { $0.id == requestID }) {
-                    receipts[index].response = response.body; receipts[index].status = response.status
-                    // The reserved receipt already prevents a repeated input if saving the result fails.
-                    try? save(receipts, to: receiptsURL)
-                }
+                try await receipts.finish(requestID, status: response.status, body: response.body)
                 return response
             default: throw RemoteHTTPError(404, "지원하지 않는 동작입니다.")
             }
@@ -1993,20 +1984,9 @@ struct RemoteTerminalUpdate: Encodable {
         let query = items.isEmpty ? "" : "?" + items.joined(separator: "&")
         return components.percentEncodedPath + query
     }
-    private func asset(_ filename: String, type: String) throws -> RemoteHTTPResponse {
-        // SPM's executable accessor looks beside the main bundle. Packaged apps and their
-        // helper keep library resources in Contents/Resources, including after relocation.
-        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        let packaged = [Bundle.main.resourceURL?.appendingPathComponent("AutoApprove_AutoApproveCore.bundle/RemoteWeb/" + filename),
-            executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/AutoApprove_AutoApproveCore.bundle/RemoteWeb/" + filename)]
-        for candidate in packaged.compactMap({ $0 }) where FileManager.default.fileExists(atPath: candidate.path) {
-            return webAsset(try Data(contentsOf: candidate), filename: filename, type: type)
-        }
-        guard let file = Bundle.module.url(forResource: filename, withExtension: nil, subdirectory: "RemoteWeb") else { throw RemoteHTTPError(500, "웹 화면 파일을 찾지 못했습니다.") }
-        return webAsset(try Data(contentsOf: file), filename: filename, type: type)
-    }
-    private func webAsset(_ data: Data, filename: String, type: String) -> RemoteHTTPResponse {
-        guard filename == "index.html", var html = String(data: data, encoding: .utf8) else { return RemoteHTTPResponse(body: data, contentType: type) }
+    private func asset(_ filename: String, type: String) async throws -> RemoteHTTPResponse {
+        let asset = try await RemoteWebAssets.shared.response(name: filename, type: type)
+        guard filename == "index.html", var html = String(data: asset.body, encoding: .utf8) else { return asset }
         if let webVersion { html = html.replacingOccurrences(of: "__AUTOAPPROVE_WEB_VERSION__", with: "\(webVersion.version):\(webVersion.build):\(webVersion.api)") }
         let nonce = UUID().uuidString
         html = html.replacingOccurrences(of: "__AUTOAPPROVE_STYLE_NONCE__", with: nonce)

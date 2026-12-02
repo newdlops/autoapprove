@@ -18,7 +18,39 @@ public struct ManagedPTYOutput: Codable, Sendable {
     public var ptyID: String
     public var streamID: String
     public var offset: Int
-    public var data: String
+    fileprivate enum Payload: Codable {
+        case bytes(Data), text(String)
+        init(from decoder: Decoder) throws {
+            self = .text(try decoder.singleValueContainer().decode(String.self))
+        }
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .bytes(let bytes): try container.encode(bytes)
+            case .text(let text): try container.encode(text)
+            }
+        }
+    }
+    fileprivate var bytes: Payload
+    public var data: String {
+        get {
+            switch bytes {
+            case .bytes(let bytes): return bytes.base64EncodedString()
+            case .text(let text): return text
+            }
+        }
+        set { bytes = .text(newValue) }
+    }
+    var hasOutput: Bool {
+        switch bytes {
+        case .bytes(let bytes): return !bytes.isEmpty
+        case .text(let text): return !text.isEmpty
+        }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case ptyID, streamID, offset, reset, columns, rows, exitCode, canInput
+        case bytes = "data"
+    }
     public var reset: Bool
     public var columns: Int
     public var rows: Int
@@ -248,7 +280,7 @@ public final class ManagedPTY: @unchecked Sendable {
             // Data.removeFirst advances startIndex; offsets are stream-relative.
             data = output.subdata(in: (output.startIndex + start)..<(output.startIndex + limit)); next = outputBase + limit
         }
-        return ManagedPTYOutput(ptyID: info.ptyID, streamID: info.streamID, offset: next, data: data.base64EncodedString(), reset: reset, columns: info.columns, rows: info.rows, exitCode: next == end ? info.exitCode : nil, canInput: master >= 0 && !closing && info.exitCode == nil && (writer == client || Date() >= writerUntil))
+        return ManagedPTYOutput(ptyID: info.ptyID, streamID: info.streamID, offset: next, bytes: .bytes(data), reset: reset, columns: info.columns, rows: info.rows, exitCode: next == end ? info.exitCode : nil, canInput: master >= 0 && !closing && info.exitCode == nil && (writer == client || Date() >= writerUntil))
     }
     private func claim(_ client: String) throws {
         guard UUID(uuidString: client) != nil else { throw RemoteHTTPError(400, "브라우저 연결 ID가 필요합니다.") }

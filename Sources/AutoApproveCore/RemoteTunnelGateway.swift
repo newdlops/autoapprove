@@ -237,10 +237,10 @@ public struct RemoteTunnelStatus: Equatable, Sendable {
                 }
                 var response=try RemoteHTTPResponse.object(["authenticated":false]); response.setCookie=cookie("",age:0); return response
             }
-            if request.method == "GET", ["/tunnel-login.js","/tunnel-login.css","/app.css","/favicon.svg"].contains(request.path) { return try Self.asset(String(request.path.dropFirst())) }
+            if request.method == "GET", ["/tunnel-login.js","/tunnel-login.css","/app.css","/favicon.svg"].contains(request.path) { return try await Self.asset(String(request.path.dropFirst())) }
             if session == nil || request.path == "/auth" {
                 if request.method == "GET", ["/","/auth","/index.html"].contains(request.path) {
-                    var response=try Self.asset("tunnel-login.html")
+                    var response=try await Self.asset("tunnel-login.html")
                     if pinEnabled,let html=String(data:response.body,encoding:.utf8) {response.body=Data(html.replacingOccurrences(of:"<html lang=\"ko\">",with:"<html lang=\"ko\" data-pin=\"true\">").utf8)}
                     return response
                 }
@@ -261,15 +261,8 @@ public struct RemoteTunnelStatus: Equatable, Sendable {
             return response
         } catch { return .error(error) }
     }
-    static func asset(_ name: String) throws -> RemoteHTTPResponse {
-        let type=name.hasSuffix(".html") ? "text/html" : name.hasSuffix(".css") ? "text/css" : name.hasSuffix(".svg") ? "image/svg+xml" : "text/javascript"
-        let file="AutoApprove_AutoApproveCore.bundle/RemoteWeb/"+name
-        let executable=URL(fileURLWithPath:CommandLine.arguments[0]).standardizedFileURL
-        let packaged=[Bundle.main.resourceURL?.appendingPathComponent(file),executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/"+file)]
-        for url in packaged.compactMap({$0}) where FileManager.default.fileExists(atPath:url.path) {
-            return RemoteHTTPResponse(body:try Data(contentsOf:url),contentType:type+"; charset=utf-8")
-        }
-        guard let url=Bundle.module.url(forResource:name,withExtension:nil,subdirectory:"RemoteWeb") else { throw AppError.message("웹 접속 파일을 찾지 못했습니다.") }
-        return RemoteHTTPResponse(body:try Data(contentsOf:url),contentType:type+"; charset=utf-8")
+    static func asset(_ name: String) async throws -> RemoteHTTPResponse {
+        let type = name.hasSuffix(".html") ? "text/html" : name.hasSuffix(".css") ? "text/css" : name.hasSuffix(".svg") ? "image/svg+xml" : "text/javascript"
+        return try await RemoteWebAssets.shared.response(name: name, type: type + "; charset=utf-8")
     }
 }

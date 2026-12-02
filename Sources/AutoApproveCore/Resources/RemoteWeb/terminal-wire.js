@@ -187,11 +187,27 @@
     constructor() { this.decoder=new TextDecoder('utf-8');this.line='';this.data=[];this.size=0;this.event='';this.id='';this.skipLF=false;this.first=true; }
     push(chunk,emit,final=false) {
       const text=this.decoder.decode(chunk,{stream:!final});
-      for(const character of text) {
-        if(this.first) { this.first=false;if(character==='\uFEFF')continue; }
-        if(this.skipLF) { this.skipLF=false;if(character==='\n')continue; }
-        if(character==='\r'||character==='\n') {
-          const line=this.line;this.line='';this.skipLF=character==='\r';
+      let offset = 0;
+      if (this.first && text.length) {
+        this.first = false;
+        if (text[0] === '\uFEFF') offset++;
+      }
+      const breaks = /[\r\n]/g;
+      while (offset < text.length) {
+        if (this.skipLF) {
+          this.skipLF = false;
+          if (text[offset] === '\n') offset++;
+        }
+        breaks.lastIndex = offset;
+        const match = breaks.exec(text);
+        const end = match ? match.index : text.length;
+        if (this.line.length + end - offset > limit) throw new Error('터미널 출력 줄이 너무 큽니다.');
+        this.line += text.slice(offset, end);
+        if (!match) break;
+        offset = end + 1;
+        this.skipLF = match[0] === '\r';
+        const line = this.line;
+        this.line = '';
           if(!line) {
             if(this.data.length) { const event={type:this.event||'message',data:this.data.join('\n'),lastEventId:this.id};this.data=[];this.size=0;this.event='';if(emit(event)===false)return; }
             else this.event='';
@@ -201,7 +217,6 @@
             else if(name==='event')this.event=value;
             else if(name==='id'&&!value.includes('\0'))this.id=value;
           }
-        } else { this.line+=character;if(this.line.length>limit)throw new Error('터미널 출력 줄이 너무 큽니다.'); }
       }
     }
     finish() { this.push(new Uint8Array(),()=>{},true); }

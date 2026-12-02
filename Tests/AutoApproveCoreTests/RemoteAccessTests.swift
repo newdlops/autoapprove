@@ -835,8 +835,16 @@ extension ApprovalTests {
         try expect(frame.keys.contains("characters"), "The injected original input service is available independently of Mac permissions")
         let secondViewer = try await engine.remoteTerminal(sessionID: session.id)
         try expectEqual(secondViewer.revision, frame.revision)
+        try expectEqual(secondViewer.sequence, frame.sequence, "An identical observation does not wake remote subscribers")
         let latest = try await engine.remoteTerminal(sessionID: session.id)
         let service = RemoteNetworkService(engine: engine, nodeID: UUID().uuidString, onStatus: { _ in })
+        let legacyID = UUID().uuidString
+        let legacy = [["id": legacyID, "fingerprint": "prior-request", "status": 200,
+            "response": Data("{}".utf8).base64EncodedString()] as JSONObject]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: directory.appendingPathComponent("web-requests.json"))
+        let oldRequest = try RemoteHTTPRequest.parse(Data("GET /api/receipt?request=\(legacyID) HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8))!
+        let oldReceipt = await service.handle(oldRequest)
+        try expectEqual((try JSONSerialization.jsonObject(with: oldReceipt.body) as? JSONObject)?["phase"] as? String, "completed")
         let pauseBody = try JSONSerialization.data(withJSONObject: ["action": "pause", "paused": true, "requestID": UUID().uuidString] as JSONObject)
         let wrongMac = try RemoteHTTPRequest.parse(Data("POST /api/action HTTP/1.1\r\nHost: localhost\r\nX-AutoApprove-Node: \(UUID().uuidString)\r\nContent-Type: application/json\r\nContent-Length: \(pauseBody.count)\r\n\r\n".utf8) + pauseBody)!
         try expectEqual(await service.handle(wrongMac).status, 409)

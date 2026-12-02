@@ -103,7 +103,13 @@ private actor FixtureQueue {
         let payload: JSONObject = ["autoapproveProtocol":1, "requestID":UUID().uuidString, "autoapproveExpiresAt":now.addingTimeInterval(600).timeIntervalSince1970,
             "hook_event_name":"PreToolUse", "session_id":"fixture-claude", "agentPID":51, "agentStarted":claude.started, "tty":"/dev/ttys081", "cwd":"/fixture/mobile-test", "tool_name":"AskUserQuestion", "tool_use_id":"fixture-tool",
             "tool_input":["questions":[["question":"어떤 환경을 확인할까요?", "options":[["label":"개발", "description":"격리된 개발 환경에서 동작을 확인합니다."],["label":"운영", "description":"현재 서비스 상태를 확인합니다."]]], ["question":"어떤 기능을 테스트할까요?", "multiSelect":true, "options":[["label":"휴대폰 질문 폼"],["label":"메시지 입력"],["label":"Mac 전체 화면 공유"]]]]]]
-        _ = try engine.handleClaudeHook(payload)
+        let initialHook = try engine.handleClaudeHook(payload)
+        guard let response = (initialHook["autoapproveBridge"] as? JSONObject)?["response"] as? JSONObject else {
+            throw AppError.message("Missing Claude hook response")
+        }
+        try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("claude-answer.json"))
+        try engine.acknowledgeClaudeHook(payload)
+        var originalQuestionFinished = false
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(["port":String(engine.webStatus.port!), "codex":codex.key, "claude":claude.key]).write(to: directory.appendingPathComponent("ready.json"))
         var historyFailed=false
@@ -115,10 +121,13 @@ private actor FixtureQueue {
                     engine.updateCodexQuestions([CodexQuestionUpdate(sessionID:codex.key,questions:failed ? nil:questions,error:failed ? "합성 질문 기록 연결 오류":nil)])
                 }
             }
-            let result = try engine.handleClaudeHook(payload)
-            if let response = (result["autoapproveBridge"] as? JSONObject)?["response"] as? JSONObject, !response.isEmpty {
-                try JSONSerialization.data(withJSONObject: response, options: .sortedKeys).write(to: directory.appendingPathComponent("claude-answer.json"))
-                try engine.acknowledgeClaudeHook(payload)
+            if !originalQuestionFinished, FileManager.default.fileExists(atPath: directory.appendingPathComponent("claude-terminal-answered").path) {
+                var finished = payload
+                finished["hook_event_name"] = "PostToolUse"
+                finished["requestID"] = UUID().uuidString
+                _ = try engine.handleClaudeHook(finished)
+                originalQuestionFinished = true
+                try Data().write(to: directory.appendingPathComponent("claude-post-tool"))
             }
             try await Task.sleep(nanoseconds: 400_000_000)
         }

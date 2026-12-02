@@ -74,7 +74,7 @@ final class RemoteTerminalWireEncoder {
     }
     private final class ObjectValues { var fields: [(String,Int)] = [] }
     private final class ArrayValues { var elements: [Int] = [] }
-    private enum Atom { case empty, null, bool(Bool), string(String), unsigned(UInt64), negative(UInt64), double(Double), object(ObjectValues), array(ArrayValues), packed(PackedValue) }
+    private enum Atom { case empty, null, bytes(Data), bool(Bool), string(String), unsigned(UInt64), negative(UInt64), double(Double), object(ObjectValues), array(ArrayValues), packed(PackedValue) }
     /// Known value snapshots bypass per-key strings and temporary encoder nodes.
     /// The box keeps the general Atom stride small, including on legacy v2.
     private final class PackedValue {
@@ -271,7 +271,11 @@ final class RemoteTerminalWireEncoder {
                 let text=String(decoding:bytes.dropFirst().dropLast(),as:UTF8.self)
                 guard text.utf8.allSatisfy({$0>=32 && $0<127 && $0 != 34 && $0 != 92}) else { throw RetryFoundation.required }
                 try set(.string(text),at:id,estimated:bytes.count,wire:wireTextBound(bytes.count-2))
-            } else if T.self == Data.self { try string((value as! Data).base64EncodedString(),at:id) }
+            } else if T.self == Data.self {
+                let data = value as! Data
+                let bound = 4 * ((data.count + 2) / 3)
+                try set(.bytes(data), at:id, estimated:bound + 2, wire:wireTextBound(bound))
+            }
             else if T.self == Float.self || T.self == Decimal.self || T.self == URL.self { throw RetryFoundation.required }
             else { return false }
             return true
@@ -285,6 +289,11 @@ final class RemoteTerminalWireEncoder {
             case .string(let value):
                 if rawData,let raw=Data(base64Encoded:value),raw.base64EncodedString()==value { try out.head(9,raw.count);try raw.withUnsafeBytes { try out.append($0) } }
                 else { try out.string(value) }
+            case .bytes(let value):
+                if rawData {
+                    try out.head(9,value.count)
+                    try value.withUnsafeBytes { try out.append($0) }
+                } else { try out.string(value.base64EncodedString()) }
             case .unsigned(let value): try out.number(3,value)
             case .negative(let value): try out.number(4,value)
             case .double(let value):

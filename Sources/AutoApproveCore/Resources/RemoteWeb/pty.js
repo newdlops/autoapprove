@@ -77,13 +77,14 @@ window.AutoApprovePTY = class {
         const update=await this.api('/api/pty/output?'+query,undefined,controller.signal,10000);
         if(controller.signal.aborted||this.disposed||epoch!==this.sourceEpoch)return;
         this.reconnecting=false;this.receive(update,epoch);
-        while(!this.disposed&&(this.writing||this.outputQueue.length))await new Promise(resolve=>setTimeout(resolve,8));
-        if(!update.data.length)await new Promise(resolve=>setTimeout(resolve,25));
+        if (this.writing || this.outputQueue.length) await new Promise(resolve => { this.outputDrained = resolve; });
+        // The output endpoint long-polls until bytes or controls change.
       }
     }catch(error){if(!controller.signal.aborted&&!this.disposed)this.reconnect(error);}
     finally{if(this.pollController===controller)this.pollController=null;this.pollRunning=false;this.resumeOutput();}
   }
   closeStream(preserveControls=false) {
+    this.outputDrained?.(); this.outputDrained = null;
     this.pollController?.abort();this.pollController=null;
     clearTimeout(this.streamWatchdog); this.source?.close(); this.source = null;
     if (!preserveControls) { this.sourceEpoch = (this.sourceEpoch || 0) + 1; this.ready = false; this.term.options.disableStdin = true; }
@@ -178,7 +179,26 @@ window.AutoApprovePTY = class {
     this.writing = true;
     try {
       while (this.outputQueue.length && !this.disposed) {
-        const {update, bytes, epoch} = this.outputQueue.shift();
+        let {update, bytes, epoch} = this.outputQueue.shift();
+        if (!update.reset && update.exitCode == null && this.outputQueue.length) {
+          const chunks = [bytes];
+          let length = bytes.length, end = update.offset;
+          for (const next of this.outputQueue) {
+            if (next.epoch !== epoch || next.update.reset || next.update.exitCode != null ||
+                next.update.canInput !== update.canInput || next.update.offset !== end + next.bytes.length ||
+                length + next.bytes.length > 65536) break;
+            chunks.push(next.bytes);
+            length += next.bytes.length;
+            end = next.update.offset;
+            update = next.update;
+          }
+          if (chunks.length > 1) {
+            this.outputQueue.splice(0, chunks.length - 1);
+            bytes = new Uint8Array(length);
+            let offset = 0;
+            for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+          }
+        }
         if (!update.reset && (this.offset === null || update.offset - this.offset !== bytes.length)) throw new Error('PTY 출력 순서가 바뀌었습니다. 화면을 다시 연결해주세요.');
         if (update.reset) {
           if (update.exitCode != null) {
@@ -204,6 +224,7 @@ window.AutoApprovePTY = class {
     } catch (error) { if (!this.disposed) this.fail(error); }
     finally {
       this.writing = false;
+      this.outputDrained?.(); this.outputDrained = null;
       this.resumeOutput();
     }
   }

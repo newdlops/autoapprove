@@ -47,6 +47,7 @@ public struct TestScreenFrame: Codable, Sendable {
         var task:Capture?
         var expiry: Task<Void, Never>?
     }
+    var onInventoryChange: (() -> Void)?
     private var entries: [String: Entry] = [:]
     private var generation: UInt64 = 0
     private let permission: @MainActor (Bool) -> Bool
@@ -104,12 +105,14 @@ public struct TestScreenFrame: Codable, Sendable {
             do { try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000) } catch { return }
             try? self?.stop(share.id)
         }
+        onInventoryChange?()
         return share
     }
     public func stop(_ id: String, owner: String? = nil) throws {
         guard let entry = entries[id], owner == nil || owner == entry.owner else { throw RemoteHTTPError(404, "공유가 종료되었거나 이 MCP 연결의 공유가 아닙니다.") }
         remoteControl.revoke(shareID:id)
         let removed = entries.removeValue(forKey: id); removed?.task?.task.cancel(); removed?.expiry?.cancel()
+        onInventoryChange?()
     }
     public func stopAll(owner: String? = nil) {
         if owner == nil { generation &+= 1 }

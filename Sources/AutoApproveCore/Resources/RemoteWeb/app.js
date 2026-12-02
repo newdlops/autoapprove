@@ -73,7 +73,7 @@ function restoreTerminalWarm() {
 let nativeSessionKey = '', nativeZoom = 1, nativeZoomLimit = 4, nativeImageValue = null, nativeConnectingKey = '';
 const nativeTerminal = () => !!selectedItem && !selectedItem.view.pty && nativeSessionKey === selectedKey;
 const nativeConnection = () => !!selectedItem && !selectedItem.view.pty && selectedItem.session.terminal !== 'tmux' && (supportsNativeTerminal(selectedItem.node) || !!latestFrame?.nativeDisplay);
-let terminalValue = null, terminalRows = [], terminalAppearanceKey = null;
+let terminalValue = null, terminalRows = [], terminalAppearanceKey = null, lastInputAppearance;
 let terminalFollowScroll = null;
 let lastNetworkUpdate = null;
 let lastNetworkStartedAt = -Infinity;
@@ -602,8 +602,13 @@ function terminalFocus(enabled) {
   updateViewport();
   if (enabled) stopSessionHistory(); else renderHistory();
 }
+let inputSizeFrame;
 function sizeInput() {
-  const input = $('terminal-input'); input.style.height = 'auto'; input.style.height = `${Math.min(96, Math.max(48, input.scrollHeight))}px`;
+  if (inputSizeFrame) return;
+  inputSizeFrame = requestAnimationFrame(() => {
+    inputSizeFrame = null;
+    const input = $('terminal-input'); input.style.height = 'auto'; input.style.height = `${Math.min(96, Math.max(48, input.scrollHeight))}px`;
+  });
 }
 function setFontSize(value) {
   terminalFontSize = Math.min(20, Math.max(12, value));
@@ -625,6 +630,7 @@ function layoutCursor() {
   cursorLayoutFrame = null; cursorLayoutTimer = null;
   positionCursor();
 }
+let cursorMeasureContext, cursorFont, cursorCellWidth;
 function positionCursor() {
   const pre = $('terminal-screen'), caret = $('terminal-cursor'), cursor = latestFrame?.cursor;
   show(caret, false);
@@ -642,8 +648,13 @@ function positionCursor() {
   const terminal = pre.parentElement, bounds = pre.getBoundingClientRect(), container = terminal.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   const style = getComputedStyle(pre), lineHeight = parseFloat(style.lineHeight);
-  const canvas = document.createElement('canvas'), context = canvas.getContext('2d'); context.font = style.font;
-  const cell = context.measureText(' ').width;
+  cursorMeasureContext ??= document.createElement('canvas').getContext('2d');
+  if (cursorFont !== style.font || !cursorCellWidth) {
+    cursorFont = style.font;
+    cursorMeasureContext.font = cursorFont;
+    cursorCellWidth = cursorMeasureContext.measureText(' ').width;
+  }
+  const cell = cursorCellWidth;
   const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
   let node, remaining = cursor.offset, rect;
   while ((node = walker.nextNode())) {
@@ -670,13 +681,13 @@ function positionCursor() {
     const top = pre.scrollTop, left = pre.scrollLeft;
     const minY = bounds.top + parseFloat(style.paddingTop), maxY = bounds.bottom - parseFloat(style.paddingBottom) - lineHeight;
     const minX = bounds.left + parseFloat(style.paddingLeft), maxX = bounds.right - parseFloat(style.paddingRight) - cell;
-    if (y < minY) pre.scrollTop += y - minY;
-    else if (y > maxY) pre.scrollTop += y - maxY;
-    if (x < minX) pre.scrollLeft += x - minX;
-    else if (x > maxX) pre.scrollLeft += x - maxX;
-    x -= pre.scrollLeft - left; y -= pre.scrollTop - top;
-    terminalFollowScroll = {key:selectedKey, top:pre.scrollTop, left:pre.scrollLeft,
-      width:pre.clientWidth, height:pre.clientHeight, contentWidth:pre.scrollWidth, contentHeight:pre.scrollHeight};
+    const width = pre.clientWidth, height = pre.clientHeight, contentWidth = pre.scrollWidth, contentHeight = pre.scrollHeight;
+    const nextTop = Math.max(0, Math.min(contentHeight - height, top + y - Math.max(minY, Math.min(maxY, y))));
+    const nextLeft = Math.max(0, Math.min(contentWidth - width, left + x - Math.max(minX, Math.min(maxX, x))));
+    if (top !== nextTop) pre.scrollTop = nextTop;
+    if (left !== nextLeft) pre.scrollLeft = nextLeft;
+    x -= nextLeft - left; y -= nextTop - top;
+    terminalFollowScroll = {key:selectedKey, top:nextTop, left:nextLeft, width, height, contentWidth, contentHeight};
   }
   const inView = x >= bounds.left && x < bounds.right - 1 && y + lineHeight > bounds.top && y < bounds.bottom;
   caret.style.left = `${x - container.left}px`; caret.style.top = `${y - container.top}px`;
@@ -830,7 +841,7 @@ function terminalState(state, label) {
   $('terminal-live').dataset.state = state; text($('terminal-live'), label);
 }
 function terminalPlaceholder(value) {
-  terminalValue = null; terminalRows = []; terminalAppearanceKey = null; text($('terminal-screen'), value);
+  terminalValue = null; terminalRows = []; terminalAppearanceKey = null; lastInputAppearance = undefined; text($('terminal-screen'), value);
   $('terminal-screen').style.removeProperty('--ansi-fg'); $('terminal-screen').style.removeProperty('--ansi-bg');
   $('terminal-colors').disabled = true; text($('terminal-color-status'), '');
   show($('terminal-cursor'), false);
@@ -903,11 +914,17 @@ function mergeNativeDisplay(display, previous, compact) {
   }
   return {...result, image};
 }
+function canonicalBase64Padding(data) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  if (data.endsWith('==')) return (alphabet.indexOf(data.at(-3)) & 15) === 0;
+  if (data.endsWith('=')) return (alphabet.indexOf(data.at(-2)) & 3) === 0;
+  return true;
+}
 function validateNativeImage(image) {
   const invalid = () => { throw new Error('원본 화면 이미지 정보를 확인하지 못했습니다. 화면을 다시 연결해주세요.'); };
   if (!Number.isInteger(image.width) || image.width < 1 || image.width > 2048 || !Number.isInteger(image.height) || image.height < 1 || image.height > 2048 || image.width * image.height > 4194304 || typeof image.data !== 'string' || !image.data || image.data.length > 1000000 || image.data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) invalid();
   let bytes; try { bytes = atob(image.data); } catch (_) { invalid(); }
-  if (bytes.length > 750000 || btoa(bytes) !== image.data || bytes.charCodeAt(0) !== 0xff || bytes.charCodeAt(1) !== 0xd8 || bytes.charCodeAt(bytes.length - 2) !== 0xff || bytes.charCodeAt(bytes.length - 1) !== 0xd9) invalid();
+  if (bytes.length > 750000 || !canonicalBase64Padding(image.data) || bytes.charCodeAt(0) !== 0xff || bytes.charCodeAt(1) !== 0xd8 || bytes.charCodeAt(bytes.length - 2) !== 0xff || bytes.charCodeAt(bytes.length - 1) !== 0xd9) invalid();
   let offset = 2;
   while (offset + 3 < bytes.length) {
     if (bytes.charCodeAt(offset++) !== 0xff) invalid();
@@ -949,7 +966,9 @@ function terminalRun(value, run) {
   return element;
 }
 function renderTerminal(value, inputAppearance) {
+  if (value === terminalValue && inputAppearance === lastInputAppearance) return false;
   const appearance = terminalAppearance(value, inputAppearance), appearanceKey = JSON.stringify(appearance);
+  lastInputAppearance = inputAppearance;
   colorStatus(appearance);
   if (value === terminalValue && appearanceKey === terminalAppearanceKey) return false;
   const pre = $('terminal-screen'), scrollTop = pre.scrollTop, scrollLeft = pre.scrollLeft;
@@ -969,7 +988,7 @@ function renderTerminal(value, inputAppearance) {
       if (stop > start) parts.push({ ...run, offset: start - offset, length: stop - start });
     }
     offset = end;
-    return { value, parts, signature: value + '\u0000' + JSON.stringify(parts) };
+    return { value, parts, signature: value.length + ':' + value + parts.map(run => [run.offset, run.length, run.fg, run.bg, +!!run.bold, +!!run.dim, +!!run.italic, +!!run.underline, +!!run.strike, +!!run.inverse, +!!run.hidden].join(',')).join(';') };
   });
   let start = 0, oldEnd = terminalRows.length, newEnd = next.length;
   while (start < oldEnd && start < newEnd && terminalRows[start].signature === next[start].signature) start++;
@@ -1733,7 +1752,7 @@ function updateTerminalRecovery() {
 }
 function updateControls() {
   updateAllAutomationResetControls();
-  updateInteractionControls();
+  if ($('interaction-dialog').open) updateInteractionControls();
   updateTerminalRecovery();
   if (!selectedItem) return;
   renderOSPermissions(selectedItem);
@@ -2069,7 +2088,10 @@ function ensureTerminalStream() {
   terminalStream = stream;
   if (!latestFrame) { terminalState('pending', '연결 중…'); updateControls(); }
   if (terminalNetworkOffline) pauseTerminalNetwork(stream);
-  else { openTerminalStream(stream); void readTerminalFallback(stream); }
+  else {
+    openTerminalStream(stream);
+    stream.pollTimer = setTimeout(() => void readTerminalFallback(stream), 400);
+  }
 }
 function openTerminalStream(stream) {
   if (!terminalStreamCurrent(stream)) return;
@@ -2609,6 +2631,7 @@ function openInteraction() {
   if (selectedItem) { renderQuestions(); $('message-input').value=messageDrafts.get(selectedKey) || ''; }
   else { show($('questions-section'),false); $('message-input').value=''; }
   renderInteractions(); if (!$('interaction-dialog').open) $('interaction-dialog').showModal();
+  updateInteractionControls();
   void refreshCodexQueue(); void checkPendingMessages();
   if (!$('questions-section').hidden || $('web-question-forms').childElementCount) $('close-interaction').focus();
 }

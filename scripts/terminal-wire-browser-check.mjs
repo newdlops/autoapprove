@@ -24,8 +24,8 @@ const mime=version=>version?'application/vnd.autoapprove.terminal-v'+version:'te
 const keep=(res,body)=>{res.write(body);const timer=setInterval(()=>{if(!res.destroyed)res.write(body);},500);timers.add(timer);res.once('close',()=>{clearInterval(timer);timers.delete(timer);});};
 const server=createServer(async(req,res)=>{
  try{
-  const url=new URL(req.url,'http://fixture'),json=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
-  if(url.pathname==='/api/network')return json(200,{terminalWireVersion:3,updatedAt:new Date().toISOString(),nodes:[{id:'mac',name:'합성 Mac',local:true,online:true,state:{terminalWireVersion:3,release:{version:'0.2.180',build:207,api:1},snapshot:{paused:false,events:[]},sessions:[view]}}]});
+  const url=new URL(req.url,'http://fixture'),json=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json','X-AutoApprove-Node':'mac'});res.end(JSON.stringify(value));};
+  if(url.pathname==='/api/network')return json(200,{gatewayID:'mac',terminalWireVersion:3,updatedAt:new Date().toISOString(),nodes:[{id:'mac',name:'합성 Mac',local:true,online:true,state:{terminalWireVersion:3,release:{version:'0.2.180',build:207,api:1},snapshot:{paused:false,events:[]},sessions:[view]}}]});
   if(url.pathname==='/api/terminal')return json(503,{error:'Synthetic fallback read unavailable'});
   if(url.pathname==='/api/terminal/stream'){
    const version=Number(url.searchParams.get('wire'))||0;originals.push(version);
@@ -53,7 +53,7 @@ const server=createServer(async(req,res)=>{
   if(url.pathname.startsWith('/api/pty'))return json(409,{error:'No synthetic source creation allowed'});
   if(url.pathname.startsWith('/api/'))return json(200,{});
   const file=url.pathname==='/'?'index.html':url.pathname.slice(1);
-  if(!/^(index\.html|app\.(js|css)|terminal-wire\.js|pty\.js|favicon\.svg|vendor\/xterm(-fit)?\.(js|css))$/.test(file))return json(404,{});
+  if(!/^(index\.html|app\.(js|css)|terminal-wire\.js|input-channel\.js|diagnostics\.css|pty\.js|favicon\.svg|vendor\/xterm(-fit)?\.(js|css))$/.test(file))return json(404,{});
   res.writeHead(200,{'Content-Type':file.endsWith('.html')?'text/html':file.endsWith('.css')?'text/css':'text/javascript'});res.end(await readFile(path.resolve('Sources/AutoApproveCore/Resources/RemoteWeb',file)));
  }catch(error){errors.push(String(error));res.destroy();}
 });

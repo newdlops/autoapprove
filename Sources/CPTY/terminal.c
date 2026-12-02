@@ -32,13 +32,34 @@ static void pending_byte(APVT *vt, unsigned char c) {
     }
     vt->pending[vt->pending_length++]=c;
 }
+// Return zero where the decoder must preserve pending bytes across feeds.
+static size_t complete_utf8(const unsigned char *data, size_t available) {
+    unsigned char first = data[0];
+    if (first < 0x80) return first != 0x1b;
+    if (first < 0xc2 || first > 0xf4) return 0;
+    size_t count = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+    if (count > available) return 0;
+    for (size_t i = 1; i < count; ++i)
+        if ((data[i] & 0xc0) != 0x80) return 0;
+    if ((first == 0xe0 && data[1] < 0xa0) || (first == 0xed && data[1] >= 0xa0) ||
+        (first == 0xf0 && data[1] < 0x90) || (first == 0xf4 && data[1] >= 0x90)) return 0;
+    return count;
+}
 void ap_vt_feed(APVT *vt, const char *data, size_t length) {
     size_t pos=0;
     while(pos<length){
         unsigned char c=data[pos];
-        if(!vt->pending_length&&!vt->pending_overflow&&c!=0x1b&&c<0x80){
-            size_t start=pos++;while(pos<length&&(unsigned char)data[pos]<0x80&&data[pos]!=0x1b)pos++;
-            vterm_input_write(vt->term,data+start,pos-start);continue;
+        if (!vt->pending_length && !vt->pending_overflow) {
+            size_t start = pos;
+            while (pos < length) {
+                size_t count = complete_utf8((const unsigned char *)data + pos, length - pos);
+                if (!count) break;
+                pos += count;
+            }
+            if (pos > start) {
+                vterm_input_write(vt->term, data + start, pos - start);
+                continue;
+            }
         }
         if(c==0x1b&&vt->term->parser.state<OSC_COMMAND){vt->pending_length=0;vt->pending_overflow=0;}
         // C0 effects are already represented in the saved cursor/cells. Retain
@@ -53,7 +74,7 @@ void ap_vt_resize(APVT *vt, int rows, int columns) { vt->rows = rows; vt->column
 size_t ap_vt_response(APVT *vt, char *buffer, size_t length) { return vterm_output_read(vt->term, buffer, length); }
 char *ap_vt_text(APVT *vt) {
     size_t capacity = (size_t)vt->rows * vt->columns * 32 + vt->rows + 1;
-    char *text = calloc(capacity, 1); if (!text) return NULL;
+    char *text = malloc(capacity); if (!text) return NULL;
     size_t length=0;VTermState *state=vterm_obtain_state(vt->term);
     for(int row=0;row<vt->rows;row++){
         if(row&&!vterm_state_get_lineinfo(state,row)->continuation)text[length++]='\n';
@@ -98,20 +119,47 @@ void ap_vt_cursor(APVT *vt, APVTCursorInfo *info) {
 }
 // Reconnection restores current cells and modes, never historical terminal queries.
 // libvterm alone answers queries to the PTY; browser renderers must not answer twice.
-static size_t cell_style(char *out,size_t capacity,const VTermScreenCell *cell) {
-    size_t n=snprintf(out,capacity,"\033[0%s%s%s%s%s%sm",cell->attrs.bold?";1":"",cell->attrs.italic?";3":"",cell->attrs.underline==VTERM_UNDERLINE_DOUBLE?";21":cell->attrs.underline==VTERM_UNDERLINE_CURLY?";4:3":cell->attrs.underline?";4":"",cell->attrs.blink?";5":"",cell->attrs.reverse?";7":"",cell->attrs.strike?";9":"");
-    for(int bg=0;bg<2;bg++){
-        VTermColor color=bg?cell->bg:cell->fg;
-        if(bg?VTERM_COLOR_IS_DEFAULT_BG(&color):VTERM_COLOR_IS_DEFAULT_FG(&color))continue;
-        if(VTERM_COLOR_IS_INDEXED(&color))n+=snprintf(out+n,capacity-n,"\033[%d;5;%dm",bg?48:38,color.indexed.idx);
-        else n+=snprintf(out+n,capacity-n,"\033[%d;2;%d;%d;%dm",bg?48:38,color.rgb.red,color.rgb.green,color.rgb.blue);
+static char *append_component(char *p, unsigned value) {
+    *p++ = ';';
+    if (value >= 100) *p++ = (char)('0' + value / 100);
+    if (value >= 10) *p++ = (char)('0' + value / 10 % 10);
+    *p++ = (char)('0' + value % 10);
+    return p;
+}
+
+static size_t cell_style(char *out, size_t capacity, const VTermScreenCell *cell) {
+    // At most 25 attribute bytes and two 19-byte true-color sequences.
+    if (capacity < 64) return 0;
+    char *p = out;
+    memcpy(p, "\033[0", 3); p += 3;
+    if (cell->attrs.bold) p = append_component(p, 1);
+    if (cell->attrs.italic) p = append_component(p, 3);
+    if (cell->attrs.underline == VTERM_UNDERLINE_CURLY) { memcpy(p, ";4:3", 4); p += 4; }
+    else if (cell->attrs.underline) p = append_component(p, cell->attrs.underline == VTERM_UNDERLINE_DOUBLE ? 21 : 4);
+    if (cell->attrs.blink) p = append_component(p, 5);
+    if (cell->attrs.reverse) p = append_component(p, 7);
+    if (cell->attrs.strike) p = append_component(p, 9);
+    *p++ = 'm';
+    for (int background = 0; background < 2; ++background) {
+        VTermColor color = background ? cell->bg : cell->fg;
+        if (background ? VTERM_COLOR_IS_DEFAULT_BG(&color) : VTERM_COLOR_IS_DEFAULT_FG(&color)) continue;
+        memcpy(p, background ? "\033[48" : "\033[38", 4); p += 4;
+        if (VTERM_COLOR_IS_INDEXED(&color)) {
+            p = append_component(p, 5); p = append_component(p, color.indexed.idx);
+        } else {
+            p = append_component(p, 2);
+            p = append_component(p, color.rgb.red);
+            p = append_component(p, color.rgb.green);
+            p = append_component(p, color.rgb.blue);
+        }
+        *p++ = 'm';
     }
-    return n;
+    return (size_t)(p - out);
 }
 char *ap_vt_snapshot(APVT *vt, size_t *length) {
     if(vt->pending_overflow)return NULL;
     size_t capacity = (size_t)vt->rows * vt->columns * 128 + vt->pending_length + 8192;
-    char *out = calloc(capacity, 1); if (!out) return NULL;
+    char *out = malloc(capacity); if (!out) return NULL;
     VTermState *state = vterm_obtain_state(vt->term);
     size_t n = snprintf(out, capacity, "\033c\033[?%dh\033[?25l\033[?7h\033[0m\033[2J", state->mode.alt_screen ? 1049 : 7);
     for (int row = 0; row < vt->rows; row++) {
@@ -141,6 +189,6 @@ char *ap_vt_snapshot(APVT *vt, size_t *length) {
     n+=snprintf(out+n,capacity-n,"\033[4%c\033[20%c\033[?1%c\033[?2004%c\033[?1004%c\033[?25%c\033[%d q\033%c",state->mode.insert?'h':'l',state->mode.newline?'h':'l',state->mode.cursor?'h':'l',state->mode.bracketpaste?'h':'l',state->mode.report_focus?'h':'l',state->mode.cursor_visible?'h':'l',state->mode.cursor_shape==2?(state->mode.cursor_blink?3:4):state->mode.cursor_shape==3?(state->mode.cursor_blink?5:6):(state->mode.cursor_blink?1:2),state->mode.keypad?'=':'>');
     long pen[64];int count=vterm_state_getpen(state,pen,64);
     n+=snprintf(out+n,capacity-n,"\033[0");for(int i=0;i<count;i++)n+=snprintf(out+n,capacity-n,"%c%ld",i&&CSI_ARG_HAS_MORE(pen[i-1])?':':';',CSI_ARG(pen[i]));out[n++]='m';
-    memcpy(out+n,vt->pending,vt->pending_length);n+=vt->pending_length;
+    if (vt->pending_length) memcpy(out+n,vt->pending,vt->pending_length);n+=vt->pending_length;
     out[n]=0;*length=n;return out;
 }

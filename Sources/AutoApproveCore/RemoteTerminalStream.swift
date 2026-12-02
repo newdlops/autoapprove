@@ -74,6 +74,7 @@ struct RemoteTerminalControls: Equatable {
     private let eventEncoder: JSONEncoder
     private let wireEncoder: RemoteTerminalWireEncoder?
     private let waitForChange: (@Sendable (TimeInterval) async -> Void)?
+    private let pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFrame)?
     private let responsive: @MainActor @Sendable () -> Bool
     private var initial: RemoteTerminalFrame?
     private var previous: RemoteTerminalFrame?
@@ -93,6 +94,7 @@ struct RemoteTerminalControls: Equatable {
     init(initial: RemoteTerminalFrame, emitInitial: Bool = true, delta: Bool = false, copy: Bool = false,
          resume: RemoteTerminalFrame? = nil, compact: Bool = false, paced: Bool = false, binary: Bool = false, wireVersion: Int = 2,
          onCancel: (@MainActor () -> Void)? = nil, waitForChange: (@Sendable (TimeInterval) async -> Void)? = nil,
+         pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFrame)? = nil,
          responsive: @escaping @MainActor @Sendable () -> Bool = { true }, read: @escaping @MainActor @Sendable () async throws -> RemoteTerminalFrame) throws {
         // A resume basis affects only output encoding. The initial frame above
         // has already passed fresh original/permission checks.
@@ -109,6 +111,7 @@ struct RemoteTerminalControls: Equatable {
             revision = initial.revision; controls = RemoteTerminalControls(initial); emittedAt = Date(); previous = delta ? initial : nil
         }
         self.waitForChange = waitForChange
+        self.pacedRead = pacedRead
         self.responsive = responsive
     }
     deinit { task?.cancel() }
@@ -128,7 +131,9 @@ struct RemoteTerminalControls: Equatable {
                 while !self.cancelled, !Task.isCancelled {
                     let frame: RemoteTerminalFrame
                     if let initial = self.initial { self.initial = nil; frame = initial }
-                    else { frame = try await RemoteTerminalReadRecovery.read(self.read) }
+                    else if let pacedRead = self.pacedRead {
+                        frame = try await pacedRead(max(0.01, 2 - Date().timeIntervalSince(self.emittedAt)))
+                    } else { frame = try await RemoteTerminalReadRecovery.read(self.read) }
                     guard !self.cancelled, !Task.isCancelled else { self.finish(.success(nil)); return }
                     let controls = RemoteTerminalControls(frame)
                     self.unchanged = frame.revision == self.revision && controls == self.controls ? self.unchanged + 1 : 0

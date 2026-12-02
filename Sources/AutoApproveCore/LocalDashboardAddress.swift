@@ -143,10 +143,16 @@ public enum LocalDashboardAddress {
         }
         return .missing
     }
+    private static let statusLock = NSLock()
+    private static var cachedStatus: (RemoteFileStamp, Status)?
     public static func status() -> Status {
-        // The live path is fixed. Keep every open/read/stat fresh without
-        // reconstructing and decoding a URL for the same literal path.
-        readStatus(descriptor:Darwin.open(hostsPath,O_RDONLY | O_CLOEXEC | O_NONBLOCK)).status
+        guard let stamp = RemoteFileStamp(hostsPath) else { return .unavailable }
+        if let hit = statusLock.withLock({ cachedStatus }), hit.0 == stamp { return hit.1 }
+        let result = readStatus(descriptor: Darwin.open(hostsPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK)).status
+        if result != .unavailable, RemoteFileStamp(hostsPath) == stamp {
+            statusLock.withLock { cachedStatus = (stamp, result) }
+        }
+        return result
     }
     /// Counts only bytes read by this invocation; no contents or result survive
     /// it. The file argument also supports isolated library diagnostics.

@@ -806,6 +806,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         self.workersServices=workersServices;self.relayServices=relayServices
         self.launchLoopbackOnly = webLoopbackOnly
         self.testScreens = testScreenSharing ?? TestScreenSharing()
+        let inventorySignal = remoteInventoryChanges
+        self.testScreens.onInventoryChange = { inventorySignal.notify() }
+        webQuestions.onInventoryChange = { inventorySignal.notify() }
         self.managedPTY = managedPTY
         self.powerControl = powerControl
         mouseActivity = MouseActivity(control: mouseActivityControl)
@@ -2463,7 +2466,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if automationBlocked { keys = [] }
         else if orcaMode { keys = orcaBinding != nil ? remoteKeys(current) : [] }
         else if nativeOnly { keys = nativeBinding?.selected == true ? ["characters", "enter", "escape", "interrupt", "up", "down", "left", "right", "backspace", "delete", "home", "end", "tab"] : [] }
-        remoteFrameSequence += 1
         var frame = RemoteTerminalFrame(sessionID: sessionID, screen: screen, revision: token,
             observedAt: observedAt, keys: keys, inputReason: sourceReason ?? remoteInputReason(current), appearance: visibleAppearance,
             cursor: visibleCursor, streamID: relaySupported ? remoteStreams[sessionID]?.token : nil, nativeDisplay: nativeDisplay, outputReason: outputReason, sequence: remoteFrameSequence)
@@ -2479,6 +2481,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if var question = frame.question {
             question.reply = savedReply("terminalChoice:\(sessionID):\(question.id)")
             frame.question = question
+        }
+        if let previous, previous.frame.revision == frame.revision,
+           RemoteTerminalControls(previous.frame) == RemoteTerminalControls(frame) {
+            frame.sequence = previous.frame.sequence
+        } else {
+            remoteFrameSequence += 1
+            frame.sequence = remoteFrameSequence
         }
         remoteFrames[sessionID] = (frame, raw, generation, usesRawPresentation, orcaBinding, nativeOnly ? nativeBinding : nil, current.agent)
         frameSucceeded = true

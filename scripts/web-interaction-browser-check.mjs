@@ -32,7 +32,8 @@ try {
   };
   const tool=async(name,args={})=>{const result=await rpc('tools/call',{name,arguments:args});assert.equal(result.isError,false,JSON.stringify(result));return result.structuredContent;};
   assert.equal((await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'isolated-browser-check',version:'1'}})).protocolVersion,'2025-11-25');
-  mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');assert.equal((await rpc('tools/list')).tools.length,5);
+  mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');const availableTools = new Set((await rpc('tools/list')).tools.map(tool => tool.name));
+  for (const required of ['ask_user','get_user_answers','start_screen_share','stop_screen_share']) assert.ok(availableTools.has(required), required);
   const questions=[{id:'platform',question:'어떤 화면에서 확인할까요?',options:[{label:'휴대폰 세로 화면',description:'한 손으로 긴 질문을 읽고 선택지를 고릅니다.'},{label:'데스크톱'}]},
     {id:'checks',question:'여러 질문을 동시에 확인할 때 어떤 기능을 함께 점검할까요?',multiSelect:true,options:[{label:'한글과 이모지 🧪'},{label:'긴 선택지와 추가 설명을 입력해도 작성한 내용이 자동 갱신으로 사라지지 않는지 확인'}]}];
   const ask=await tool('ask_user',{title:'합성 MCP 질문',questions});const requestID=ask.request.id;
@@ -83,14 +84,15 @@ try {
   assert.equal(replyAfterBegin,true);assert.equal((await optionalFile('messages.txt')).split('> 합성 모바일 테스트를 진행할까요?').length-1,1);
   await page.unroute('**/api/action**');checks.push('Immediate Send during a delayed editing acknowledgement delivers the selected Codex answer exactly once');
   const nodeID=await page.evaluate(()=>selectedItem.node.id);
-  await page.route('**/api/network',async route=>{
-    const requestHeaders={...route.request().headers()};delete requestHeaders['if-none-match'];
+  await page.route('**/api/network*',async route=>{
+    const requestHeaders={...route.request().headers()};delete requestHeaders['if-none-match'];delete requestHeaders.prefer;
     const response=await route.fetch({headers:requestHeaders}),dashboard=await response.json();
     dashboard.nodes=dashboard.nodes.map(node=>node.id===nodeID?{id:node.id,name:node.name,local:node.local,online:false,error:'synthetic inventory timeout'}:node);
     const headers={...response.headers()};delete headers.etag;delete headers['content-encoding'];delete headers['content-length'];
     await route.fulfill({response,json:dashboard,headers});
   });
-  await page.waitForFunction(()=>currentNode()?.online===false&&!loadingNetwork);
+  await page.evaluate(() => refreshNetwork(false, true));
+  await page.waitForFunction(()=>currentNode()?.online===false);
   const failedQuestion=page.locator('#questions form').filter({hasText:'한글·이모지·긴 선택지의 줄바꿈'});
   await failedQuestion.getByRole('radio',{name:'질문을 먼저 확인',exact:true}).check();await failedQuestion.locator('textarea').fill('선택한 답변과 추가 설명을 보관합니다.');
   await writeFile(path.join(directory,'reply-failure'),'');
@@ -99,7 +101,7 @@ try {
   const inlineError=failedQuestion.locator('[data-delivery-error]');await inlineError.waitFor({state:'visible'});assert.match(await inlineError.textContent(),/합성 응답 경로 오류/);
   await inlineError.scrollIntoViewIfNeeded();await capture('mobile-question-error');
   assert.equal(await failedQuestion.locator('textarea').inputValue(),'선택한 답변과 추가 설명을 보관합니다.');assert.equal(await failedQuestion.getByRole('radio',{name:'질문을 먼저 확인',exact:true}).isChecked(),true);
-  await page.unroute('**/api/network');await page.waitForFunction(()=>currentNode()?.online===true&&selectedItem.session.queuedQuestions.some(item=>item.reply?.phase==='failed'));
+  await page.unroute('**/api/network*');await page.evaluate(() => refreshNetwork(false, true));await page.waitForFunction(()=>currentNode()?.online===true&&selectedItem.session.queuedQuestions.some(item=>item.reply?.phase==='failed'));
   await rm(path.join(directory,'reply-failure'));await failedQuestion.getByRole('button',{name:'답변 보내기'}).click();await page.waitForFunction(()=>selectedItem.session.queuedQuestions.every(item=>item.reply?.phase==='queued'));
   checks.push('Verified original-stream question remains sendable during inventory timeout; production preflight error is inline, preserves selections/text and permits an explicit retry only after a fresh authoritative failed status');
   await writeFile(path.join(directory,'queue-unbound'),'');await page.locator('#refresh-queue').click();await page.locator('#queue-error').waitFor({state:'visible'});
@@ -141,10 +143,18 @@ try {
   assert.equal(await optionalFile('inputs.txt'),'');checks.push('Explicitly chosen Codex conversation receives one test instruction through its validated queue without terminal key injection');
   await page.locator('#close-interaction').click();await page.locator('#back').click();await page.locator('#session-list button').filter({hasText:'Claude Code'}).click();await page.locator('#terminal-questions').click();
   assert.equal(await page.locator('#message-status').textContent(),'','Messages must not show another session\'s delivery status');
-  const claudeForm=page.locator('#questions form[data-structured=true]');await claudeForm.getByRole('radio',{name:/개발/}).check();await claudeForm.getByRole('checkbox',{name:'휴대폰 질문 폼'}).check();await claudeForm.getByRole('checkbox',{name:'Mac 전체 화면 공유'}).check();await claudeForm.locator('textarea').nth(1).fill('휴대폰으로 확인');await capture('mobile-claude-multiple');await claudeForm.getByRole('button',{name:'답변 보내기'}).click();
-  let claudeAnswer;for(let i=0;i<100&&!claudeAnswer;i++){try{claudeAnswer=JSON.parse(await optionalFile('claude-answer.json'));}catch{}if(!claudeAnswer)await new Promise(resolve=>setTimeout(resolve,40));}
-  assert.deepEqual(claudeAnswer.hookSpecificOutput.updatedInput.answers,{'어떤 환경을 확인할까요?':'개발','어떤 기능을 테스트할까요?':'휴대폰 질문 폼, Mac 전체 화면 공유\n휴대폰으로 확인'});
-  assert.equal(await optionalFile('inputs.txt'),'','Structured answers must inject zero terminal keys');checks.push('Claude multi-question answers preserve original hook fields and inject no arrow/text keys');
+  assert.deepEqual(JSON.parse(await optionalFile('claude-answer.json')), {});
+  assert.equal(await page.locator('#questions form[data-structured=true]').count(), 0);
+  assert.equal(await optionalFile('inputs.txt'), '');
+  await writeFile(path.join(directory, 'claude-terminal-answered'), '');
+  for (let attempt = 0; ; attempt++) {
+    try { await readFile(path.join(directory, 'claude-post-tool')); break; }
+    catch (error) {
+      if (error.code !== 'ENOENT' || attempt >= 100) throw error;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+  checks.push('Paused manual Claude questions return to the original terminal without web inputs or duplicate answer forms');
   await page.locator('#refresh').evaluate(button=>button.click());await page.waitForFunction(()=>!$('questions').textContent.includes('어떤 기능을 테스트할까요?'));
   await page.locator('#message-input').fill('같은 Claude 터미널로 새 메시지');await page.waitForFunction(()=>!$('send-message').disabled);await page.locator('#send-message').click();await page.waitForFunction(()=>$('message-status').textContent.includes('전달했습니다'));
   assert.match(await optionalFile('inputs.txt'),/^submit:같은 Claude 터미널로 새 메시지\n$/);checks.push('Claude new message uses the existing original terminal input after its question is answered');

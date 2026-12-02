@@ -6,7 +6,7 @@ import Foundation
     struct Key: Hashable { let session: String; let window: Bool }
     private struct HistoryFrame {
         let frame: RemoteTerminalFrame
-        let at: TimeInterval
+        var at: TimeInterval
         let cost: Int
     }
     private var feeds: [Key: RemoteTerminalFeed] = [:]
@@ -56,6 +56,10 @@ import Foundation
     private func remember(_ frame: RemoteTerminalFrame, key: Key) {
         guard !key.window, frame.nativeDisplay == nil, let stream = frame.streamID, !stream.isEmpty else { return }
         prune()
+        if let last = history[key]?.indices.last, history[key]?[last].frame.sequence == frame.sequence {
+            history[key]?[last].at = RemoteTerminalPerformance.now
+            return
+        }
         var entries = history[key] ?? []
         if entries.contains(where: { $0.frame.streamID != stream }) {
             historyBytes -= entries.reduce(0) { $0 + $1.cost }
@@ -142,9 +146,13 @@ import Foundation
 @MainActor private final class RemoteTerminalFeed {
     private struct Subscriber {
         var sequence = -1
+        var lastObservation: UInt64 = 0
+        var heartbeatDue = false
+        var timeout: Task<Void, Never>?
         var waiter: CheckedContinuation<RemoteTerminalFrame, Error>?
     }
     private var subscribers: [UUID: Subscriber] = [:]
+    private var observed: UInt64 = 0
     private var latest: RemoteTerminalFrame?
     private var initialTask: (id: UUID, task: Task<RemoteTerminalFrame, Error>)?
     private var task: Task<Void, Never>?
@@ -185,6 +193,7 @@ import Foundation
             guard subscribers[id] != nil, failure == nil else { throw failure ?? CancellationError() }
             publish(frame)
             subscribers[id]?.sequence = frame.sequence ?? -1
+            subscribers[id]?.lastObservation = observed
             if task == nil { try start() }
             return RemoteTerminalSubscription(feed:self,id:id,initial:frame)
         } catch { remove(id); throw error }
@@ -224,27 +233,51 @@ import Foundation
     }
     private func publish(_ frame: RemoteTerminalFrame) {
         guard !subscribers.isEmpty, (frame.sequence ?? 0) >= (latest?.sequence ?? 0) else { return }
+        observed &+= 1
         latest = frame; record?(frame)
         for id in Array(subscribers.keys) {
             guard let subscriber = subscribers[id], let waiter = subscriber.waiter,
-                  (frame.sequence ?? 0) > subscriber.sequence else { continue }
+                  (frame.sequence ?? 0) > subscriber.sequence || subscriber.heartbeatDue else { continue }
+            subscribers[id]?.timeout?.cancel()
+            subscribers[id]?.timeout = nil
+            subscribers[id]?.heartbeatDue = false
+            subscribers[id]?.lastObservation = observed
             subscribers[id]?.waiter = nil; subscribers[id]?.sequence = frame.sequence ?? 0
             waiter.resume(returning:frame)
         }
     }
-    fileprivate func next(_ id: UUID) async throws -> RemoteTerminalFrame {
+    fileprivate func next(_ id: UUID, timeout: TimeInterval?) async throws -> RemoteTerminalFrame {
         try await withTaskCancellationHandler(operation:{
             try Task.checkCancellation()
             guard let subscriber = subscribers[id] else { throw CancellationError() }
             if let failure { throw failure }
             guard subscriber.waiter == nil else { throw RemoteHTTPError(500,"중복된 터미널 감시 요청입니다.") }
             if let latest, (latest.sequence ?? 0) > subscriber.sequence {
+                subscribers[id]?.lastObservation = observed
                 subscribers[id]?.sequence = latest.sequence ?? 0; return latest
             }
-            return try await withCheckedThrowingContinuation { subscribers[id]?.waiter = $0 }
+            return try await withCheckedThrowingContinuation { continuation in
+                subscribers[id]?.waiter = continuation
+                if let timeout {
+                    subscribers[id]?.timeout = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(max(0.01, timeout))) } catch { return }
+                        guard let self, let subscriber = self.subscribers[id], let waiter = subscriber.waiter else { return }
+                        self.subscribers[id]?.timeout = nil
+                        // A heartbeat requires a successful observation since the last delivery.
+                        guard self.observed != subscriber.lastObservation, let latest = self.latest else {
+                            self.subscribers[id]?.heartbeatDue = true
+                            return
+                        }
+                        self.subscribers[id]?.lastObservation = self.observed
+                        self.subscribers[id]?.waiter = nil
+                        waiter.resume(returning: latest)
+                    }
+                }
+            }
         },onCancel:{ Task { @MainActor [weak self] in self?.remove(id) } })
     }
     fileprivate func remove(_ id: UUID) {
+        subscribers[id]?.timeout?.cancel()
         subscribers.removeValue(forKey:id)?.waiter?.resume(throwing:CancellationError())
         if subscribers.isEmpty {
             task?.cancel(); task = nil; initialTask?.task.cancel(); initialTask = nil
@@ -263,7 +296,7 @@ import Foundation
     private let id: UUID
     let initial: RemoteTerminalFrame
     fileprivate init(feed: RemoteTerminalFeed, id: UUID, initial: RemoteTerminalFrame) { self.feed = feed; self.id = id; self.initial = initial }
-    func next() async throws -> RemoteTerminalFrame { try await feed.next(id) }
+    func next(timeout: TimeInterval? = nil) async throws -> RemoteTerminalFrame { try await feed.next(id, timeout: timeout) }
     func cancel() { feed.remove(id) }
     deinit {
         let feed = feed, id = id

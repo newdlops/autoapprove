@@ -18,10 +18,19 @@ public enum OriginalTerminalScreen {
             flags = info.flags; foreground = info.foreground_default == 0 ? info.foreground : nil
             background = info.background_default == 0 ? info.background : nil
         }
+        private static let digits = Array("0123456789abcdef".utf8)
+        static func hex(_ color: UInt32) -> String {
+            var bytes: [UInt8] = [35]
+            bytes.reserveCapacity(7)
+            for shift in stride(from: 20, through: 0, by: -4) {
+                bytes.append(digits[Int((color >> shift) & 15)])
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
         var plain: Bool { flags == 0 && foreground == nil && background == nil }
         func run(offset: Int, length: Int) -> TerminalAppearance.Run {
             TerminalAppearance.Run(offset: offset, length: length,
-                fg: foreground.map { String(format: "#%06x", $0) }, bg: background.map { String(format: "#%06x", $0) },
+                fg: foreground.map(Self.hex), bg: background.map(Self.hex),
                 bold: flags & 1 != 0 ? true : nil, italic: flags & 2 != 0 ? true : nil,
                 underline: flags & 4 != 0 ? true : nil, strike: flags & 32 != 0 ? true : nil,
                 inverse: flags & 8 != 0 ? true : nil, hidden: flags & 16 != 0 ? true : nil)

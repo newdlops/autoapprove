@@ -74,7 +74,7 @@ final class RemotePTYBodyStream: RemoteHTTPBodyStream, @unchecked Sendable {
         let wire = binary ? RemoteTerminalWireEncoder(jsonEncoder:encoder,version:wireVersion) : nil
         wireEncoder = wire
         _ = try RemoteServerEvent.output(initial,wire:wire) // Validate before stream headers.
-        initialOutput = emitInitial || !initial.data.isEmpty || initial.exitCode != nil ? initial : nil
+        initialOutput = emitInitial || initial.hasOutput || initial.exitCode != nil ? initial : nil
         controls = Controls(initial); ended = initial.exitCode != nil
         observer = terminal.observeOutput { [weak self] in self?.wake() }
     }
@@ -134,7 +134,7 @@ final class RemotePTYBodyStream: RemoteHTTPBodyStream, @unchecked Sendable {
         do {
             let update = try terminal.read(after: offset, client: client)
             let nextControls = Controls(update)
-            guard !update.data.isEmpty || update.reset || controls != nextControls else { return }
+            guard update.hasOutput || update.reset || controls != nextControls else { return }
             offset = update.offset; controls = nextControls; ended = update.exitCode != nil
             finish(.success(update))
         } catch { finish(.failure(error)) }

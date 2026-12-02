@@ -162,6 +162,8 @@ public struct RemoteHTTPResponse: Sendable {
     public var waitApplied = false
     /// Only the separate authenticated tunnel gateway assigns this header.
     public var setCookie: String?
+    var cachedGzip: Data?
+    var skipCompression = false
     var contentEncoding: String?
     private var variesEncoding = false
     var stream: RemoteHTTPBodyStream?
@@ -206,6 +208,13 @@ public struct RemoteHTTPResponse: Sendable {
               ["application/json","application/javascript","text/javascript","text/html","text/css","image/svg+xml"].contains(type),
               entityTag == nil || entityTag!.hasPrefix("W/") else { return self }
         var response = self; response.variesEncoding = true
+        if skipCompression {
+            if acceptsGzip, let cachedGzip {
+                response.body = cachedGzip
+                response.contentEncoding = "gzip"
+            }
+            return response
+        }
         if acceptsGzip, let encoder = try? RemoteGzipEncoder(level:6),
            let encoded = try? encoder.encode(body,final:true), encoded.count + 32 < body.count {
             response.body = encoded; response.contentEncoding = "gzip"

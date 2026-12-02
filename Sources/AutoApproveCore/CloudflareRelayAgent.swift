@@ -26,6 +26,9 @@ actor CloudflareRelayAgent {
         let token=UUID(),bodyBytes:Int
         var task:Task<Void,Never>?,credit=0,waiter:CheckedContinuation<Void,Error>?
         var buffer=Data(),timer:Task<Void,Never>?,flush:Task<Void,Error>?,flushID=UUID()
+        var compressible = true
+        var encoder: RemoteGzipEncoder?
+        var httpTask: URLSessionDataTask?
         var socket:URLSessionWebSocketTask?
         init(bodyBytes:Int) {self.bodyBytes=bodyBytes}
     }
@@ -50,6 +53,7 @@ actor CloudflareRelayAgent {
     private func cancelCall(_ id:UInt32) {
         guard let call=calls.removeValue(forKey:id) else {return}
         bodyBytes-=call.bodyBytes;call.task?.cancel();call.timer?.cancel();call.flush?.cancel();call.waiter?.resume(throwing:CancellationError());call.waiter=nil
+        call.httpTask?.cancel()
         call.socket?.cancel(with:.goingAway,reason:nil)
     }
     func run(onConnected:@escaping @Sendable(UInt8) async -> Void) async throws {
@@ -122,10 +126,16 @@ actor CloudflareRelayAgent {
         let token=UUID();call.flushID=token
         let task=Task {
             try await self.consume(data.count,id:id,call:call)
-            if self.features & 2 != 0,data.count >= 1024,let encoder = try? RemoteGzipEncoder(),let compressed = try? encoder.encode(data,final:true),compressed.count+16 < data.count {
-                var payload = self.creditPayload(data.count);payload.append(compressed)
-                try await self.send(.compressedData,id,payload)
-            } else {try await self.send(.data,id,data)}
+            if self.features & 2 != 0, call.compressible, data.count >= 1024 {
+                if call.encoder == nil { call.encoder = try? RemoteGzipEncoder() }
+                if let compressed = try? call.encoder?.independentMember(data), compressed.count + 16 < data.count {
+                    var payload = self.creditPayload(data.count)
+                    payload.append(compressed)
+                    try await self.send(.compressedData, id, payload)
+                    return
+                }
+            }
+            try await self.send(.data, id, data)
         }
         call.flush=task
         try await task.value
@@ -153,21 +163,42 @@ actor CloudflareRelayAgent {
             for (name,value) in request.headers where !hop.contains(name.lowercased()) {input.setValue(value,forHTTPHeaderField:name)}
             input.setValue(host,forHTTPHeaderField:"Host");input.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             if !request.body.isEmpty {input.httpBody=request.body}
-            let (bytes,response)=try await upstream.bytes(for:input)
-            guard let response=response as? HTTPURLResponse else {throw invalid()}
-            var headers:[String:String]=[:]
-            for (key,value) in response.allHeaderFields {
-                let name=String(describing:key)
-                if !hop.contains(name.lowercased()),name.lowercased() != "content-encoding" {headers[name]=String(describing:value)}
-            }
-            let metadata=try JSONSerialization.data(withJSONObject:["status":response.statusCode,"headers":headers])
-            guard metadata.count<=32768 else {throw invalid()}
-            try await send(.headers,id,metadata)
+            let chunks = RelayHTTPChunks()
+            let task = upstream.dataTask(with: input)
+            task.delegate = chunks
+            call.httpTask = task
+            defer { task.cancel() }
+            task.resume()
             call.buffer.reserveCapacity(32768)
-            var limit = calls.values.contains(where:{$0.socket != nil}) ? 8192:32768
-            for try await byte in bytes {
-                call.buffer.append(byte);scheduleFlush(call,id:id)
-                if call.buffer.count>=limit {try await flush(call,id:id);limit = calls.values.contains(where:{$0.socket != nil}) ? 8192:32768}
+            for try await event in chunks.events {
+                try Task.checkCancellation()
+                switch event {
+                case .headers(let response):
+                    let type = response.mimeType?.lowercased() ?? ""
+                    call.compressible = !["image/jpeg", "image/png", "application/octet-stream"].contains(type)
+                        && response.value(forHTTPHeaderField: "Content-Encoding") == nil
+                    var headers: [String: String] = [:]
+                    for (key, value) in response.allHeaderFields {
+                        let name = String(describing: key)
+                        if !hop.contains(name.lowercased()), name.lowercased() != "content-encoding" {
+                            headers[name] = String(describing: value)
+                        }
+                    }
+                    let metadata = try JSONSerialization.data(withJSONObject: ["status": response.statusCode, "headers": headers])
+                    guard metadata.count <= 32768 else { throw invalid() }
+                    try await send(.headers, id, metadata)
+                case .body(let data):
+                    var remaining = data[...]
+                    while !remaining.isEmpty {
+                        let limit = calls.values.contains(where: { $0.socket != nil }) ? 8192 : 32768
+                        let part = remaining.prefix(max(0, limit - call.buffer.count))
+                        call.buffer.append(contentsOf: part)
+                        remaining = remaining.dropFirst(part.count)
+                        if call.buffer.count >= limit { try await flush(call, id: id) }
+                        else { scheduleFlush(call, id: id) }
+                    }
+                    task.resume()
+                }
             }
             call.timer?.cancel();try await flush(call,id:id)
             try await send(.end,id)
