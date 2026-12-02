@@ -23,17 +23,11 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
         case .codex:
             guard let prompt = lines.lastIndex(where: { $0 == "›" || $0.hasPrefix("› ") || $0 == "»" || $0.hasPrefix("» ") }) else { return nil }
             for index in lines.indices.suffix(4).reversed() where index > prompt {
-                let parts = lines[index].components(separatedBy: " · ")
-                guard parts.count >= 2, parts[1].hasPrefix("~/") || parts[1].hasPrefix("/") || parts[1] == "~" else { continue }
-                let words = parts[0].lowercased().split(separator: " ").map(String.init)
-                guard (2...3).contains(words.count), token(words[0]) != nil, efforts.contains(words[1]) else { continue }
-                var value = Self(model: words[0], reasoningEffort: words[1], source: "codex_terminal_footer", recordedAt: date)
-                if words.count == 3 {
-                    let tier = CodexProcessingSpeed.normalized(words[2])
-                    guard CodexProcessingSpeed(rawValue: tier) != nil else { continue }
-                    value.serviceTier = tier
+                if let footer = CodexComposerStatusLine(lines[index]) {
+                    var value = Self(model: footer.model, reasoningEffort: footer.effort, source: "codex_terminal_footer", recordedAt: date)
+                    value.serviceTier = footer.speed
+                    return value
                 }
-                return value
             }
         case .claude:
             for index in lines.indices where lines[index].contains("Claude Code v") {

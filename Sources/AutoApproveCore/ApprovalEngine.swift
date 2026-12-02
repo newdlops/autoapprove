@@ -104,6 +104,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var remoteScreenReads: [String: RemoteScreenRead] = [:]
     private struct RemoteInitialRead { var read: RemoteScreenRead; var waiters: Set<UUID> }
     private var remoteInitialReads: [String: RemoteInitialRead] = [:]
+    public let screenModelChanges = PassthroughSubject<Void, Never>()
+    private struct ObservedModel {
+        var value: SessionGroupModelSettings
+        let generation: String
+        let conversation: String?
+    }
+    private var observedModels: [String: ObservedModel] = [:]
     private var remoteMonitorFrames: [String: RemoteObservedScreen] = [:]
     private var claudeFeedbackDismissals: [String: (identity: String, token: UUID)] = [:]
     private var remoteObservedScreens: [String: RemoteObservedScreen] = [:]
@@ -1161,6 +1168,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for pending in remoteScreenReads.values { pending.task.cancel() }
         for pending in remoteInitialReads.values { pending.read.task.cancel() }; remoteInitialReads.removeAll()
         remoteMonitorFrames.removeAll()
+        observedModels.removeAll()
         claudeFeedbackDismissals.removeAll()
         remoteInputReplies.removeAll(); remoteFrames.removeAll(); remoteObservedScreens.removeAll(); remoteScreenReads.removeAll(); remoteStreams.removeAll(); remoteOrcaBindings.removeAll(); screenAnalyses.removeAll(); screenAnalysisCacheBytes = 0
         remoteTerminalChanges.values.forEach { $0.notify() }; remoteTerminalChanges.removeAll()
@@ -4650,6 +4658,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let raw = String(screen.contents.suffix(8192))
             let activity = ActivityDetector.detect(raw, agent: current.agent)
             groupReadScreens[target.id] = GroupStatusScreen(raw: raw, observedAt: started, activity: activity)
+            if !sessions.values.contains(where: { $0.id != current.id && $0.tty == current.tty && $0.phase != .ended && $0.agent != .shell }) {
+                recordScreenModel(raw, session: current, host: host, at: started)
+            }
         }
     }
 
@@ -7657,6 +7668,37 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return settings
     }
 
+    public func recentScreenModel(_ id: String) -> SessionGroupModelSettings? {
+        guard let session = sessions[id], session.phase != .ended, let host = ScreenHost(kind: session.terminal),
+              let entry = observedModels[id], let at = entry.value.recordedAt, Date().timeIntervalSince(at) < 30,
+              entry.generation == remoteGeneration(session, host: host),
+              entry.conversation == (session.providerID ?? session.codexApprovalBinding?.threadID),
+              (groupConversationStarts[id]?.since ?? .distantPast) <= at else { return nil }
+        return entry.value
+    }
+
+    private func recordScreenModel(_ raw: String, session: AgentSession, host: ScreenHost, at date: Date, identicalTo: Date? = nil) {
+        let id = session.id
+        guard session.agent == .codex || session.agent == .claude else { return }
+        let generation = remoteGeneration(session, host: host)
+        let conversation = session.providerID ?? session.codexApprovalBinding?.threadID
+        let prior = observedModels[id]
+        guard (prior?.value.recordedAt ?? .distantPast) <= date else { return }
+        var value: SessionGroupModelSettings
+        if let identicalTo, let prior, prior.generation == generation, prior.conversation == conversation {
+            guard prior.value.recordedAt == identicalTo else { return }
+            value = prior.value
+        } else if let parsed = SessionGroupModelSettings.terminalDisplay(raw, agent: session.agent, at: date) {
+            value = parsed
+        } else { return }
+        let changed = prior?.generation != generation || prior?.conversation != conversation ||
+            prior?.value.model != value.model || prior?.value.reasoningEffort != value.reasoningEffort ||
+            prior?.value.serviceTier != value.serviceTier || date.timeIntervalSince(prior?.value.recordedAt ?? .distantPast) >= 30
+        value.recordedAt = date
+        observedModels[id] = ObservedModel(value: value, generation: generation, conversation: conversation)
+        if changed { screenModelChanges.send() }
+    }
+
     public func displayModelSettings(_ targets: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
         var values = await sessionModelSettings(targets)
         let active = sessions.values.filter { $0.phase != .ended && $0.agent != .shell }
@@ -9315,15 +9357,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let identity = groupConversationStarts[value.id]
         let since = max(Date().addingTimeInterval(-15), identity?.since ?? .distantPast)
         var terminal: ActivityObservation?
+        var terminalAt: Date?
         if remoteCanRead(value), foregroundCodexSessions.contains(value.id) {
             let monitored = screenObservedAt[value.id] ?? .distantPast
             if let read = groupReadScreens[value.id], read.observedAt >= since, read.observedAt > monitored {
                 terminal = read.activity
+                terminalAt = read.observedAt
             } else if monitored >= since {
+                terminalAt = monitored
                 terminal = ActivityObservation(phase: value.phase, detail: value.activityDetail ?? value.phase.title, monitoring: value.backgroundMonitoring == true)
             }
         }
-        return value.projectedCodexActivity(conversationID: conversationID ?? identity?.id, terminal: terminal)
+        return value.projectedCodexActivity(conversationID: conversationID ?? identity?.id, terminal: terminal, terminalAt: terminalAt)
     }
 
     private func presentedSessions() -> [AgentSession] {
@@ -10948,7 +10993,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // allocated by many previous sessions. Delivery receipts stay live.
             screens.removeAll(); screenAnalyses.removeAll(); screenAnalysisCacheBytes = 0
             activityTrackers.removeAll(); screenObservedAt.removeAll()
-            remoteStreams.removeAll(); remoteMonitorFrames.removeAll()
+            remoteStreams.removeAll(); remoteMonitorFrames.removeAll(); observedModels.removeAll()
             remoteObservedScreens.removeAll(); remoteFrames.removeAll()
             remoteScreenReads.removeAll(); remoteInitialReads.removeAll()
             capacityStates.removeAll(); exitRecoveries.removeAll(); exitRecoveryTasks.removeAll()
@@ -11120,6 +11165,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             cancelRemoteInitialRead(id)
             remoteScreenReads.removeValue(forKey: id)?.task.cancel(); remoteFrames.removeValue(forKey: id)
             remoteMonitorFrames.removeValue(forKey: id)
+            observedModels.removeValue(forKey: id)
         }
         updateHealth(host) { $0.status = "연결 해제됨"; $0.requested = false; $0.connected = false; $0.connecting = false }
         do { try store.set(Self.enabledKey(host), "false") }
@@ -11354,6 +11400,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     health.status = "해당 세션의 \(title) 탭을 읽지 못했습니다. " + (failures.first?.message ?? "닫힌 탭인지 확인한 후 다시 연결해주세요.")
                 }
             }
+            let ttyOwners = Dictionary(grouping: hostTargets ?? pollingTargets(host), by: \.tty)
             withScreenPublicationBatch {
                 var sessionProjectionChanged = false
                 for target in targets {
@@ -11383,6 +11430,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             if needsClear { clearScreen(target.id, keepRemote: true) }
                         }
                         continue
+                    }
+                    if ttyOwners[target.tty]?.count == 1 {
+                        let previous = remoteMonitorFrames[target.id]
+                        let same = previous.flatMap { ScreenTextEquality.identical($0.raw, screen.contents) ? $0.observedAt : nil }
+                        recordScreenModel(screen.contents, session: target, host: host, at: reusedDates[target.id] ?? readStartedAt, identicalTo: same)
                     }
                     if let title = screen.title, sessions[target.id]?.terminalTitle != title {
                         sessions[target.id]?.terminalTitle = title

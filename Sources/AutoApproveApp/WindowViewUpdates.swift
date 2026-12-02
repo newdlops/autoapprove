@@ -11,8 +11,10 @@ import AutoApproveCore
     private var settings: [String: SessionGroupModelSettings] = [:]
 
     private var modelRequest = UUID()
+    private weak var modelEngine: ApprovalEngine?
 
     func refreshModels(_ engine: ApprovalEngine, sessions: [SessionGroupLiveSession]? = nil) async {
+        modelEngine = engine
         let request = UUID()
         modelRequest = request
         let observed: [SessionGroupLiveSession]
@@ -34,27 +36,41 @@ import AutoApproveCore
     }
 
     func observeModels(_ engine: ApprovalEngine) async {
+        modelEngine = engine
+        let updates = engine.screenModelChanges.sink { [weak self] in self?.objectWillChange.send() }
+        defer { updates.cancel() }
         while !Task.isCancelled {
             await refreshModels(engine)
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
         }
     }
 
+    private func displayValue(_ id: String) -> SessionGroupModelSettings? {
+        guard let screen = modelEngine?.recentScreenModel(id) else { return settings[id] }
+        guard var stored = settings[id] else { return screen }
+        let preferScreen = screen.source == "codex_terminal_footer" &&
+            (screen.recordedAt ?? .distantPast) >= (stored.recordedAt ?? .distantPast)
+        if preferScreen || stored.model == nil { stored.model = screen.model }
+        if preferScreen || stored.reasoningEffort == nil { stored.reasoningEffort = screen.reasoningEffort }
+        if (preferScreen || stored.serviceTier == nil), let speed = screen.serviceTier { stored.serviceTier = speed }
+        return stored
+    }
+
     func speedTitle(_ sessionID: String) -> String? {
-        let raw = settings[sessionID]?.serviceTier
+        let raw = displayValue(sessionID)?.serviceTier
         return raw.flatMap { CodexProcessingSpeed(rawValue: $0 == "fast" ? "priority" : $0)?.title } ?? raw
     }
 
     func compactModelLabel(_ session: AgentSession) -> String {
         let agent = session.agent
-        let value = settings[session.id]
+        let value = displayValue(session.id)
         if value == nil && session.phase == .ended { return "종료 전 설정 기록 없음" }
         let speed = speedTitle(session.id)
         return [value?.model ?? "모델 미확인", value?.reasoningEffort ?? "추론 미확인", speed ?? (agent != .agy ? "속도 미확인" : "속도 —")].joined(separator: " · ")
     }
 
     func modelLabel(_ sessionID: String?) -> String {
-        let value = sessionID.flatMap { settings[$0] }
+        let value = sessionID.flatMap { displayValue($0) }
         return (value?.model ?? "모델 미확인") + " · 추론 " + (value?.reasoningEffort ?? "미확인")
     }
 

@@ -1,5 +1,30 @@
 import Foundation
 
+struct CodexComposerStatusLine {
+    let model: String
+    let effort: String
+    let speed: String?
+    let status: String?
+
+    init?(_ line: String) {
+        let parts = line.components(separatedBy: " · ")
+        guard parts.count >= 2, parts[1].hasPrefix("~/") || parts[1].hasPrefix("/") || parts[1] == "~" else { return nil }
+        let words = parts[0].lowercased().split(separator: " ").map(String.init)
+        guard (2...3).contains(words.count), words[0].count <= 256,
+              words[0].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:/+".contains($0)) }),
+              ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(words[1]) else { return nil }
+        model = words[0]
+        effort = words[1]
+        speed = words.count == 3 ? (words[2] == "fast" ? "priority" : words[2]) : nil
+        if let speed, CodexProcessingSpeed(rawValue: speed) == nil { return nil }
+        // The optional branch sits before the state. A branch named "Working" alone is not a state.
+        status = [2, 3].first(where: { index in
+            parts.count > index + 1 && ["Working", "Ready", "Waiting"].contains(parts[index]) &&
+                parts[index + 1].range(of: #"(?i)^(?:Context|weekly|5h) [0-9]{1,3}% (?:left|used)\b"#, options: .regularExpression) != nil
+        }).map { parts[$0] }
+    }
+}
+
 public struct ActivityObservation: Equatable, Sendable {
     public let phase: SessionPhase
     public let detail: String
@@ -60,12 +85,19 @@ public enum ActivityDetector {
         let footer = compact.map { value in
             value.start > index ? Array(tail[(index+1)..<value.start])+[value.text] : Array(tail.dropFirst(index+1))
         } ?? Array(tail.dropFirst(index+1))
+        let codexFooter = agent == .codex ? footer.first.flatMap(CodexComposerStatusLine.init) : nil
+        if codexFooter?.status == "Working" {
+            return ActivityObservation(phase: .working, detail: "Codex 상태줄에 작업 중으로 표시되어 있습니다.")
+        }
+        if codexFooter?.status == "Waiting" { return unresolved }
+        let wrappedUsage = codexFooter?.status == "Ready" && footer.count > 1 &&
+            matches(footer[1], #"(?i)^[0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out)(?: · [0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out))*$"#)
         let isHint: (String) -> Bool = { line in
             matches(line, #"\?\s*for shortcuts|shift\+tab to cycle"#)
                 || isRemainingShellHint(line) || (agent == .claude && (isCompactClaudeFooter(line) || isManagedShellFooter(line)))
                 || (agent == .codex && matches(line, #"[0-9]{1,3}% (?:context )?left|^[^·]+ · [~/]"#))
         }
-        let isDecoration: (String) -> Bool = { isHint($0) || isBackgroundHint($0) || $0.allSatisfy { "─━╌- ".contains($0) } }
+        let isDecoration: (String) -> Bool = { isHint($0) || (wrappedUsage && $0 == footer[1]) || isBackgroundHint($0) || $0.allSatisfy { "─━╌- ".contains($0) } }
         guard !footer.isEmpty, footer.count <= 6, !bottom.contains("```"),
               footer.contains(where: isHint),
               (footer.allSatisfy({ isDecoration($0) || isStatusFooter($0,agent:agent) })

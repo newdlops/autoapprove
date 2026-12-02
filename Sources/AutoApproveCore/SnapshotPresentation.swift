@@ -50,7 +50,7 @@ extension Publisher where Output == EngineSnapshot, Failure == Never {
 
 extension AgentSession {
     package func projectedCodexActivity(now: Date = Date(), conversationID: String? = nil,
-                                        terminal: ActivityObservation? = nil) -> Self {
+                                        terminal: ActivityObservation? = nil, terminalAt: Date? = nil) -> Self {
         guard agent == .codex, phase != .ended, codexApprovalBinding != nil || codexActivity != nil else { return self }
         var session = self
         let activity = codexActivity
@@ -58,7 +58,12 @@ extension AgentSession {
         let sameConversation = conversationID.map { sourceID?.caseInsensitiveCompare($0) == .orderedSame } ?? true
         if sameConversation, var current = activity, (0..<12).contains(now.timeIntervalSince(current.observedAt)),
            sourceID?.caseInsensitiveCompare(current.parent.id) == .orderedSame {
-            if current.parent.phase == .unknown, let terminal { current.parent.phase = terminal.phase }
+            if let terminal, terminal.phase != .unknown,
+               current.parent.phase == .unknown ||
+                ((terminalAt ?? .distantPast) > current.observedAt &&
+                 ([.working, .idle].contains(current.parent.phase) || [.approval, .input].contains(terminal.phase))) {
+                current.parent.phase = terminal.phase
+            }
             session.ownPhase = current.parent.phase
             session.phase = current.phase
             session.activityDetail = current.summary
