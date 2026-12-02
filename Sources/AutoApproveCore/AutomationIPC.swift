@@ -333,7 +333,7 @@ package final class AutomationIPC: @unchecked Sendable {
         let deadline = now + budget
         var admission = Admission(until:now + (readOnly ? min(budget,admissionWait) : admissionWait))
         defer { release(admission,host:host) }
-        let observation = changes.observe()
+        let observation = changes.observe(initiallyPending: false)
         while true {
             try Task.checkCancellation()
             switch try attempt(host,readOnly:readOnly,budget:readOnly ? deadline-now : budget,admission:&admission,purpose:purpose,body:body) {
@@ -363,7 +363,7 @@ package final class AutomationIPC: @unchecked Sendable {
     }
 
     private func waitAsync<T>(_ flight:ResultFlight<T>,host:String) async throws -> T {
-        let observation = changes.observe()
+        let observation = changes.observe(initiallyPending: false)
         do {
             while true {
                 try Task.checkCancellation()
@@ -380,7 +380,7 @@ package final class AutomationIPC: @unchecked Sendable {
         }
     }
 
-    fileprivate func observeChanges() -> RemoteTerminalObservation { changes.observe() }
+    fileprivate func observeChanges() -> RemoteTerminalObservation { changes.observe(initiallyPending: false) }
 
     package func cooldownRemaining(_ host: String) -> TimeInterval {
         lock.withLock { max(0, (reopen[host]?.retryAt ?? 0) - now) }
@@ -490,12 +490,17 @@ enum HostAutomationPermission {
 
     static func check(_ host:ScreenHost) async throws -> Bool {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:host.bundleID).first else { return false }
+        return try await check(gate: .shared) {
+            try status(host, application: app, eventClass: typeWildCard, eventID: typeWildCard, cacheOnly: true)
+        }
+    }
+    static func check(gate: AutomationIPC, probe: () throws -> OSStatus?) async throws -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
-        let observation = AutomationIPC.shared.observeChanges()
+        let observation = gate.observeChanges()
         repeat {
             try Task.checkCancellation()
             do {
-                if let status = try status(host,application:app,eventClass:typeWildCard,eventID:typeWildCard,cacheOnly:true) {
+                if let status = try probe() {
                     if status == noErr { return true }
                     if [errAEEventNotPermitted,errAEEventWouldRequireUserConsent].contains(Int(status)) { return false }
                     throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))

@@ -43,34 +43,47 @@ enum CodexGroupDelegation {
         await reader.lookup(child, home: home)
     }
 
-    private actor LineageReader {
-        private let connections = CodexHistoryConnectionCache(capacity: 1)
-        private var cached: (path: String, identity: String, child: UUID, version: Int64, value: Ancestry)?
+    actor LineageReader {
+#if DEBUG
+        private(set) var cacheHits = 0
+#endif
+        private struct Key: Hashable { let path: String; let child: UUID }
+        private struct Entry {
+            let connection: UUID
+            let version: Int64
+            let value: Lineage
+            var lastUsed: UInt64
+        }
+        private let connections = CodexHistoryConnectionCache(capacity: 4)
+        private var cached: [Key: Entry] = [:]
+        private var clock: UInt64 = 0
 
         func lookup(_ child: UUID, home: String) -> Lineage {
             let path = URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path
-            guard let db = try? connections.open(path, subject: "서브에이전트 연결") else {
-                cached = nil
-                return .independent
+            guard let db = try? connections.open(path, subject: "서브에이전트 연결") else { return .independent }
+            defer { connections.releaseIfUncached(db, path: path) }
+            guard let connection = connections.generation(for: path), let version = try? connections.dataVersion(db) else {
+                return read(child, db: db) ?? .independent
             }
-            guard let identity = connections.identity(for: path) else {
-                cached = nil
-                defer { sqlite3_close_v2(db) }
-                return read(child, db: db)
+            let key = Key(path: path, child: child)
+            clock &+= 1
+            if let entry = cached[key], entry.connection == connection, entry.version == version {
+#if DEBUG
+                cacheHits += 1
+#endif
+                cached[key]?.lastUsed = clock
+                return entry.value
             }
-            let version = try? connections.dataVersion(db)
-            if let cached, cached.path == path, cached.identity == identity, cached.child == child,
-               cached.version == version { return .child(cached.value) }
-            cached = nil
-            let result = read(child, db: db)
-            if case .child(let ancestry?) = result, let version {
-                cached = (path, identity, child, version, ancestry)
+            guard let value = read(child, db: db) else { return .independent }
+            if cached.count >= 64, cached[key] == nil, let oldest = cached.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+                cached.removeValue(forKey: oldest.key)
             }
-            return result
+            cached[key] = Entry(connection: connection, version: version, value: value, lastUsed: clock)
+            return value
         }
     }
 
-    private static func read(_ child: UUID, db: OpaquePointer) -> Lineage {
+    private static func read(_ child: UUID, db: OpaquePointer) -> Lineage? {
         let sql = """
         WITH RECURSIVE ancestors(id, depth) AS (
             SELECT ?1, 0
@@ -94,11 +107,15 @@ enum CodexGroupDelegation {
            OR EXISTS (SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?1)
         """
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return .independent }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(statement, 1, child.uuidString.lowercased(), -1, transient) == SQLITE_OK,
-              sqlite3_step(statement) == SQLITE_ROW else { return .independent }
+        guard sqlite3_bind_text(statement, 1, child.uuidString.lowercased(), -1, transient) == SQLITE_OK else { return nil }
+        switch sqlite3_step(statement) {
+        case SQLITE_DONE: return .independent
+        case SQLITE_ROW: break
+        default: return nil
+        }
         guard let root = sqlite3_column_text(statement, 0).flatMap({ UUID(uuidString: String(cString: $0)) }),
               let parent = sqlite3_column_text(statement, 1).flatMap({ UUID(uuidString: String(cString: $0)) }) else { return .child(nil) }
         return .child(Ancestry(root: root, parent: parent))

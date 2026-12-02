@@ -207,19 +207,21 @@ import AutoApproveCore
                 engine.groupMessageTTLChanges.eraseToAnyPublisher(),
                 notifications.objectWillChange.eraseToAnyPublisher()
             ])
-            .onChange(of: viewUpdates.isVisible) { _,visible in
-                if visible { helperAvailable = FileManager.default.isExecutableFile(atPath: helper) }
-            }
             .onAppear {
-                helperAvailable = FileManager.default.isExecutableFile(atPath: helper)
+                refreshHelperAvailability()
                 questionDelayText = String(engine.snapshot.questionNotificationDelay)
                 groupTTLText = String(engine.groupMessageTTLMinutes)
                 refreshTerminalPermissions()
             }
             .onChange(of: groupTTLText) { _, _ in groupTTLError = nil }
-            .onChange(of: viewUpdates.isVisible) { _, visible in if visible { refreshTerminalPermissions() } }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in if viewUpdates.isVisible { refreshTerminalPermissions() } }
+            .refreshOnWindowActivation(visible: viewUpdates.isVisible) {
+                refreshHelperAvailability()
+                refreshTerminalPermissions()
+            }
             .onChange(of: questionDelayText) { _, _ in questionDelayError = nil }
+    }
+    private func refreshHelperAvailability() {
+        helperAvailable = FileManager.default.isExecutableFile(atPath: helper)
     }
     private func saveQuestionDelay() {
         guard let seconds = questionDelayValue, validQuestionDelay else {

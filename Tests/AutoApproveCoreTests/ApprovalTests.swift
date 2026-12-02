@@ -1043,6 +1043,13 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Optimization follow-up: 302 response preserves Location", tests.testRelayRedirectHeaders),
+            ("Optimization follow-up: WAL replacement wakes an existing watcher", tests.testMailboxWALReplacement),
+            ("Optimization follow-up: paced stream emits consecutive confirmed heartbeats", tests.testPacedHeartbeatDelivery),
+            ("Optimization follow-up: session hold publishes independently", tests.testCodexHoldPublication),
+            ("Optimization follow-up: one permission probe has no joined waiter", tests.testPermissionObservationStartsQuiet),
+            ("Optimization follow-up: legacy receipts recover and survive replay", tests.testLegacyReceiptRecovery),
+            ("Optimization follow-up: wrapper identity cache invalidates on replacement", tests.testParentContextValidatesWrappers),
             ("Screen parsing: Cocoa normalization keeps exact rows and source budget", tests.testCocoaNormalizationKeepsExactRowsAndSourceBudget),
             ("Session groups: concurrent identity reads share one fresh observation",tests.testGroupIdentityObservationsCoalesceConcurrentReaders),
             ("Session groups: live Codex identity retries missing headers without guessing",tests.testCodexLiveIdentityRetriesOnlyMissingHeaders),

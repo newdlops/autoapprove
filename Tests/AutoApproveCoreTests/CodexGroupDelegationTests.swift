@@ -1,4 +1,8 @@
+#if DEBUG
+@testable import AutoApproveCore
+#else
 import AutoApproveCore
+#endif
 import CSQLite
 import Foundation
 
@@ -29,6 +33,30 @@ extension ApprovalTests {
         let root = UUID().uuidString.lowercased(), worker = UUID().uuidString.lowercased()
         try update("INSERT INTO threads(id,thread_source,source) VALUES('\(root)',NULL,'vscode'),('\(worker)','user','cli')")
         let child = try spawn(root), nested = try spawn(child), workerChild = try spawn(worker)
+#if DEBUG
+        let reader = CodexGroupDelegation.LineageReader()
+        let missing = UUID()
+        let malformed = UUID()
+        try update("INSERT INTO threads(id,thread_source,source) VALUES('\(malformed.uuidString.lowercased())','subagent','{}')")
+        for _ in 0..<3 {
+            for (id, expected) in [(child, root), (workerChild, worker)] {
+                guard case .child(let lineage?) = await reader.lookup(UUID(uuidString: id)!, home: home) else {
+                    throw AppError.message("Alternating child lost its lineage")
+                }
+                try expectEqual(lineage.root, UUID(uuidString: expected))
+            }
+            guard case .independent = await reader.lookup(missing, home: home),
+                  case .child(nil) = await reader.lookup(malformed, home: home) else {
+                throw AppError.message("Unexpected negative lineage result")
+            }
+        }
+        try expectEqual(await reader.cacheHits, 8)
+        try update("UPDATE thread_spawn_edges SET status='closed' WHERE child_thread_id='\(child)'")
+        guard case .child(nil) = await reader.lookup(UUID(uuidString: child)!, home: home) else {
+            throw AppError.message("Closed edge remained cached")
+        }
+        try update("UPDATE thread_spawn_edges SET status='open' WHERE child_thread_id='\(child)'")
+#endif
         let record = ProcessDiscovery.parse("141843 1 fixture843 141843 141843 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
         let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
                                    tty: "/dev/" + record.tty, cwd: "/fixture", terminal: .iterm)

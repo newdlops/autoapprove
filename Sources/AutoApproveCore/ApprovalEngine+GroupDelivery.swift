@@ -8,7 +8,7 @@ extension ApprovalEngine {
     func scheduleGroupMailboxDelivery() {
         guard !remoteInputStopped else { return }
         if groupMailboxTask != nil { groupMailboxSignal.notify(); return }
-        let change = groupMailboxSignal.observe()
+        let change = groupMailboxSignal.observe(initiallyPending: false)
         groupMailboxTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -1194,7 +1194,7 @@ extension ApprovalEngine {
 
     func scheduleGroupDelivery() {
         guard groupDeliveryTask == nil else { groupDeliveryChanges.notify(); return }
-        let observation = groupDeliveryChanges.observe()
+        let observation = groupDeliveryChanges.observe(initiallyPending: false)
         groupDeliveryTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }

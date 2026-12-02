@@ -225,6 +225,11 @@ public enum ProcessDiscovery {
     /// This is attribution, never permission to send input to that process.
     public static func enclosingAgent(of pid: Int32, matching: AgentKind? = nil,
                                       reader: (Int32) throws -> [ProcessRecord] = { try read(pid: $0) }) throws -> ProcessRecord? {
+        try enclosingAgentChain(of: pid, matching: matching, reader: reader)?.last
+    }
+
+    static func enclosingAgentChain(of pid: Int32, matching: AgentKind? = nil,
+                                    reader: (Int32) throws -> [ProcessRecord]) throws -> [ProcessRecord]? {
         var current = pid, seen: Set<Int32> = [], chain: [ProcessRecord] = []
         while current > 0, chain.count < 60, seen.insert(current).inserted {
             let values = try reader(current)
@@ -238,7 +243,7 @@ public enum ProcessDiscovery {
                           value.started == original.started, value.tty == original.tty,
                           value.executable.utf8.elementsEqual(original.executable.utf8) else { return nil }
                 }
-                return record
+                return chain
             }
             current = record.parent
         }

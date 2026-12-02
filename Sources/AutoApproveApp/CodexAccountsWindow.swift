@@ -47,10 +47,11 @@ struct CodexAccountsLayout<Content:View>:View {
     @State private var moveError:String?
     @State private var moveNotice:String?
     @State private var reconnectingMove:String?
-    @State private var homeNames: [String:String] = [:]
-    private func names(for groups: [CodexLoginGroup]) -> [String:String] {
+    private static let defaultHome = (try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex")) ?? NSHomeDirectory()+"/.codex"
+    @State private var homeNames: [String:String] = Self.names(for: [])
+    static func names(for groups: [CodexLoginGroup]) -> [String:String] {
         var names=Dictionary(groups.map{((try? CodexAccountTransitionTarget.canonicalHome($0.home)) ?? $0.home,$0.name)},uniquingKeysWith:{first,_ in first})
-        if let home=try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex"){names[home]="기본 로그인"}
+        names[Self.defaultHome] = "기본 로그인"
         return names
     }
     var body:some View {
@@ -162,7 +163,7 @@ struct CodexAccountsLayout<Content:View>:View {
         do {
             let values=try await engine.codexLoginGroups()
             guard groupsRequest==request,!Task.isCancelled else{return}
-            groups=values;homeNames=names(for: values);groupError=nil
+            groups=values;homeNames=Self.names(for: values);groupError=nil
         }catch{if groupsRequest==request,!Task.isCancelled{groupError=error.localizedDescription}}
     }
 }

@@ -7,13 +7,13 @@ import http from 'node:http';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {coreLinkArguments,coreSwiftObjects} from './swift-core-link.mjs';
-const require=createRequire(import.meta.url),ws=require(path.join(path.dirname(globalThis.process.env.AUTOAPPROVE_PLAYWRIGHT_MODULE||require.resolve('playwright')),'../playwright-core/lib/utilsBundle.js'));
+const require=createRequire(import.meta.url);
 const dir=await mkdtemp('/private/tmp/aa-subagent-'),build=path.resolve(globalThis.process.argv.find(v=>v.startsWith('--build='))?.slice(8)||'.build/debug');
 const root='00000000-0000-4000-8000-000000000001',child='00000000-0000-4000-8000-000000000002',other='00000000-0000-4000-8000-000000000003';
 const parent={id:root,cwd:'/fixture',name:'parent',source:'cli',parentThreadId:null,status:{type:'active',activeFlags:['waitingOnApproval']}};
 const worker={id:child,cwd:'/fixture',agentNickname:'worker',source:{subAgent:{thread_spawn:{parent_thread_id:root,depth:1,agent_path:'/root/worker',agent_nickname:'worker',agent_role:null}}},parentThreadId:root,status:{type:'active',activeFlags:['waitingOnApproval']}};
-const server=http.createServer(),wss=new ws.wsServer({noServer:true}),connections=new Set(),responses=[];
-let process, acknowledge=true;
+const server=http.createServer(),connections=new Set(),responses=[];
+let process, wss, acknowledge=true;
 const preview=globalThis.process.argv.includes('--ui');
 try {
   await mkdir(path.join(dir,'app-server-control'));
@@ -25,7 +25,13 @@ try {
     await writeFile(path.join(dir,'SubagentApprovalPreview.app/Contents/Info.plist'),`<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>local.autoapprove.subagent-preview</string><key>CFBundleName</key><string>SubagentApprovalPreview</string><key>CFBundleExecutable</key><string>SubagentApprovalPreview</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
     console.log('Preview app: '+path.join(dir,'SubagentApprovalPreview.app'));
   }
-  execFileSync('/usr/bin/xcrun',['swiftc','-parse-as-library','-module-cache-path',path.resolve('.build/cache/SubagentApprovals'),'-I',path.join(build,'Modules'),'-I',path.resolve('Sources/CSQLite'),'-lsqlite3',...await coreLinkArguments(build),...objects,...(preview?['Sources/AutoApproveApp/CodexApprovalConnectionView.swift','Tests/fixtures/codex-approval-connection-preview.swift']:['Tests/fixtures/codex-subagent-approvals.swift']),'-o',binary],{stdio:'inherit'});
+  execFileSync('/usr/bin/xcrun',['swiftc','-package-name','autoapprove','-parse-as-library','-module-cache-path',path.resolve('.build/cache/SubagentApprovals'),'-I',path.join(build,'Modules'),'-I',path.resolve('Sources/CSQLite'),'-lsqlite3',...await coreLinkArguments(build),...objects,...(preview?['Sources/AutoApproveApp/WindowViewUpdates.swift','Sources/AutoApproveApp/CodexSubagentGoalView.swift','Sources/AutoApproveApp/CodexApprovalConnectionView.swift','Tests/fixtures/codex-approval-connection-preview.swift']:['Tests/fixtures/codex-subagent-approvals.swift']),'-o',binary],{stdio:'inherit'});
+  if (!globalThis.process.argv.includes('--build-only')) await verify(binary);
+} finally { if(process?.exitCode===null)process.kill();for(const s of connections)s.terminate();wss?.close();server.close();await rm(dir,{recursive:true,force:true}); }
+
+async function verify(binary) {
+  const ws=require(path.join(path.dirname(globalThis.process.env.AUTOAPPROVE_PLAYWRIGHT_MODULE||require.resolve('playwright')),'../playwright-core/lib/utilsBundle.js'));
+  wss=new ws.wsServer({noServer:true});
   server.on('upgrade',(req,socket,head)=>wss.handleUpgrade(req,socket,head,c=>wss.emit('connection',c)));
   wss.on('connection',socket=>{
     connections.add(socket);socket.on('close',()=>connections.delete(socket));
@@ -73,4 +79,4 @@ try {
   if(!preview)assert.deepEqual(responses.sort(),['hidden-command','hidden-command','hidden-mcp','hidden-mcp'].sort());
   if(!preview){acknowledge=false;const before=responses.length;await run('--uncertain');assert.equal(responses.length,before+2);await run('--uncertain');assert.equal(responses.length,before+2,'Restart cannot replay an uncertain response');}
   console.log('PASS: command and MCP approvals are single-use; file changes are reserved for the visible terminal');
-} finally { if(process?.exitCode===null)process.kill();for(const s of connections)s.terminate();wss.close();server.close();await rm(dir,{recursive:true,force:true}); }
+}

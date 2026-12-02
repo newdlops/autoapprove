@@ -74,6 +74,7 @@ enum CodexHistoryAccess {
 final class CodexHistoryConnectionCache {
     private struct Entry {
         let database: OpaquePointer
+        let generation = UUID()
         let identity: String
         var lastUsed: UInt64
         var dataVersionStatement: OpaquePointer?
@@ -114,6 +115,12 @@ final class CodexHistoryConnectionCache {
             close(removed)
         }
         return database
+    }
+
+    // data_version is meaningful only within the lifetime of a single connection.
+    func generation(for path: String) -> UUID? { entries[path]?.generation }
+    func releaseIfUncached(_ database: OpaquePointer, path: String) {
+        if entries[path]?.database != database { sqlite3_close_v2(database) }
     }
 
     func identity(for path: String) -> String? { entries[path]?.identity }

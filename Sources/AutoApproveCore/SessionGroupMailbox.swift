@@ -177,22 +177,56 @@ public struct SessionGroupConversationPage: Equatable {
 public final class SessionGroupMailbox {
     private var db: OpaquePointer?
     private let eventChanges = RemoteTerminalChangeSignal()
+    private let watchLock = NSLock()
     private var walSource: DispatchSourceFileSystemObject?
+    private var directorySource: DispatchSourceFileSystemObject?
+    private let walPath: String
 
     func observeEvents() -> RemoteTerminalObservation {
-        if walSource == nil, let filename = sqlite3_db_filename(db, "main") {
-            let path = String(cString: filename)
-            // WAL writes include events inserted by SQL triggers and other clients.
-            let wal = open(path + "-wal", O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
-            if wal >= 0 {
-                let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: wal, eventMask: [.write, .extend, .delete, .rename], queue: .global(qos: .utility))
-                source.setEventHandler { [eventChanges] in eventChanges.notify() }
-                source.setCancelHandler { close(wal) }
-                walSource = source
-                source.resume()
+        let observation = eventChanges.observe(initiallyPending: false)
+        watchLock.withLock {
+            if directorySource == nil {
+                let directory = URL(fileURLWithPath: walPath).deletingLastPathComponent().path
+                let fd = open(directory, O_EVTONLY | O_CLOEXEC)
+                if fd >= 0 {
+                    let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .global(qos: .utility))
+                    source.setEventHandler { [weak self] in
+                        guard let self else { return }
+                        if self.watchLock.withLock({ self.attachWAL() }) { self.eventChanges.notify() }
+                    }
+                    source.setCancelHandler { close(fd) }
+                    directorySource = source
+                    source.resume()
+                }
             }
+            _ = attachWAL()
         }
-        return eventChanges.observe()
+        return observation
+    }
+
+    /// Called with watchLock held. The directory observer covers the interval
+    /// between unlink of the old WAL and creation of its replacement.
+    private func attachWAL() -> Bool {
+        guard walSource == nil else { return false }
+        let fd = open(walPath, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .global(qos: .utility))
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.watchLock.withLock {
+                if let active = self.walSource, active.handle == UInt(fd),
+                   !active.data.isDisjoint(with: [.delete, .rename]) {
+                    active.cancel()
+                    self.walSource = nil
+                    _ = self.attachWAL()
+                }
+            }
+            self.eventChanges.notify()
+        }
+        source.setCancelHandler { close(fd) }
+        walSource = source
+        source.resume()
+        return true
     }
 
     private let maximumPending: Int
@@ -203,6 +237,7 @@ public final class SessionGroupMailbox {
         try AppPaths(directory: directory).prepare()
         guard let parent = realpath(directory.path, nil) else { throw AppError.message("그룹 수신함 폴더를 확인하지 못했습니다.") }
         let path = String(cString: parent) + "/group-messages.sqlite"
+        walPath = path + "-wal"
         free(parent)
         let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw AppError.message("그룹 수신함 파일을 열지 못했습니다.") }
@@ -320,7 +355,13 @@ public final class SessionGroupMailbox {
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
-    deinit { walSource?.cancel(); sqlite3_close(db) }
+    deinit {
+        watchLock.withLock {
+            walSource?.cancel(); walSource = nil
+            directorySource?.cancel(); directorySource = nil
+        }
+        sqlite3_close(db)
+    }
 
     private func installConversationRevision() throws {
         guard try scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='conversation_revision'") == 0 else { return }
@@ -368,6 +409,7 @@ public final class SessionGroupMailbox {
     func update(_ sql: String, _ values: [String]) throws {
         let s = try statement(sql, values); defer { sqlite3_finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw AppError.message("그룹 수신함 변경을 저장하지 못했습니다.") }
+        if sqlite3_get_autocommit(db) != 0, sqlite3_changes(db) > 0 { eventChanges.notify() }
     }
     private func scalar(_ sql: String, _ values: [String] = []) throws -> Int {
         let s = try statement(sql, values); defer { sqlite3_finalize(s) }
@@ -404,7 +446,13 @@ public final class SessionGroupMailbox {
     }
     func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
-        do { let result = try body(); try execute("COMMIT"); return result }
+        let before = sqlite3_total_changes64(db)
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            if sqlite3_total_changes64(db) != before { eventChanges.notify() }
+            return result
+        }
         catch { try? execute("ROLLBACK"); throw error }
     }
     public func message(_ id: UUID) throws -> SessionGroupMessage? { try rows("WHERE id=?", [id.uuidString]).first }

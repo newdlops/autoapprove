@@ -165,6 +165,11 @@ private struct FixtureApp:App {
         let root=URL(fileURLWithPath:ProcessInfo.processInfo.environment["AUTOAPPROVE_ACCOUNTS_FIXTURE"] ?? Bundle.main.bundleURL.deletingLastPathComponent().path)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         if CommandLine.arguments.contains("--render") {
+            let home = try CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex")
+            guard CodexAccountsWindow.names(for: [])[home] == "기본 로그인" else {
+                throw AppError.message("Missing default label before account groups load")
+            }
+            print("PASS default login label before account groups load")
             _=NSApplication.shared
             let kinds=["connected","loading","empty","waiting","succeeded","failed","transition","server-stopped","server-missing","server-unsupported","server-ready-empty","server-unavailable","server-preparing","server-disabled","transition-complete","account-same","account-different","account-pending","account-error","account-signed-out","server-checking"]
             for kind in kinds {for dark in [false,true] {

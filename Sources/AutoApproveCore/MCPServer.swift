@@ -188,26 +188,37 @@ public enum AutoApproveMCPServer {
         }).union(["get_group_status"])
     private static let groupTools: Set<String> = ["wait_group_dependencies", "update_group_wait", "complete_group_task", "get_session_groups", "get_group_status", "get_group_topology", "set_group_relationship", "manage_group_subgroup", "assign_group_task", "assign_group_tasks", "list_group_background_jobs","stop_group_background_job","watch_group_events","explain_group_delivery","get_group_member_goal","manage_group_member_goal","manage_group_task","retry_group_submission","replace_group_task","clear_group_composer","interrupt_group_task", "manage_group_inbox", "cancel_group_messages", "set_group_message_priority", "answer_group_question", "reconnect_group_member", "send_group_message", "ask_group_question", "reply_group_question", "get_group_messages", "get_group_member_terminal", "ack_group_messages", "clear_session_group", "clear_group_member", "set_group_member_title", "set_group_member_tab_color", "get_group_clear_status"]
 
-    private final class ParentContext {
+    final class ParentContext {
         private let lock = NSLock()
-        private var cached: (parent: pid_t, agent: ProcessRecord, environment: [String: String])?
+        private var cached: (chain: [ProcessRecord], homeEnvironment: [String: String])?
 
-        func resolve(environment: [String: String]) -> (agent: ProcessRecord?, home: String?) {
-            let parent = getppid()
-            if let previous = lock.withLock({ cached }), previous.parent == parent,
-               previous.agent.pid == parent, let current = try? ProcessDiscovery.read(pid: parent).first,
-               current.started == previous.agent.started, current.executable == previous.agent.executable,
-               current.tty == previous.agent.tty, getppid() == parent {
-                return (current, CodexGroupIdentity.home(environment: previous.environment))
+        func resolve(environment: [String: String], parentPID: () -> pid_t = getppid,
+                     reader: (Int32) throws -> [ProcessRecord] = { try ProcessDiscovery.read(pid: $0) },
+                     readEnvironment: (ProcessRecord) -> [String: String]? = ProcessEnvironment.read) -> (agent: ProcessRecord?, home: String?) {
+            let parent = parentPID()
+            if let previous = lock.withLock({ cached }), previous.chain.first?.pid == parent {
+                var agent: ProcessRecord?
+                for expected in previous.chain {
+                    guard let rows = try? reader(expected.pid), rows.count == 1, let current = rows.first,
+                          current.pid == expected.pid, current.parent == expected.parent,
+                          current.started == expected.started, current.tty == expected.tty,
+                          current.executable.utf8.elementsEqual(expected.executable.utf8) else {
+                        agent = nil
+                        break
+                    }
+                    agent = current
+                }
+                if let agent, parentPID() == parent { return (agent, CodexGroupIdentity.home(environment: previous.homeEnvironment)) }
             }
-            let agent = try? ProcessDiscovery.enclosingAgent(of: parent)
-            guard getppid() == parent else {
+            let chain = try? ProcessDiscovery.enclosingAgentChain(of: parent, reader: reader)
+            let agent = chain?.last
+            let source = environment["CODEX_HOME"] != nil ? environment : (agent.flatMap(readEnvironment) ?? environment)
+            guard parentPID() == parent else {
                 lock.withLock { cached = nil }
                 return (nil, CodexGroupIdentity.home(environment: environment))
             }
-            let source = environment["CODEX_HOME"] != nil ? environment : (agent.flatMap(ProcessEnvironment.read) ?? environment)
             let homeEnvironment = source["CODEX_HOME"].map { ["CODEX_HOME": $0] } ?? [:]
-            lock.withLock { cached = agent.map { (parent, $0, homeEnvironment) } }
+            lock.withLock { cached = chain.map { ($0, homeEnvironment) } }
             return (agent, CodexGroupIdentity.home(environment: homeEnvironment))
         }
     }

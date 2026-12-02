@@ -143,13 +143,18 @@ import Foundation
     deinit { expiry?.cancel() }
 }
 
+struct RemoteTerminalFeedDelivery {
+    let frame: RemoteTerminalFrame
+    let heartbeat: Bool
+}
+
 @MainActor private final class RemoteTerminalFeed {
     private struct Subscriber {
         var sequence = -1
         var lastObservation: UInt64 = 0
         var heartbeatDue = false
         var timeout: Task<Void, Never>?
-        var waiter: CheckedContinuation<RemoteTerminalFrame, Error>?
+        var waiter: CheckedContinuation<RemoteTerminalFeedDelivery, Error>?
     }
     private var subscribers: [UUID: Subscriber] = [:]
     private var observed: UInt64 = 0
@@ -243,10 +248,10 @@ import Foundation
             subscribers[id]?.heartbeatDue = false
             subscribers[id]?.lastObservation = observed
             subscribers[id]?.waiter = nil; subscribers[id]?.sequence = frame.sequence ?? 0
-            waiter.resume(returning:frame)
+            waiter.resume(returning: .init(frame: frame, heartbeat: subscriber.heartbeatDue))
         }
     }
-    fileprivate func next(_ id: UUID, timeout: TimeInterval?) async throws -> RemoteTerminalFrame {
+    fileprivate func next(_ id: UUID, timeout: TimeInterval?) async throws -> RemoteTerminalFeedDelivery {
         try await withTaskCancellationHandler(operation:{
             try Task.checkCancellation()
             guard let subscriber = subscribers[id] else { throw CancellationError() }
@@ -254,7 +259,7 @@ import Foundation
             guard subscriber.waiter == nil else { throw RemoteHTTPError(500,"중복된 터미널 감시 요청입니다.") }
             if let latest, (latest.sequence ?? 0) > subscriber.sequence {
                 subscribers[id]?.lastObservation = observed
-                subscribers[id]?.sequence = latest.sequence ?? 0; return latest
+                subscribers[id]?.sequence = latest.sequence ?? 0; return .init(frame: latest, heartbeat: false)
             }
             return try await withCheckedThrowingContinuation { continuation in
                 subscribers[id]?.waiter = continuation
@@ -270,7 +275,7 @@ import Foundation
                         }
                         self.subscribers[id]?.lastObservation = self.observed
                         self.subscribers[id]?.waiter = nil
-                        waiter.resume(returning: latest)
+                        waiter.resume(returning: .init(frame: latest, heartbeat: true))
                     }
                 }
             }
@@ -296,7 +301,8 @@ import Foundation
     private let id: UUID
     let initial: RemoteTerminalFrame
     fileprivate init(feed: RemoteTerminalFeed, id: UUID, initial: RemoteTerminalFrame) { self.feed = feed; self.id = id; self.initial = initial }
-    func next(timeout: TimeInterval? = nil) async throws -> RemoteTerminalFrame { try await feed.next(id, timeout: timeout) }
+    func next(timeout: TimeInterval) async throws -> RemoteTerminalFeedDelivery { try await feed.next(id, timeout: timeout) }
+    func next() async throws -> RemoteTerminalFrame { try await feed.next(id, timeout: nil).frame }
     func cancel() { feed.remove(id) }
     deinit {
         let feed = feed, id = id

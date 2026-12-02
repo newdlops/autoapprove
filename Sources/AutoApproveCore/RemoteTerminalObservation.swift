@@ -18,16 +18,20 @@ final class RemoteTerminalChangeSignal: @unchecked Sendable {
         lock.unlock()
         callbacks.forEach { $0() }
     }
-    func observe() -> RemoteTerminalObservation { RemoteTerminalObservation(signal:self) }
+    func observe(initiallyPending: Bool = true) -> RemoteTerminalObservation {
+        RemoteTerminalObservation(signal: self, initiallyPending: initiallyPending)
+    }
 }
 
 final class RemoteTerminalObservation: @unchecked Sendable {
     private let lock = NSLock(), signal: RemoteTerminalChangeSignal
-    private var token: UUID?, pending = true
+    private var token: UUID?
+    private var pending: Bool
     private var waiter: (UUID, CheckedContinuation<Void,Never>)?
     private var timeout: Task<Void,Never>?
     private var cursorObservation: TerminalCursorObservation?
-    fileprivate init(signal: RemoteTerminalChangeSignal) {
+    fileprivate init(signal: RemoteTerminalChangeSignal, initiallyPending: Bool) {
+        pending = initiallyPending
         self.signal = signal; token = signal.add { [weak self] in self?.changed() }
     }
     @MainActor func observeNativeCursor(_ changed: @escaping @Sendable () -> Void) {
@@ -38,7 +42,7 @@ final class RemoteTerminalObservation: @unchecked Sendable {
         }
     }
     private func changed() {
-        lock.lock(); pending = true; let current = waiter; waiter = nil
+        lock.lock(); let current = waiter; pending = current == nil; waiter = nil
         let timer = timeout; timeout = nil; lock.unlock()
         timer?.cancel(); current?.1.resume()
     }

@@ -54,8 +54,10 @@ actor RemoteReceipts {
                 if !migrated {
                     let legacy = directory.appendingPathComponent("web-requests.json")
                     if FileManager.default.fileExists(atPath: legacy.path) {
-                        for entry in try JSONDecoder().decode([Receipt].self, from: Data(contentsOf: legacy)) {
-                            try insert(entry)
+                        // Keep the original file for recovery, including malformed legacy data.
+                        let entries = try? JSONDecoder().decode([Receipt].self, from: Data(contentsOf: legacy))
+                        for entry in entries ?? [] {
+                            try insert(entry, migrating: true)
                         }
                     }
                     try execute("PRAGMA user_version=1")
@@ -74,8 +76,9 @@ actor RemoteReceipts {
             body.withUnsafeBytes { sqlite3_bind_blob64(stmt, index, $0.baseAddress, UInt64($0.count), transient) }
         guard result == SQLITE_OK else { throw unavailable }
     }
-    private func insert(_ entry: Receipt) throws {
-        try statement("INSERT INTO receipts(id,fingerprint,response,status) VALUES(?,?,?,?)") { stmt in
+    private func insert(_ entry: Receipt, migrating: Bool = false) throws {
+        let insert = migrating ? "INSERT OR IGNORE" : "INSERT"
+        try statement("\(insert) INTO receipts(id,fingerprint,response,status) VALUES(?,?,?,?)") { stmt in
             guard sqlite3_bind_text(stmt, 1, entry.id, -1, transient) == SQLITE_OK,
                   sqlite3_bind_text(stmt, 2, entry.fingerprint, -1, transient) == SQLITE_OK else { throw unavailable }
             try bind(entry.response, to: stmt, at: 3)

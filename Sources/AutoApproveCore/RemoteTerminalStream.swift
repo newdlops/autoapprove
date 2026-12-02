@@ -74,7 +74,7 @@ struct RemoteTerminalControls: Equatable {
     private let eventEncoder: JSONEncoder
     private let wireEncoder: RemoteTerminalWireEncoder?
     private let waitForChange: (@Sendable (TimeInterval) async -> Void)?
-    private let pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFrame)?
+    private let pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFeedDelivery)?
     private let responsive: @MainActor @Sendable () -> Bool
     private var initial: RemoteTerminalFrame?
     private var previous: RemoteTerminalFrame?
@@ -85,7 +85,7 @@ struct RemoteTerminalControls: Equatable {
     private var onCancel: (@MainActor () -> Void)?
     private var revision: String?
     private var controls: RemoteTerminalControls?
-    private var emittedAt = Date.distantPast
+    private var emittedAt = -TimeInterval.infinity
     private var task: Task<Void, Never>?
     private var waiter: RemoteHTTPStreamCompletion?
     private var cancelled = false
@@ -94,7 +94,7 @@ struct RemoteTerminalControls: Equatable {
     init(initial: RemoteTerminalFrame, emitInitial: Bool = true, delta: Bool = false, copy: Bool = false,
          resume: RemoteTerminalFrame? = nil, compact: Bool = false, paced: Bool = false, binary: Bool = false, wireVersion: Int = 2,
          onCancel: (@MainActor () -> Void)? = nil, waitForChange: (@Sendable (TimeInterval) async -> Void)? = nil,
-         pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFrame)? = nil,
+         pacedRead: (@MainActor @Sendable (TimeInterval) async throws -> RemoteTerminalFeedDelivery)? = nil,
          responsive: @escaping @MainActor @Sendable () -> Bool = { true }, read: @escaping @MainActor @Sendable () async throws -> RemoteTerminalFrame) throws {
         // A resume basis affects only output encoding. The initial frame above
         // has already passed fresh original/permission checks.
@@ -108,7 +108,7 @@ struct RemoteTerminalControls: Equatable {
         self.initial = emitInitial ? initial : nil; self.read = read; self.delta = delta
         copyEnabled = delta && copy; self.compact = compact; self.paced = paced; self.onCancel = onCancel
         if !emitInitial {
-            revision = initial.revision; controls = RemoteTerminalControls(initial); emittedAt = Date(); previous = delta ? initial : nil
+            revision = initial.revision; controls = RemoteTerminalControls(initial); emittedAt = ProcessInfo.processInfo.systemUptime; previous = delta ? initial : nil
         }
         self.waitForChange = waitForChange
         self.pacedRead = pacedRead
@@ -129,22 +129,25 @@ struct RemoteTerminalControls: Equatable {
             guard let self else { return }
             do {
                 while !self.cancelled, !Task.isCancelled {
+                    var heartbeat = false
                     let frame: RemoteTerminalFrame
                     if let initial = self.initial { self.initial = nil; frame = initial }
                     else if let pacedRead = self.pacedRead {
-                        frame = try await pacedRead(max(0.01, 2 - Date().timeIntervalSince(self.emittedAt)))
+                        let delivery = try await pacedRead(max(0.01, 2 - (ProcessInfo.processInfo.systemUptime - self.emittedAt)))
+                        frame = delivery.frame
+                        heartbeat = delivery.heartbeat
                     } else { frame = try await RemoteTerminalReadRecovery.read(self.read) }
                     guard !self.cancelled, !Task.isCancelled else { self.finish(.success(nil)); return }
                     let controls = RemoteTerminalControls(frame)
                     self.unchanged = frame.revision == self.revision && controls == self.controls ? self.unchanged + 1 : 0
-                    if frame.revision != self.revision || controls != self.controls || Date().timeIntervalSince(self.emittedAt) >= 2 {
+                    if heartbeat || frame.revision != self.revision || controls != self.controls || (ProcessInfo.processInfo.systemUptime - self.emittedAt) >= 2 {
                         let data: Data
                         if self.compact, frame.streamID != nil, frame.revision == self.revision, controls == self.controls {
                             data = try RemoteServerEvent.terminalAlive(frame,encoder:self.eventEncoder,wire:self.wireEncoder)
                         }
                         else if self.delta { data = try RemoteServerEvent.screen(RemoteTerminalUpdate(frame,previous:self.previous,delta:true,copy:self.copyEnabled),encoder:self.eventEncoder,wire:self.wireEncoder) }
                         else { data = try RemoteServerEvent.screen(RemoteTerminalUpdate(frame,knownRevision:self.revision),encoder:self.eventEncoder,wire:self.wireEncoder) }
-                        self.revision = frame.revision; self.controls = controls; self.emittedAt = Date()
+                        self.revision = frame.revision; self.controls = controls; self.emittedAt = ProcessInfo.processInfo.systemUptime
                         if self.delta { self.previous = frame }
                         self.finish(.success(data)); return
                     }
@@ -153,7 +156,7 @@ struct RemoteTerminalControls: Equatable {
                     // their in-flight read/cache across viewers; VS Code's latest
                     // snapshot already arrives on its existing bridge connection.
                     let interval = min(RemoteTerminalPolling.interval(unchanged:self.unchanged,responsive:self.responsive()),
-                        max(0.01,2-Date().timeIntervalSince(self.emittedAt)))
+                        max(0.01,2-(ProcessInfo.processInfo.systemUptime - self.emittedAt)))
                     if let waitForChange = self.waitForChange { await waitForChange(interval) }
                     else { try await Task.sleep(for:.seconds(interval)) }
                 }

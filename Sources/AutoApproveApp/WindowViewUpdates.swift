@@ -233,6 +233,13 @@ extension EnvironmentValues {
 }
 
 extension View {
+    @MainActor func refreshOnWindowActivation(visible: Bool, refresh: @escaping () -> Void) -> some View {
+        onChange(of: visible) { _, visible in if visible { refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if visible { refresh() }
+            }
+    }
+
     @MainActor func windowUpdates(_ updates: WindowViewUpdates, sources: [ObservableObjectPublisher]) -> some View {
         windowUpdates(updates, sources: sources.map { $0.eraseToAnyPublisher() })
     }

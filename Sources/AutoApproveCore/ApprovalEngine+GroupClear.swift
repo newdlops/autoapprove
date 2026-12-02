@@ -153,7 +153,7 @@ extension ApprovalEngine {
         // An empty inventory on startup does not establish that the original
         // processes exited. Resume only after a successful discovery snapshot.
         guard groupClearDiscoveryReady, groupClearTask == nil, !remoteInputStopped else { return }
-        let observation = groupClearChanges.observe()
+        let observation = groupClearChanges.observe(initiallyPending: false)
         groupClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             while !Task.isCancelled, let self, !self.remoteInputStopped {

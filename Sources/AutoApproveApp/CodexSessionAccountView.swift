@@ -16,6 +16,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
     @State private var detachPresentation:CodexAccountLoginPresentation?
     @State private var loading=false
     @State private var accountHome: String?
+    @State private var expanded = false
     @State private var refreshRequest = UUID()
     @State private var transition: Transition?
     private struct Transition: Equatable {
@@ -39,79 +40,81 @@ private struct CodexAccountLoginPresentation:Identifiable {
                              apply: { try await engine.codexSessionSpeed(sessionID, expected: $0, change: $1) })
                 .id(sessionID)
         }
-        DisclosureGroup("로그인 계정 및 서버 설정") {
-            CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held,
-                refresh:{refreshRequest = UUID()},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
-                    guard let account else{return}
-                    Task {
-                        do {_ = try await verifiedTargets(account);try await engine.reconnectCodexLogin(home:account.target.home)}
-                        catch {self.error=error.localizedDescription}
+        DisclosureGroup("로그인 계정 및 서버 설정", isExpanded: $expanded) {
+            if expanded {
+                CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held,
+                    refresh:{refreshRequest = UUID()},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
+                        guard let account else{return}
+                        Task {
+                            do {_ = try await verifiedTargets(account);try await engine.reconnectCodexLogin(home:account.target.home)}
+                            catch {self.error=error.localizedDescription}
+                        }
+                    },changeGroup:{
+                        if let account {movePresentation = .init(account:account)}
+                        else if let standalone {standaloneMove=standalone}
+                    },standalone:standalone,makeIndependent:{if let account {detachPresentation = .init(account:account)}},
+                    serverLink:serverLink,serverLinkError:serverLinkError,linkingServer:linkingServer,
+                    verifyServerLink:{verifyServerLink()})
+                    .padding(.horizontal,24).padding(.vertical,12)
+                    .task(id: windowVisible && expanded ? refreshRequest : nil) {
+                        guard windowVisible && expanded else { return }
+                        let request = refreshRequest
+                        guard transition?.reconnecting != true else { return }
+                        while !Task.isCancelled && request == refreshRequest {
+                            await load(request)
+                            do {try await Task.sleep(for:.seconds(30))} catch {return}
+                        }
                     }
-                },changeGroup:{
-                    if let account {movePresentation = .init(account:account)}
-                    else if let standalone {standaloneMove=standalone}
-                },standalone:standalone,makeIndependent:{if let account {detachPresentation = .init(account:account)}},
-                serverLink:serverLink,serverLinkError:serverLinkError,linkingServer:linkingServer,
-                verifyServerLink:{verifyServerLink()})
-                .padding(.horizontal,24).padding(.vertical,12)
-                .task(id: windowVisible ? refreshRequest : nil) {
-                    guard windowVisible else { return }
-                    let request = refreshRequest
-                    guard transition?.reconnecting != true else { return }
-                    while !Task.isCancelled && request == refreshRequest {
-                        await load(request)
-                        do {try await Task.sleep(for:.seconds(30))} catch {return}
+                    .onReceive(engine.$codexAccountTransitionBusy){busy=$0}
+                    .onReceive(engine.$codexAccountTransitionStates) { states in
+                        held = states.values.contains(where: \.held)
+                        let entry = states.first { home, state in
+                            if let accountHome { return home == accountHome }
+                            return state.witnesses.contains { "process:\($0.pid):\($0.started)" == sessionID }
+                        }
+                        let next = entry.map { Transition(home: $0.key, account: $0.value.account,
+                                                          request: $0.value.loginRequestID, phase: $0.value.phase) }
+                        guard transition != next else { return }
+                        let wasReconnecting = transition?.reconnecting == true
+                        transition = next
+                        if next?.reconnecting == true {
+                            account=nil;standalone=nil;serverLink=nil;error=nil;loading=true
+                        }
+                        if wasReconnecting || next?.reconnecting == true || next?.phase == .complete || next?.phase == .resuming {
+                            refreshRequest = UUID()
+                        }
                     }
-                }
-                .onReceive(engine.$codexAccountTransitionBusy){busy=$0}
-                .onReceive(engine.$codexAccountTransitionStates) { states in
-                    held = states.values.contains(where: \.held)
-                    let entry = states.first { home, state in
-                        if let accountHome { return home == accountHome }
-                        return state.witnesses.contains { "process:\($0.pid):\($0.started)" == sessionID }
+                    .sheet(item:$movePresentation) {presentation in
+                        CodexSessionMoveView(engine:engine,source:presentation.account,close:{movePresentation=nil})
                     }
-                    let next = entry.map { Transition(home: $0.key, account: $0.value.account,
-                                                      request: $0.value.loginRequestID, phase: $0.value.phase) }
-                    guard transition != next else { return }
-                    let wasReconnecting = transition?.reconnecting == true
-                    transition = next
-                    if next?.reconnecting == true {
-                        account=nil;standalone=nil;serverLink=nil;error=nil;loading=true
+                    .sheet(item:$standaloneMove) {source in
+                        CodexSessionMoveView(engine:engine,standalone:source,close:{standaloneMove=nil})
                     }
-                    if wasReconnecting || next?.reconnecting == true || next?.phase == .complete || next?.phase == .resuming {
-                        refreshRequest = UUID()
+                    .sheet(item:$detachPresentation) {presentation in
+                        CodexSessionDetachView(engine:engine,source:presentation.account,close:{detachPresentation=nil})
                     }
-                }
-                .sheet(item:$movePresentation) {presentation in
-                    CodexSessionMoveView(engine:engine,source:presentation.account,close:{movePresentation=nil})
-                }
-                .sheet(item:$standaloneMove) {source in
-                    CodexSessionMoveView(engine:engine,standalone:source,close:{standaloneMove=nil})
-                }
-                .sheet(item:$detachPresentation) {presentation in
-                    CodexSessionDetachView(engine:engine,source:presentation.account,close:{detachPresentation=nil})
-                }
-                .sheet(item:$loginPresentation) {presentation in
-                        let account = self.account.flatMap { $0.target.home == presentation.account.target.home ? $0 : nil } ?? presentation.account
-                        VStack(alignment:.leading,spacing:16) {
-                            HStack {Text(account.individual ? "이 세션의 Codex 계정":"공유 Codex 계정").font(.title2.weight(.semibold));Spacer();Button("완료"){loginPresentation=nil}.keyboardShortcut(.cancelAction)}
-                            ScrollView {
-                                VStack(alignment:.leading,spacing:16) {
-                                    Text(account.individual ? "이 서버에 연결된 열린 세션은 1개입니다.":"같은 서버의 열린 Codex \(account.sharedSessions)개에 함께 적용됩니다.")
-                                        .fixedSize(horizontal:false,vertical:true)
-                                    CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTargets(account)},
-                                        transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},startLogin:engine.startCodexBrowserLogin,preferredHome:account.target.home,
-                                        reconnect:{try await engine.reconnectCodexLogin(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)})
-                                        .id(account.serverPID)
-                                    Divider()
-                                    CodexAccountTransitionSettings(enabled:engine.codexAccountTransitionEnabled,busy:busy,
-                                        states:engine.codexAccountTransitionStates,notice:engine.codexAccountTransitionNotice,error:error,
-                                        setEnabled:{value in do{try engine.setCodexAccountTransitionEnabled(value)}catch{self.error=error.localizedDescription}},
-                                        check:{Task{await engine.checkCodexAccountTransitions()}},cancel:{home in do{try engine.cancelCodexAccountTransition(home:home)}catch{self.error=error.localizedDescription}})
-                                }.frame(maxWidth:.infinity,alignment:.leading)
-                            }
-                        }.padding(24).frame(width:600,height:660)
-                }
+                    .sheet(item:$loginPresentation) {presentation in
+                            let account = self.account.flatMap { $0.target.home == presentation.account.target.home ? $0 : nil } ?? presentation.account
+                            VStack(alignment:.leading,spacing:16) {
+                                HStack {Text(account.individual ? "이 세션의 Codex 계정":"공유 Codex 계정").font(.title2.weight(.semibold));Spacer();Button("완료"){loginPresentation=nil}.keyboardShortcut(.cancelAction)}
+                                ScrollView {
+                                    VStack(alignment:.leading,spacing:16) {
+                                        Text(account.individual ? "이 서버에 연결된 열린 세션은 1개입니다.":"같은 서버의 열린 Codex \(account.sharedSessions)개에 함께 적용됩니다.")
+                                            .fixedSize(horizontal:false,vertical:true)
+                                        CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTargets(account)},
+                                            transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},startLogin:engine.startCodexBrowserLogin,preferredHome:account.target.home,
+                                            reconnect:{try await engine.reconnectCodexLogin(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)})
+                                            .id(account.serverPID)
+                                        Divider()
+                                        CodexAccountTransitionSettings(enabled:engine.codexAccountTransitionEnabled,busy:busy,
+                                            states:engine.codexAccountTransitionStates,notice:engine.codexAccountTransitionNotice,error:error,
+                                            setEnabled:{value in do{try engine.setCodexAccountTransitionEnabled(value)}catch{self.error=error.localizedDescription}},
+                                            check:{Task{await engine.checkCodexAccountTransitions()}},cancel:{home in do{try engine.cancelCodexAccountTransition(home:home)}catch{self.error=error.localizedDescription}})
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }
+                            }.padding(24).frame(width:600,height:660)
+                    }
+            }
         }
     }
     private func load(_ request: UUID) async {

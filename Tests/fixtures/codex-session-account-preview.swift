@@ -24,10 +24,92 @@ import AutoApproveCore
         .sheet(isPresented:$move){CodexSessionMoveView(engine:engine,source:Self.info(shared:shared),close:{move=false})}
     }
 }
+/// Drive SwiftUI's real disclosure binding without taking keyboard or mouse focus.
+@MainActor private final class DisclosureFixture: ObservableObject {
+    @Published var expanded = false
+    @Published var visible = true
+    var reads = 0
+    var cancelled = 0
+    var activations = 0
+
+    func read() async throws -> [CodexAccountTransitionTarget] {
+        reads += 1
+        do { try await Task.sleep(for: .seconds(10)) }
+        catch { cancelled += 1; throw error }
+        return []
+    }
+}
+private struct DrivenDisclosure: DisclosureGroupStyle {
+    @ObservedObject var fixture: DisclosureFixture
+    func makeBody(configuration: Configuration) -> some View {
+        VStack {
+            configuration.label
+            // Include the content even when collapsed, as some native styles do.
+            configuration.content
+        }
+        .onChange(of: fixture.expanded) { _, value in configuration.isExpanded = value }
+    }
+}
+@MainActor private struct DisclosureHarness: View {
+    @ObservedObject var fixture: DisclosureFixture
+    let engine: ApprovalEngine
+    var body: some View {
+        CodexSessionAccountView(engine: engine, sessionID: "fixture-account")
+            .disclosureGroupStyle(DrivenDisclosure(fixture: fixture))
+            .environment(\.automationWindowVisible, fixture.visible)
+            .refreshOnWindowActivation(visible: fixture.visible) { fixture.activations += 1 }
+    }
+}
+
+@MainActor private func verifyDisclosure(at output: URL) throws {
+    let fixture = DisclosureFixture()
+    let engine = try ApprovalEngine(paths: .init(directory: output.appendingPathComponent("disclosure-fixture")),
+        processReader: { [] }, nativeKeyboardActivity: .inactive, codexAccountTargets: { _ in try await fixture.read() })
+    defer { engine.stop() }
+    engine.updateDiscovery([AgentSession(id: "fixture-account", agent: .codex, pid: 1234567, started: "fixture",
+        tty: "/dev/fixture", cwd: "/fixture", terminal: .terminal)], records: [])
+    let view = NSHostingView(rootView: DisclosureHarness(fixture: fixture, engine: engine))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 420), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = view
+    func pump(until condition: () -> Bool = { false }, seconds: TimeInterval = 0.2) {
+        let end = Date().addingTimeInterval(seconds)
+        repeat {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        } while !condition() && Date() < end
+    }
+    pump()
+    guard fixture.reads == 0 else { throw AppError.message("Collapsed account started polling") }
+    fixture.expanded = true
+    pump(until: { fixture.reads > 0 }, seconds: 2)
+    guard fixture.reads == 1 else { throw AppError.message("Expansion did not start exactly one account query") }
+    fixture.expanded = false
+    pump(until: { fixture.cancelled > 0 }, seconds: 2)
+    guard fixture.cancelled == 1 else { throw AppError.message("Collapse did not cancel the account query") }
+    fixture.visible = false
+    fixture.expanded = true
+    pump()
+    let hiddenCount = fixture.activations
+    NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+    pump()
+    guard fixture.activations == hiddenCount else { throw AppError.message("Hidden window refreshed on activation") }
+    guard fixture.reads == 1 else { throw AppError.message("Hidden account started polling") }
+    fixture.visible = true
+    pump(until: { fixture.reads > 1 }, seconds: 2)
+    guard fixture.reads == 2 else { throw AppError.message("Visible expanded account did not resume polling") }
+    let visibleCount = fixture.activations
+    NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+    pump()
+    guard fixture.activations == visibleCount + 1 else { throw AppError.message("Visible window missed activation refresh") }
+    print("PASS visible settings activation refresh")
+    print("PASS native account disclosure: collapsed, expanded, cancelled, hidden and visible again")
+}
+
 @main struct SessionAccountPreviewApp {
     @MainActor static func main() throws {
         _=NSApplication.shared;NSApp.setActivationPolicy(.regular)
         let output=URL(fileURLWithPath:CommandLine.arguments[1]);try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
+        try verifyDisclosure(at: output)
         let engine=try ApprovalEngine(paths:.init(directory:output.appendingPathComponent("private-fixture")),processReader:{[]},nativeKeyboardActivity:.inactive)
         defer{engine.stop()}
         for mode in ["shared","individual","existing","long","loading","error","busy","standalone"] {for dark in [false,true] {for width in [350.0,600.0] {

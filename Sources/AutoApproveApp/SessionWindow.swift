@@ -531,6 +531,7 @@ private enum SessionListSort: String, CaseIterable {
         .windowUpdates(viewUpdates, sources: [
             engine.presentationUpdates.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             engine.$codexAccountTransitionStates.windowChanges,
+            engine.$codexHoldRevision.windowChanges,
             engine.$initialDiscoveryComplete.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             notifications.objectWillChange.eraseToAnyPublisher()
         ])

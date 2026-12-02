@@ -254,7 +254,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var changingGoalThreads=Set<String>()
     var cohortRestartCoordinator:CodexCohortRestart?
     var cohortExecutionTasks:[UUID:Task<CodexCohortRestartState,Error>]=[:]
-    var cohortHeldSessionIDs=Set<String>()
+    @Published public private(set) var codexHoldRevision: UInt64 = 0
+    var cohortHeldSessionIDs=Set<String>() { didSet { if oldValue != cohortHeldSessionIDs { codexHoldRevision &+= 1 } } }
     var nextCohortRecovery=Date.distantPast
     var cohortRecoveryScheduled=Set<UUID>()
     var officialAttachmentHomes=Set<String>()
@@ -662,7 +663,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var codexAccountInspectionTasks:[String:(id:UUID,task:Task<CodexAccountInspection,Error>)]=[:]
     var codexAccountInspectionEpochs:[String:UUID]=[:]
     @Published public internal(set) var codexSessionAttachmentNotice:String?
-    var codexSessionAttachments:[String:CodexSessionAttachment]=[:]
+    var codexSessionAttachments:[String:CodexSessionAttachment]=[:] { didSet { codexHoldRevision &+= 1 } }
     var codexAttachmentWaitReasons:[String:String]=[:]
     var codexAttachmentToolHostGrants:[String:[String:[ProcessRecord]]]=[:]
     var codexAttachmentHomes:Set<String>=[]
@@ -670,7 +671,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var codexNativeAttachmentPending: [String: String] = [:]
     private var pendingBrowserLogin: UUID?
     var codexNativeAttachmentFailures:Set<String>=[]
-    var codexAttachmentActiveIDs:Set<String>=[]
+    var codexAttachmentActiveIDs:Set<String>=[] { didSet { if oldValue != codexAttachmentActiveIDs { codexHoldRevision &+= 1 } } }
     var codexManagedServerAutomaticTask:Task<Void,Never>?
     var codexManagedServerAutomaticHomes:Set<String>=[]
     var codexManagedServerStartTask:Task<CodexManagedServerStatus,Error>?
@@ -678,13 +679,28 @@ private struct ScreenAnalysisStorageKey: Hashable {
     let codexAccountProcessReader: @Sendable () throws -> [ProcessRecord]
     var codexAccountCoordinators: [String: CodexAccountTransitionCoordinator] = [:]
     var codexMigrationCoordinator:CodexSessionMigrationCoordinator?
-    var codexMigrationHeldClients:Set<CodexMigrationClientID>=[]
-    var codexMigrationRecoveryError:String?
-    var codexMigrationReconnectContexts:[String:SessionExitRecovery]=[:]
-    private var codexMigrationReconnectRecoveryError:String?
+    var codexMigrationHeldClients:Set<CodexMigrationClientID>=[] { didSet { if oldValue != codexMigrationHeldClients { codexHoldRevision &+= 1 } } }
+    var codexMigrationRecoveryError:String? { didSet { if oldValue != codexMigrationRecoveryError { codexHoldRevision &+= 1 } } }
+    var codexMigrationReconnectContexts:[String:SessionExitRecovery]=[:] { didSet { codexHoldRevision &+= 1 } }
+    private var codexMigrationReconnectRecoveryError:String? { didSet { if oldValue != codexMigrationReconnectRecoveryError { codexHoldRevision &+= 1 } } }
     var codexMigrationRunningIDs:Set<String>=[]
-    var codexAccountObservedTargets: [CodexAccountTransitionTarget] = []
-    var codexAccountMembershipVerifiedAt:Date?
+    var codexAccountObservedTargets: [CodexAccountTransitionTarget] = [] { didSet { if oldValue != codexAccountObservedTargets { codexHoldRevision &+= 1 } } }
+    private var membershipExpiryTask: Task<Void, Never>?
+    var codexAccountMembershipVerifiedAt: Date? {
+        didSet {
+            if oldValue.map({ Date().timeIntervalSince($0) < 8 }) != codexAccountMembershipVerifiedAt.map({ Date().timeIntervalSince($0) < 8 }) {
+                codexHoldRevision &+= 1
+            }
+            membershipExpiryTask?.cancel()
+            guard let stamp = codexAccountMembershipVerifiedAt, codexAccountTransitionHeld else { return }
+            membershipExpiryTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0, stamp.addingTimeInterval(8).timeIntervalSinceNow))) }
+                catch { return }
+                guard let self, self.codexAccountMembershipVerifiedAt == stamp, self.codexAccountTransitionHeld else { return }
+                self.codexHoldRevision &+= 1
+            }
+        }
+    }
     private var codexAccountMembershipRefreshTask:Task<Void,Never>?
     var codexAccountTransitionTask: Task<Void, Never>?
     var codexAccountCheckTask:Task<Void,Never>?
