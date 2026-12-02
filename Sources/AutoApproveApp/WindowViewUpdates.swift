@@ -35,6 +35,49 @@ import AutoApproveCore
         }
     }
 
+    struct PositionTarget: Hashable {
+        let id: String
+        let host: TerminalKind
+        let tty: String
+
+        init?(_ session: AgentSession) {
+            guard session.phase != .ended, [.terminal, .iterm].contains(session.terminal) else { return nil }
+            id = session.id
+            host = session.terminal
+            tty = session.tty
+        }
+    }
+
+    private var positions: [PositionTarget: TerminalListPosition] = [:]
+
+    func position(_ session: AgentSession) -> TerminalListPosition? {
+        PositionTarget(session).flatMap { positions[$0] }
+    }
+
+    func observePositions(_ targets: Set<PositionTarget>) async {
+        guard !targets.isEmpty else { return }
+        let hosts = Set(targets.map(\.host))
+        while !Task.isCancelled {
+            let work = Task.detached(priority: .utility) {
+                var values: [PositionTarget: TerminalListPosition] = [:]
+                for host in hosts {
+                    try Task.checkCancellation()
+                    let observed = (try? TerminalListPosition.read(host)) ?? [:]
+                    for target in targets where target.host == host { values[target] = observed[target.tty] }
+                }
+                return values
+            }
+            guard let values = try? await withTaskCancellationHandler(operation: { try await work.value },
+                                                                      onCancel: { work.cancel() }),
+                  !Task.isCancelled else { return }
+            if positions != values {
+                objectWillChange.send()
+                positions = values
+            }
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+        }
+    }
+
     func observeModels(_ engine: ApprovalEngine) async {
         modelEngine = engine
         let updates = engine.screenModelChanges.sink { [weak self] in self?.objectWillChange.send() }

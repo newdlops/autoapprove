@@ -9,12 +9,13 @@ import Combine
 import AutoApproveCore
 
 private enum SessionListSort: String, CaseIterable {
-    case manual, project, client, model, effort, speed
+    case manual, project, terminalPosition, client, model, effort, speed
 
     var title: String {
         switch self {
         case .manual: "사용자 순서"
         case .project: "프로젝트명"
+        case .terminalPosition: "터미널 창·탭 순서"
         case .client: "클라이언트"
         case .model: "모델"
         case .effort: "추론 수준"
@@ -23,6 +24,7 @@ private enum SessionListSort: String, CaseIterable {
     }
 
     func arrange(_ sessions: [AgentSession], ascending: Bool,
+                 position: (AgentSession) -> TerminalListPosition? = { _ in nil },
                  settings: (String) -> SessionGroupModelSettings?) -> [AgentSession] {
         func sorted<Key>(by key: (AgentSession) -> Key?, less: (Key, Key) -> Bool) -> [AgentSession] {
             sessions.map { (session: $0, value: key($0)) }.sorted { a, b in
@@ -36,6 +38,7 @@ private enum SessionListSort: String, CaseIterable {
         }
         switch self {
         case .manual: return sessions
+        case .terminalPosition: return sorted(by: position, less: <)
         case .project: return sorted(by: { $0.project }, less: precedes)
         case .client: return sorted(by: { $0.agent.title }, less: precedes)
         case .model: return sorted(by: { settings($0.id)?.model }, less: precedes)
@@ -222,7 +225,7 @@ private enum SessionListSort: String, CaseIterable {
                                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        let rows = sort.arrange(visible, ascending: ascending, settings: viewUpdates.displayValue)
+                        let rows = sort.arrange(visible, ascending: ascending, position: viewUpdates.position, settings: viewUpdates.displayValue)
                         let tree = SessionListTree.build(rows)
                         let displayed = tree.ungrouped
                         let groupIDs = orderedGroupIDs()
@@ -387,7 +390,7 @@ private enum SessionListSort: String, CaseIterable {
         })
     }
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
-        SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
+        SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), position: viewUpdates.position(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
             setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
             reveal: { reveal(session) })
             .tag(session.id)
@@ -602,7 +605,9 @@ private enum SessionListSort: String, CaseIterable {
         }
     }
     var body: some View {
+        let targets = viewUpdates.isVisible ? Set(engine.snapshot.sessions.compactMap(WindowViewUpdates.PositionTarget.init)) : []
         windowContent
+        .task(id: targets) { await viewUpdates.observePositions(targets) }
         .task(id: viewUpdates.isVisible ? engine.snapshot.sessions.filter { $0.agent != .shell && $0.phase != .ended }
             .map { $0.id + "/" + ($0.codexApprovalBinding?.threadID ?? $0.providerID ?? "") }.sorted() : []) {
             if viewUpdates.isVisible { await viewUpdates.observeModels(engine) }
@@ -719,6 +724,7 @@ private enum SessionListSort: String, CaseIterable {
 private struct SessionRow: View {
     let session: AgentSession
     let modelLabel: String
+    var position: TerminalListPosition? = nil
     let paused: Bool
     let selected: Bool
     let setAutomatic: (Bool) -> Void
@@ -729,7 +735,7 @@ private struct SessionRow: View {
         // Update the live handlers even when the display value is unchanged.
         // The box belongs to this row, not to the parent captured by a handler.
         let _ = actions.update(automatic: setAutomatic, reveal: reveal)
-        SessionRowDisplay(session: session, modelLabel: modelLabel, paused: paused, selected: selected, actions: actions).equatable()
+        SessionRowDisplay(session: session, modelLabel: modelLabel, position: position, paused: paused, selected: selected, actions: actions).equatable()
     }
 }
 
@@ -751,12 +757,14 @@ private final class SessionRowActions: ObservableObject, Equatable {
 private struct SessionRowDisplay: View, Equatable {
     let session: AgentSession
     let modelLabel: String
+    var position: TerminalListPosition? = nil
     let paused: Bool
     let selected: Bool
     let actions: SessionRowActions
 
-    init(session: AgentSession, modelLabel: String, paused: Bool, selected: Bool, actions: SessionRowActions) {
+    init(session: AgentSession, modelLabel: String, position: TerminalListPosition? = nil, paused: Bool, selected: Bool, actions: SessionRowActions) {
         self.modelLabel = modelLabel
+        self.position = position
         var display = session
         display.lastActivity = .distantPast
         display.codexQuestionsObservedAt = nil
@@ -768,6 +776,11 @@ private struct SessionRowDisplay: View, Equatable {
                 Text(session.project).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
                     .help(session.cwd + "\n" + session.displayedTerminalTitle)
                 Spacer(minLength: 2)
+                if session.phase != .ended, [.terminal, .iterm].contains(session.terminal) {
+                    Text(position.map { "창 \($0.window) · 탭 \($0.tab)" } ?? "창·탭 —")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                        .help(position == nil ? "현재 창·탭 위치를 확인할 수 없습니다." : "\(session.terminal.title)의 현재 창 번호와 탭 순서")
+                }
                 PhaseLabel(session: session, highlighted: selected).font(.caption2).lineLimit(1)
                 if session.agent != .shell {
                     Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: actions.setAutomatic))

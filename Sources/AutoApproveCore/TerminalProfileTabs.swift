@@ -186,8 +186,8 @@ public enum TerminalProfileTopology {
         """
     }
 
-    static func readRows(_ ttys:[String], timeout:TimeInterval) throws -> [TerminalProfileTabSnapshot] {
-        let text=try AutomationScript.run(script(ttys:ttys,includeAll:true),app:"Terminal",denied:.permissionDenied,timeout:timeout,readOnly:true)
+    static func readRows(_ ttys:[String]?, timeout:TimeInterval) throws -> [TerminalProfileTabSnapshot] {
+        let text=try AutomationScript.run(script(ttys:ttys ?? [],includeAll:true),app:"Terminal",denied:.permissionDenied,timeout:timeout,readOnly:true)
         var all = try JSONDecoder().decode([TerminalProfileTabSnapshot].self,from:Data(text.utf8))
         var windowsByTitle: [String: Set<UInt32>] = [:], counts: [String: Int] = [:]
         for index in all.indices {
@@ -202,14 +202,14 @@ public enum TerminalProfileTopology {
                 counts[key,default:0] += 1
             }
         }
-        let wanted = Set(ttys)
-        let rows = all.filter { wanted.contains($0.tty) }.map { item in
+        let wanted = ttys.map { Set($0) }
+        let rows = all.filter { wanted?.contains($0.tty) ?? true }.map { item in
             var row=item
             if let title=row.windowTitle, windowsByTitle[title]?.count != 1 {row.windowTitle=nil}
             if let label=row.tabLabel, counts[label] != 1 {row.tabLabel=nil}
             return row
         }
-        guard rows.count==ttys.count,Set(rows.map(\.tty))==Set(ttys),Set(ttys).count==ttys.count else {
+        if let ttys, rows.count != ttys.count || Set(rows.map(\.tty)) != Set(ttys) || Set(ttys).count != ttys.count {
             throw AppError.message("Terminal 창·탭 구성이 바뀌었습니다. 다시 불러와주세요.")
         }
         return rows
