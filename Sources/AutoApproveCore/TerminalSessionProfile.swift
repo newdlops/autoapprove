@@ -201,16 +201,70 @@ public struct TerminalProfileStore: Sendable {
         try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)
             .filter {$0.lastPathComponent.hasSuffix(".autoapprove-profile.json")}
     }
-    @discardableResult public func save(_ profile: TerminalSessionProfile, expected: TerminalSessionProfile? = nil) throws -> TerminalSessionProfile {
+    @discardableResult public func save(_ profile: TerminalSessionProfile, expected: TerminalSessionProfile? = nil, openedEntries: [TerminalProfileEntry]? = nil) throws -> TerminalSessionProfile {
         try withWriteLock {
             if let expected {
                 let current = try Self.decode(Self.read(file(profile.id)))
-                guard try Self.encode(current) == Self.encode(expected) else {
-                    throw AppError.message("편집 중 프로필이 갱신되었습니다. 최신 프로필을 다시 열어 변경사항을 적용해주세요.")
+                let baseline = try Self.decode(Self.encode(expected))
+                guard current.id == profile.id, baseline.id == profile.id else { throw Self.editConflict }
+                if current != baseline {
+                    guard let openedEntries else { throw Self.editConflict }
+                    return try saveLocked(Self.mergingRefreshes(profile, openedEntries: openedEntries,
+                                                               baseline: baseline, current: current))
                 }
             }
             return try saveLocked(profile)
         }
+    }
+    private static var editConflict: AppError {
+        .message("편집 중 다른 곳에서 프로필 구성이 변경되었습니다. 최신 프로필을 다시 열어주세요.")
+    }
+
+    private static func mergingRefreshes(_ draft: TerminalSessionProfile, openedEntries: [TerminalProfileEntry],
+                                         baseline: TerminalSessionProfile, current: TerminalSessionProfile) throws -> TerminalSessionProfile {
+        // Autosave and recovery update an entry in place and project its identity into linked groups.
+        // A second editor changing the structure still gets optimistic concurrency protection.
+        var refreshed = baseline
+        guard baseline.entries.map(\.id) == current.entries.map(\.id) else { throw editConflict }
+        for index in refreshed.entries.indices {
+            let latest = current.entries[index]
+            refreshed.entries[index].conversationID = latest.conversationID
+            refreshed.entries[index].clearedConversationID = latest.clearedConversationID
+            refreshed.entries[index].recoveredFromConversationID = latest.recoveredFromConversationID
+            refreshed.entries[index].executionSettings = latest.executionSettings
+        }
+        refreshed.groups = baseline.groups.map { TerminalProfileGroup.selecting($0, entries: refreshed.entries) }
+        refreshed.savedAt = current.savedAt
+        refreshed.schema = current.schema
+        guard refreshed == current else { throw editConflict }
+
+        var result = draft
+        for index in result.entries.indices {
+            var edited = result.entries[index]
+            guard let opened = openedEntries.first(where: { $0.id == edited.id }),
+                  let slot = baseline.entries.firstIndex(where: { $0.id == opened.id })
+                        ?? baseline.entries.firstIndex(where: { $0.key == opened.key })
+                        ?? current.entries.firstIndex(where: { $0.key == opened.key }) else { continue }
+            let original = baseline.entries[slot], latest = current.entries[slot]
+            guard edited.agent == latest.agent, edited.providerHome == latest.providerHome else { continue }
+            let followsOriginal = edited.conversationID == opened.conversationID && opened.conversationID == original.conversationID
+            if followsOriginal || edited.conversationID == latest.conversationID {
+                edited.conversationID = latest.conversationID
+                edited.clearedConversationID = latest.clearedConversationID
+                edited.recoveredFromConversationID = latest.recoveredFromConversationID
+                var settings = edited.executionSettings ?? .init()
+                for field in [\TerminalProfileExecutionSettings.model, \.reasoningEffort, \.serviceTier] {
+                    if latest.executionSettings?[keyPath: field] != original.executionSettings?[keyPath: field],
+                       settings[keyPath: field] == opened.executionSettings?[keyPath: field] {
+                        settings[keyPath: field] = latest.executionSettings?[keyPath: field]
+                    }
+                }
+                edited.executionSettings = settings.isEmpty ? nil : settings
+                result.entries[index] = edited
+            }
+        }
+        result.groups = result.groups.map { TerminalProfileGroup.selecting($0, entries: result.entries) }
+        return result
     }
     func saveLocked(_ profile: TerminalSessionProfile) throws -> TerminalSessionProfile {
         let value=try profile.validated(),target=file(value.id)

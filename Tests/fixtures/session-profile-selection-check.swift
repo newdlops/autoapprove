@@ -232,6 +232,83 @@ private actor LaunchLog {
         let resolved = try await lookup.resolveConversation(draftID:lookupDraft.id,rowID:"selected")
         try check(queries == ["selected"] && resolved.entry.conversationID == conversation,"Only the selected runtime was queried")
         try check(lookup.draft?.candidates[0].entry.id == liveEntry.id && lookup.draft?.candidates[1].entry.conversationID == pinned.conversationID,"Other rows and entry identities survive a query")
+        let editStore = TerminalProfileStore(directory: root.appendingPathComponent("edits"))
+        var storedEntry = entry(40, "codex", plain, "Editing")
+        storedEntry.providerHome = try directory("isolated-codex")
+        storedEntry.executionSettings = .init(model: "model-a", reasoningEffort: "high", serviceTier: "default")
+        let linked = SessionGroupMember(agent: .codex, title: storedEntry.title, cwd: plain,
+                                       conversationID: storedEntry.conversationID, providerHome: storedEntry.providerHome)
+        let linkedGroup = SessionGroup(name: "Edited group", members: [linked], leaderMemberID: linked.id)
+        let linkedGroups = TerminalProfileGroup.capture([linkedGroup], candidates: [.init(id: "editing", entry: storedEntry)])
+        let editOriginal = try editStore.save(.init(name: "Original", entries: [storedEntry], groups: linkedGroups))
+        let editing = SessionProfilesController(store: editStore, capture: { [] })
+        await editing.reload()
+        let displayed = editing.selected!
+        try check(displayed.entries[0].executionSettings?.reasoningEffort != "high", "Display refresh produces a different effort than the stored file")
+        editing.edit(displayed)
+        try check(editing.draft?.baseline?.entries == editOriginal.entries, "Editor compares against the file that supplied the preview")
+        var renamed = displayed
+        renamed.entries = editing.draft!.candidates.map(\.entry)
+        renamed.name = "Renamed"
+        try await editing.save(renamed)
+
+        let baseline = try TerminalProfileStore.decode(TerminalProfileStore.read(editStore.file(renamed.id)))
+        try check(baseline.entries[0].executionSettings?.reasoningEffort == "high", "An unavailable display reading cannot erase the stored effort on rename")
+        editing.edit(editing.selected!)
+        var rotated = baseline
+        let clearedID = UUID().uuidString.lowercased()
+        rotated.entries[0].conversationID = clearedID
+        rotated.entries[0].clearedConversationID = clearedID
+        rotated.entries[0].executionSettings = .init(model: "model-b", reasoningEffort: "medium", serviceTier: "priority")
+        rotated.groups = TerminalProfileGroup.selecting(linkedGroups, entries: rotated.entries)
+        rotated.savedAt = Date()
+        try editStore.save(rotated)
+        await editing.reload()
+        var draftEdit = baseline
+        draftEdit.name = "Edited while clearing"
+        draftEdit.entries[0].executionSettings?.reasoningEffort = "low"
+        try await editing.save(draftEdit)
+        let merged = try TerminalProfileStore.decode(TerminalProfileStore.read(editStore.file(renamed.id)))
+        try check(merged.groups?.first?.group.members.first?.conversationID == clearedID, "Group links follow the concurrently cleared ID")
+        try check(merged.name == draftEdit.name && merged.entries[0].conversationID == clearedID && merged.entries[0].clearedConversationID == clearedID, "Renaming preserves the concurrently cleared session")
+        try check(merged.entries[0].executionSettings == .init(model:"model-b", reasoningEffort:"low", serviceTier:"priority") && merged.entries[0].usesProfileReasoningEffort == true, "Explicit reasoning wins while current model and speed survive")
+
+        var captured = merged.entries[0]
+        captured.id = UUID()
+        let captureEdit = SessionProfilesController(store: editStore, capture: { [.init(id:"runtime",entry:captured)] })
+        await captureEdit.captureCurrent(replacing: merged)
+        var latest = merged
+        latest.entries[0].conversationID = UUID().uuidString.lowercased()
+        latest.entries[0].recoveredFromConversationID = clearedID
+        latest.entries[0].clearedConversationID = nil
+        latest.groups = TerminalProfileGroup.selecting(linkedGroups, entries: latest.entries)
+        try editStore.save(latest)
+        try await captureEdit.save(.init(id: merged.id, name: "Recaptured", entries: [captured]))
+        let recaptured = try TerminalProfileStore.decode(TerminalProfileStore.read(editStore.file(merged.id)))
+        try check(recaptured.entries[0].id == captured.id && recaptured.entries[0].conversationID == latest.entries[0].conversationID && recaptured.entries[0].recoveredFromConversationID == clearedID, "A new captured row ID still follows the recovered conversation")
+
+        captureEdit.edit(recaptured)
+        var secondClear = recaptured
+        secondClear.entries[0].conversationID = UUID().uuidString.lowercased()
+        secondClear.entries[0].clearedConversationID = secondClear.entries[0].conversationID
+        try editStore.save(secondClear)
+        var explicit = recaptured
+        explicit.entries[0].conversationID = ""
+        explicit.entries[0].recoveredFromConversationID = nil
+        try await captureEdit.save(explicit)
+        let freshCLI = try TerminalProfileStore.decode(TerminalProfileStore.read(editStore.file(merged.id)))
+        try check(!freshCLI.entries[0].resumesConversation, "Explicit new CLI survives a concurrent clear")
+        captureEdit.edit(freshCLI)
+        var otherEditor = freshCLI
+        otherEditor.entries.append(entry(41, "claude", plain, "Other editor"))
+        try editStore.save(otherEditor)
+        do {
+            try await captureEdit.save(freshCLI)
+            throw AppError.message("Overwrote another editor")
+        } catch {
+            let kept = try TerminalProfileStore.decode(TerminalProfileStore.read(editStore.file(merged.id)))
+            try check(captureEdit.draft != nil && kept.entries == otherEditor.entries, "A structural conflict retains both the stored rows and the open draft")
+        }
         print("PASS \(checks) profile selection checks; production controller/restorer, exact repo roots, hidden-row exclusion, draft-free filter state, no real Terminal launch")
     }
 }
