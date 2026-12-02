@@ -1478,7 +1478,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             id = known.uuidString.lowercased()
         } else {
             guard remoteCanRead(original) else { throw AppError.message("연결 설정에서 이 탭의 터미널 앱을 연결한 뒤 다시 조회해주세요.") }
-            if !first.providerIdentityAmbiguous, let named = await profileNamedConversation(original, home: first.providerHome) {
+            if !first.providerIdentityAmbiguous, let resumed = await visibleProfileResumeID(original) {
+                id = resumed.uuidString.lowercased()
+            } else if !first.providerIdentityAmbiguous, let named = await profileNamedConversation(original, home: first.providerHome) {
                 confirmedHome = named.home
                 id = named.id
                 name = named.name
@@ -1519,6 +1521,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
         result.captureIssue = nil
         result.detail = nil
         return result
+    }
+
+    private func visibleProfileResumeID(_ session: AgentSession) async -> UUID? {
+        guard let record = records.first(where: { $0.key == session.id && $0.agent == .codex }),
+              let host = ScreenHost(kind: session.terminal), let adapter = screenAdapters[host] else { return nil }
+        let readArguments = processArgumentsReader
+        guard let id = await Task.detached(priority: .userInitiated, operation: {
+            readArguments(record).flatMap(SessionRestartCommand.codexResumeID(arguments:))
+        }).value else { return nil }
+        let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, sourcePID: session.pid, sourceStarted: session.started)
+        return try? await adapter.isolatedRead(host) {
+            let snapshot = try (adapter.validationScreens ?? adapter.screens)([target])
+            guard snapshot.failures.isEmpty, snapshot.screens.count == 1, let frame = snapshot.screens.first,
+                  frame.tty == target.tty, CodexStatusIdentity.showsResumedThread(id, screen: frame.contents) else { return nil }
+            return id
+        }
     }
 
     /// The terminal tab header can remain readable while its screen is clipped.

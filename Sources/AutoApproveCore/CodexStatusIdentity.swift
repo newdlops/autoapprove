@@ -58,6 +58,28 @@ public struct CodexStatusIdentity: Codable {
         guard ids.count == 1, let (id, count) = ids.first, count == 1 else { return .absent }
         return .card(id)
     }
+    /// Cross-check the launch UUID only against the last status pane still on
+    /// screen. A later answer, slash command, welcome pane or scrollback card
+    /// cannot establish which conversation is displayed now.
+    package static func showsResumedThread(_ id: UUID, screen: String) -> Bool {
+        let rows = PromptDetector.normalizedLines(screen).map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: " │┃\t"))
+        }.filter { !$0.isEmpty }
+        guard let header = rows.lastIndex(where: { $0.hasPrefix(">_ OpenAI Codex (v") }),
+              let composer = rows.lastIndex(where: { $0.hasPrefix("›") || $0.hasPrefix("»") }),
+              header < composer, canQuery(screen) else { return false }
+        let pane = rows[header..<composer]
+        guard !pane.contains(where: { ["›", "»", "•", "◦", "●"].contains(String($0.prefix(1))) }),
+              let sessionLine = pane.lastIndex(where: { $0.hasPrefix("Session:") }),
+              cards(pane.joined(separator: "\n")) == [id.uuidString.lowercased(): 1] else { return false }
+        let afterID = pane.suffix(from: pane.index(after: sessionLine))
+        return afterID.allSatisfy { row in
+            row.hasPrefix("Context window:") || (row.split(separator: ":").first?.hasSuffix("limit") == true && row.contains(":")) ||
+                row.allSatisfy { "─━╌╰╯└┘".contains($0) } ||
+                (row.count < 36 && row.allSatisfy { $0.isHexDigit || $0 == "-" })
+        }
+    }
+
     public var counts:[String:Int]
     public var requested:Date
     public var threadID:String?

@@ -86,6 +86,19 @@ public enum SessionRestartCommand {
         dropFlag: ["--last", "--all", "--include-non-interactive", "--worktree"],
         dropVariadic: ["-i", "--image"])
 
+    /// Only an explicit interactive resume subcommand identifies the launch conversation.
+    static func codexResumeID(arguments: [String]) -> UUID? {
+        var tokens = arguments.dropFirst()
+        while let token = tokens.popFirst() {
+            if token == "resume" { return tokens.first.flatMap(UUID.init(uuidString:)) }
+            let key = String(token.prefix { $0 != "=" })
+            if codex.value.contains(key) {
+                if !token.contains("="), tokens.popFirst() == nil { return nil }
+            } else if !codex.flag.contains(token) { return nil }
+        }
+        return nil
+    }
+
     private static func isEffortOverride(_ value: String) -> Bool {
         guard let equals = value.firstIndex(of: "=") else { return false }
         return String(value[..<equals]).trimmingCharacters(in: .whitespaces) == "model_reasoning_effort"

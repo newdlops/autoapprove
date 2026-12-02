@@ -698,6 +698,22 @@ extension ApprovalTests {
         try expectEqual(reopened.entries.first?.conversationID, screen.id)
         try expectEqual(reopened.entries.first?.terminalTab, located.entry.terminalTab)
         try expectEqual(screen.inputs, ["/pwd\r", "/status\r"])
+
+        let resumedEngine = try ApprovalEngine(paths: .init(directory: home.appendingPathComponent("resumed")),
+            questionTransport: reply, processReader: { [record] }, screenAdapters: [.terminal: adapter], codexQueue: queue,
+            codexGroupReader: { _ in nil }, codexGroupEnvironment: { _ in ["CODEX_HOME": home.path] })
+        defer { resumedEngine.stop() }
+        resumedEngine.updateDiscovery([session], records: [record])
+        await resumedEngine.connectScreenHost(.terminal)
+        resumedEngine.processArgumentsReader = { _ in ["/fixture/codex", "--remote", "unix://", "resume", screen.id, "--model", "fixture"] }
+        let resumed = try await resumedEngine.resolveProfileConversation(located)
+        try expectEqual(resumed.entry.conversationID, screen.id)
+        try expectEqual(screen.inputs, ["/pwd\r", "/status\r"], "An already displayed status confirmed by the launch UUID needs no input")
+        let launchID = UUID(uuidString: screen.id)!
+        for changed in [card + "\n• new answer" + footer, card + "\n› /new" + footer,
+                        card + "\n>_ OpenAI Codex (v1.0)" + footer, card.replacingOccurrences(of: screen.id, with: UUID().uuidString) + footer] {
+            try expect(!CodexStatusIdentity.showsResumedThread(launchID, screen: changed), "Launch arguments cannot revive a historical card")
+        }
     }
 
     @MainActor func testCodexGroupRefreshPrefersLocalHistoryAndUsesBoundMCP() async throws {
