@@ -75,25 +75,7 @@ extension TerminalProfileLauncher {
         catch { throw TerminalProfileLaunchFailure(.notSent, .unchanged, error.localizedDescription) }
 
         @Sendable func send(_ body: String, validating target: CodexProfileLaunchBatch.Location?) throws -> Reply {
-            try Task.checkCancellation()
-            let host = entry.host == .iterm ? "iTerm2" : "Terminal"
-            let data = try AutomationIPC.shared.runInput(host:host, budget:8, admissionWait:5) {
-                if let target {
-                    guard let owner = target.owner, TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
-                    if target.requiredDirectory != nil,
-                       try !TerminalProfileLaunchObservation.shellReady(target.tty, requiredDirectory: target.requiredDirectory) {
-                        throw TerminalProfileLaunchObservation.AddressChanged.directory
-                    }
-                }
-                do {
-                    if let execute { return try execute(body, entry.host) }
-                    return try AutomationScript.run(body, app:host, denied:entry.host == .iterm ? .automationDenied("iTerm2"):.permissionDenied, timeout:8)
-                } catch let error as CancellationError {
-                    // After admission the script may already have created a window.
-                    throw AppError.message(error.localizedDescription)
-                }
-            }
-            return try JSONDecoder().decode(Reply.self, from:Data(data.utf8))
+            try sendScript(body, target: target, entry: entry, execute: execute)
         }
 
         let tty: String
@@ -153,10 +135,51 @@ extension TerminalProfileLauncher {
         }
     }
 
-    private static func launchTerminal(_ entry: TerminalProfileEntry, command: String, anchor: String?, batch: CodexProfileLaunchBatch?,
-                                       openTab: (@Sendable (String,String?) throws -> String)?,
-                                       send: @Sendable (String, CodexProfileLaunchBatch.Location?) throws -> Reply,
-                                       requiredTTY: String? = nil) async throws -> String {
+    private static func sendScript(_ body: String, target: CodexProfileLaunchBatch.Location?, entry: TerminalProfileEntry,
+                                   execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)? = nil) throws -> Reply {
+        try Task.checkCancellation()
+        let host = entry.host == .iterm ? "iTerm2" : "Terminal"
+        let data = try AutomationIPC.shared.runInput(host:host, budget:8, admissionWait:5) {
+            if let target {
+                guard let owner = target.owner, TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
+                if target.requiredDirectory != nil,
+                   try !TerminalProfileLaunchObservation.shellReady(target.tty, requiredDirectory: target.requiredDirectory) {
+                    throw TerminalProfileLaunchObservation.AddressChanged.directory
+                }
+            }
+            do {
+                if let execute { return try execute(body, entry.host) }
+                return try AutomationScript.run(body, app:host, denied:entry.host == .iterm ? .automationDenied("iTerm2"):.permissionDenied, timeout:8)
+            } catch let error as CancellationError {
+                // After admission the script may already have created a window.
+                throw AppError.message(error.localizedDescription)
+            }
+        }
+        return try JSONDecoder().decode(Reply.self, from:Data(data.utf8))
+    }
+
+    public static func prepareTerminal(_ entry: TerminalProfileEntry, anchor: String?) async throws -> String {
+        guard let batch = CodexProfileLaunchBatch.current else { throw AppError.message("복원할 탭 배치를 찾지 못했습니다.") }
+        let location: CodexProfileLaunchBatch.Location
+        do {
+            location = try await locate(entry, anchor: anchor, batch: batch, openTab: nil, send: { body, target in
+                try sendScript(body, target: target, entry: entry)
+            })
+        } catch let known as TerminalProfileLaunchFailure { throw known }
+        catch { throw TerminalProfileLaunchFailure(.notSent, .unchanged, error.localizedDescription) }
+        let owner = try TerminalProcessLookup.running()
+        guard location.owner == nil || location.owner == owner else { throw TerminalProfileAccessError.terminalNotRunning }
+        let reserved = CodexProfileLaunchBatch.Location(tty: location.tty, windowID: location.windowID,
+                                                        requiredDirectory: location.requiredDirectory, owner: owner)
+        batch.reservedLocations.withLock { $0[entry.id] = reserved }
+        batch.openedTabs.withLock { $0[entry.id] = reserved }
+        return reserved.tty
+    }
+
+    private static func locate(_ entry: TerminalProfileEntry, anchor: String?, batch: CodexProfileLaunchBatch?,
+                               openTab: (@Sendable (String,String?) throws -> String)?,
+                               send: @Sendable (String, CodexProfileLaunchBatch.Location?) throws -> Reply,
+                               requiredTTY: String? = nil) async throws -> CodexProfileLaunchBatch.Location {
         var location = try await batch?.reusableLocation(for: entry.id)
         if let requiredTTY, location?.tty != requiredTTY {
             throw TerminalProfileLaunchFailure(.notSent, .unchanged, "복구하던 원래 탭이 닫히거나 바뀌었습니다.")
@@ -204,6 +227,22 @@ extension TerminalProfileLauncher {
         }
         guard let location else { throw TerminalProfileLaunchFailure(.notSent,.unknown,"Terminal 탭 위치를 확인하지 못했습니다.") }
         batch?.openedTabs.withLock { $0[entry.id] = location }
+        return location
+    }
+
+    private static func launchTerminal(_ entry: TerminalProfileEntry, command: String, anchor: String?, batch: CodexProfileLaunchBatch?,
+                                       openTab: (@Sendable (String,String?) throws -> String)?,
+                                       send: @Sendable (String, CodexProfileLaunchBatch.Location?) throws -> Reply,
+                                       requiredTTY: String? = nil) async throws -> String {
+        let location: CodexProfileLaunchBatch.Location
+        if let reserved = batch?.reservedLocations.withLock({ $0[entry.id] }) {
+            guard requiredTTY == nil || requiredTTY == reserved.tty else {
+                throw TerminalProfileLaunchFailure(.notSent, .unchanged, "예약한 탭이 바뀌었습니다.")
+            }
+            location = reserved
+        } else {
+            location = try await locate(entry, anchor: anchor, batch: batch, openTab: openTab, send: send, requiredTTY: requiredTTY)
+        }
         let tab = TerminalProfileLaunchFailure.Tab.located(location.tty)
         let file: TerminalProfileCommandFile
         do { file = try TerminalProfileCommandFile(command:command) }

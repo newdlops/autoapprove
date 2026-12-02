@@ -219,7 +219,7 @@ public struct NativeCodexLoginState: Equatable, Sendable {
                     else {job.finish("failed","로그인을 완료하지 못했습니다. CLI 버전·인터넷 연결·계정의 인증 허용 설정을 확인한 뒤 다시 시도해주세요.")}
                     cachedAt = .distantPast;return
                 }
-                if job.phase=="starting",job.expires.timeIntervalSinceNow<570 {job.finish("failed","공식 로그인 링크를 받지 못했습니다. CLI를 업데이트하고 인터넷 연결을 확인한 뒤 다시 시도해주세요.");return}
+                if !job.browser,job.phase=="starting",job.expires.timeIntervalSinceNow<570 {job.finish("failed","공식 로그인 링크를 받지 못했습니다. CLI를 업데이트하고 인터넷 연결을 확인한 뒤 다시 시도해주세요.");return}
                 try await Task.sleep(for:.milliseconds(150))
             } catch is CancellationError {return}
             catch {job.finish("failed","Mac의 인증 프로세스 연결이 끝났습니다. 로그인 상태를 다시 확인해주세요.");return}

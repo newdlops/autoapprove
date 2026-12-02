@@ -301,7 +301,12 @@ struct SessionProfileEntryFilter:Equatable {
                     return recovered
                 })
             }
-            let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,launch:dispatch,selectTab:selectTab) { [weak self] result in
+            let prepare: (@Sendable (TerminalProfileEntry, String?) async throws -> String)?
+            if launch == nil {
+                prepare = { entry, anchor in try await TerminalProfileLauncher.prepareTerminal(entry, anchor: anchor) }
+            } else { prepare = nil }
+            let values=try await restorer.restore(profile,selected:selected,active:active,activeTerminalTTYs:anchors,
+                prepareTerminal: prepare, launch:dispatch,selectTab:selectTab) { [weak self] result in
                 self?.results[result.id]=result
                 if self?.restoreTask?.isCancelled != true { self?.message="\(self?.results.count ?? 0)/\(selected.count)개 처리" }
             }

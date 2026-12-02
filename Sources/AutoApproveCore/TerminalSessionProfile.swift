@@ -333,7 +333,7 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
     }
     private var dispatched:[String:Receipt]=[:]
     private struct RetryLocation {
-        let layout: TerminalProfileTabLayout
+        let layout: TerminalProfileTabLayout?
         let anchor: String?
         let terminal: TerminalProcessIdentity?
         let batch: CodexProfileLaunchBatch
@@ -351,7 +351,8 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                         openTerminalTTYs: @Sendable () async throws -> Set<String> = {
                             try await Task.detached(priority:.userInitiated) { Set(try ProcessDiscovery.read().map { "/dev/" + $0.tty }) }.value
                         },
-                        launch: @Sendable (TerminalProfileEntry,String?) async throws -> String,
+                        prepareTerminal: (@Sendable (TerminalProfileEntry,String?) async throws -> String)? = nil,
+                        launch: @escaping @Sendable (TerminalProfileEntry,String?) async throws -> String,
                         placeWindow: (@Sendable (String, TerminalWindowBounds) async throws -> Void)? = nil,
                         selectTab:@Sendable (String,String) async throws -> Void = {_,_ in},
                         progress: @MainActor (TerminalProfileRestoreResult)->Void = {_ in}) async throws -> [TerminalProfileRestoreResult] {
@@ -428,6 +429,75 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
         let batch = CodexProfileLaunchBatch(entries: entries, pendingEntries: selectedEntries.filter {
             !activeKeys.contains($0.key) && dispatched[$0.key] == nil
         })
+        struct Job {
+            let entry: TerminalProfileEntry
+            let anchor: String?
+            let locations: CodexProfileLaunchBatch
+            let tty: String?
+        }
+        var jobs: [Job] = []
+        var placementNotes: [UUID: String] = [:]
+        func place(_ entry: TerminalProfileEntry, tty: String, anchor: String?, locations: CodexProfileLaunchBatch) async -> String {
+            var placementDetail = ""
+            if !Task.isCancelled, anchor == nil, entry.host == .terminal, let bounds = entry.terminalTab?.bounds {
+                do {
+                    if let placeWindow { try await placeWindow(tty, bounds) }
+                    else if let target = locations.openedTabs.withLock({ $0[entry.id] }), target.tty == tty, let owner = target.owner {
+                        try await TerminalProfileLauncher.placeWindow(tty: tty, windowID: target.windowID, owner: owner, bounds: bounds)
+                    } else { throw AppError.message("실행을 확인한 원래 창을 찾지 못했습니다.") }
+                }
+                catch { placementDetail = " 창 위치 복원 실패 · " + error.localizedDescription }
+            }
+            return placementDetail
+        }
+        func completed(_ entry: TerminalProfileEntry, tty: String, anchor: String?, locations: CodexProfileLaunchBatch) async -> TerminalProfileRestoreResult {
+            let key = group(entry)
+            retryLocations.removeValue(forKey: entry.id)
+            if entry.host == .terminal, terminal == nil {terminal = await terminalProcess()}
+            dispatched[entry.key]=Receipt(tty:tty,terminal:entry.host == .terminal ? terminal:nil)
+            knownTTYs[entry.key]=tty
+            if let key {
+                if prepareTerminal == nil { anchors[key] = tty }
+                openedGroups.insert(key)
+            }
+            let detail = "원래 탭에서 \(entry.agent) 실행을 확인했습니다."
+            let placementDetail: String
+            if let staged = placementNotes[entry.id] { placementDetail = staged }
+            else { placementDetail = await place(entry, tty: tty, anchor: anchor, locations: locations) }
+            return .init(id:entry.id,phase:.opened,detail:detail+placementDetail,tty:tty)
+        }
+        func failed(_ entry: TerminalProfileEntry, error: Error, afterPreparation: Bool = false) async -> TerminalProfileRestoreResult {
+            let key = group(entry)
+            let failure = TerminalProfileLaunchFailure(error)
+            let tty: String?
+            if case .located(let located) = failure.tab {
+                tty = located
+                if let key, !afterPreparation { anchors[key] = located }
+            } else { tty = nil }
+            if failure.command == .notSent && failure.tab != .unconfirmedWindow {
+                dispatched.removeValue(forKey: entry.key)
+            } else {
+                if failure.tab == .unconfirmedWindow, terminal == nil { terminal = await terminalProcess() }
+                dispatched[entry.key] = Receipt(tty: tty, failure: failure, terminal: terminal)
+                if let key, tty == nil { unresolvedGroups.insert(key) }
+            }
+            if let key, failure.command == .uncertain || failure.tab == .unknown || failure.tab == .unconfirmedWindow {
+                unconfirmedTabs.insert(key)
+            }
+            let detail: String
+            switch (failure.command, failure.tab) {
+            case (.notSent, .unconfirmedWindow):
+                detail = failure.message + " 새 창의 위치가 확인될 때까지 다시 열지 않습니다. 대화 명령은 전송하지 않았습니다."
+            case (.notSent, .unknown):
+                detail = failure.message + " 탭 생성 결과를 확인한 뒤 다시 시도해주세요. 대화 명령은 전송하지 않았습니다."
+            case (.uncertain, _):
+                detail = "복원 명령의 전달 결과를 확인하지 못했습니다. " + failure.message
+            default:
+                detail = failure.message
+            }
+            return .init(id:entry.id,phase:failure.command == .notSent && failure.tab != .unconfirmedWindow ? .failed:.needsReview,
+                           detail:detail,tty:tty,missingConversationID:failure.missingConversationID)
+        }
         for (position,entry) in selectedEntries.enumerated() {
             let key=group(entry)
             let result:TerminalProfileRestoreResult
@@ -454,62 +524,67 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                     }
                     let anchor = key.flatMap { anchors[$0] } ?? retry?.anchor
                     let locations = retry?.batch ?? batch
-                    if let layout = entry.terminalTab { retryLocations[entry.id] = .init(layout: layout, anchor: anchor, terminal: terminal, batch: locations) }
+                    retryLocations[entry.id] = .init(layout: entry.terminalTab, anchor: anchor, terminal: terminal, batch: locations)
+                    if let prepareTerminal {
+                        let tty: String?
+                        if entry.host == .terminal {
+                            tty = try await CodexProfileLaunchBatch.$current.withValue(locations) { try await prepareTerminal(entry,anchor) }
+                            if let tty {
+                                guard !jobs.contains(where: { $0.tty == tty }) else {
+                                    throw TerminalProfileLaunchFailure(.notSent, .unchanged, "두 프로필 항목이 같은 탭을 가리킵니다.")
+                                }
+                                if let key { anchors[key] = tty }
+                                placementNotes[entry.id] = await place(entry, tty: tty, anchor: anchor, locations: locations)
+                            }
+                            if terminal == nil { terminal = await terminalProcess() }
+                            retryLocations[entry.id] = .init(layout: entry.terminalTab, anchor: anchor, terminal: terminal, batch: locations)
+                        } else { tty = nil }
+                        jobs.append(Job(entry: entry, anchor: anchor, locations: locations, tty: tty))
+                        continue
+                    }
                     let tty=try await CodexProfileLaunchBatch.$current.withValue(locations) { try await launch(entry,anchor) }
-                    retryLocations.removeValue(forKey: entry.id)
-                    if entry.host == .terminal, terminal == nil {terminal = await terminalProcess()}
-                    dispatched[entry.key]=Receipt(tty:tty,terminal:entry.host == .terminal ? terminal:nil)
-                    knownTTYs[entry.key]=tty
-                    if let key {anchors[key]=tty;openedGroups.insert(key)}
-                    let detail = "원래 탭에서 \(entry.agent) 실행을 확인했습니다."
-                    var placementDetail = ""
-                    if !Task.isCancelled, anchor == nil, entry.host == .terminal, let bounds = entry.terminalTab?.bounds {
-                        do {
-                            if let placeWindow { try await placeWindow(tty, bounds) }
-                            else if let target = locations.openedTabs.withLock({ $0[entry.id] }), target.tty == tty, let owner = target.owner {
-                                try await TerminalProfileLauncher.placeWindow(tty: tty, windowID: target.windowID, owner: owner, bounds: bounds)
-                            } else { throw AppError.message("실행을 확인한 원래 창을 찾지 못했습니다.") }
-                        }
-                        catch { placementDetail = " 창 위치 복원 실패 · " + error.localizedDescription }
-                    }
-                    result = .init(id:entry.id,phase:.opened,detail:detail+placementDetail,tty:tty)
-                }
-                catch {
-                    let failure = TerminalProfileLaunchFailure(error)
-                    let tty: String?
-                    if case .located(let located) = failure.tab {
-                        tty = located
-                        if let key { anchors[key] = located }
-                    } else { tty = nil }
-                    if failure.command == .notSent && failure.tab != .unconfirmedWindow {
-                        dispatched.removeValue(forKey: entry.key)
-                    } else {
-                        if failure.tab == .unconfirmedWindow, terminal == nil { terminal = await terminalProcess() }
-                        dispatched[entry.key] = Receipt(tty: tty, failure: failure, terminal: terminal)
-                        if let key, tty == nil { unresolvedGroups.insert(key) }
-                    }
-                    if let key, failure.command == .uncertain || failure.tab == .unknown || failure.tab == .unconfirmedWindow {
-                        unconfirmedTabs.insert(key)
-                    }
-                    let detail: String
-                    switch (failure.command, failure.tab) {
-                    case (.notSent, .unconfirmedWindow):
-                        detail = failure.message + " 새 창의 위치가 확인될 때까지 다시 열지 않습니다. 대화 명령은 전송하지 않았습니다."
-                    case (.notSent, .unknown):
-                        detail = failure.message + " 탭 생성 결과를 확인한 뒤 다시 시도해주세요. 대화 명령은 전송하지 않았습니다."
-                    case (.uncertain, _):
-                        detail = "복원 명령의 전달 결과를 확인하지 못했습니다. " + failure.message
-                    default:
-                        detail = failure.message
-                    }
-                    result = .init(id:entry.id,phase:failure.command == .notSent && failure.tab != .unconfirmedWindow ? .failed:.needsReview,
-                                   detail:detail,tty:tty,missingConversationID:failure.missingConversationID)
+                    result = await completed(entry, tty: tty, anchor: anchor, locations: locations)
+                } catch {
+                    result = await failed(entry, error: error)
+
                 }
             }
             results.append(result);progress(result)
-            if let key,position+1==selectedEntries.count || group(selectedEntries[position+1]) != key {
+            if prepareTerminal == nil, let key,position+1==selectedEntries.count || group(selectedEntries[position+1]) != key {
                 await finishGroup(key)
             }
+        }
+        if prepareTerminal != nil {
+            var next = jobs.makeIterator()
+            await withTaskGroup(of: (Job, Result<String, Error>).self) { tasks in
+                func submit(_ job: Job) {
+                    tasks.addTask {
+                        do {
+                            guard !Task.isCancelled else {
+                                throw TerminalProfileLaunchFailure(.notSent, job.tty.map(TerminalProfileLaunchFailure.Tab.located) ?? .unchanged, "복원이 중단되었습니다.")
+                            }
+                            let tty = try await CodexProfileLaunchBatch.$current.withValue(job.locations) { try await launch(job.entry, job.anchor) }
+                            return (job, .success(tty))
+                        } catch { return (job, .failure(error)) }
+                    }
+                }
+                for _ in 0..<3 { if let job = next.next() { submit(job) } }
+                while let (job, outcome) = await tasks.next() {
+                    let result: TerminalProfileRestoreResult
+                    switch outcome {
+                    case .success(let tty):
+                        result = await completed(job.entry, tty: tty, anchor: job.anchor, locations: job.locations)
+                    case .failure(let error):
+                        result = await failed(job.entry, error: error, afterPreparation: true)
+                    }
+                    results.append(result)
+                    progress(result)
+                    if let job = next.next() { submit(job) }
+                }
+            }
+            for key in openedGroups.sorted() { await finishGroup(key) }
+            let order = Dictionary(uniqueKeysWithValues: selectedEntries.enumerated().map { ($0.element.id, $0.offset) })
+            results.sort { order[$0.id]! < order[$1.id]! }
         }
         return results
     }

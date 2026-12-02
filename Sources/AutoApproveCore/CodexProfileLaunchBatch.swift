@@ -12,7 +12,21 @@ actor CodexProfileLaunchBatch {
     @TaskLocal static var current: CodexProfileLaunchBatch?
     private var verified: [String: (CodexNativePeerIdentity, CodexProfileLaunchRuntime)] = [:]
 
+    // Actor methods can interleave at await. Only one restore may prepare a shared daemon at a time.
+    private var runtimeWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    private func acquireRuntime(_ home: String) async {
+        if runtimeWaiters[home] == nil { runtimeWaiters[home] = []; return }
+        await withCheckedContinuation { runtimeWaiters[home, default: []].append($0) }
+    }
+
+    private func releaseRuntime(_ home: String) {
+        if runtimeWaiters[home]?.isEmpty == false { runtimeWaiters[home]?.removeFirst().resume() }
+        else { runtimeWaiters.removeValue(forKey: home) }
+    }
+
     private var initialSlots: TerminalProfileSlots?
+    nonisolated let reservedLocations = OSAllocatedUnfairLock(initialState: [UUID: Location]())
     nonisolated let openedTabs = OSAllocatedUnfairLock(initialState: [UUID: Location]())
 
     nonisolated let pendingTabs = OSAllocatedUnfairLock(initialState: [UUID: TerminalProfileTabOpener.Pending]())
@@ -68,6 +82,9 @@ actor CodexProfileLaunchBatch {
                  attest: @Sendable (String) throws -> CodexNativePeerIdentity = { try CodexOfficialExecutable.verifyServer(CodexQueueConnection(home: $0)) },
                  prepare: @Sendable () async throws -> CodexProfileLaunchRuntime) async throws -> CodexProfileLaunchRuntime {
         let home = try CodexAccountTransitionTarget.canonicalHome(entry.providerHome ?? NSHomeDirectory() + "/.codex")
+        await acquireRuntime(home)
+        defer { releaseRuntime(home) }
+        try Task.checkCancellation()
         let before = try? peer(home)
         if let before, let (expected, runtime) = verified[home], expected == before {
             return runtime

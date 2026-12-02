@@ -8,6 +8,7 @@ import AutoApproveCore
     let transitionEnabled: Bool
     let transitionBusy: Bool
     let completed: () async -> Void
+    var startLogin: ((CodexAccountTransitionTarget) async throws -> Void)? = nil
     var preferredHome:String? = nil
     var reconnect:((String) async throws -> Void)? = nil
     var setupHomes:(() async throws->[String])? = nil
@@ -58,21 +59,27 @@ import AutoApproveCore
     var body:some View {
         CodexLoginContent(homes:homes.map(\.home),selected:$selected,loading:loading,
             job:belongsToSelection(job) ? job:nil,disabled:transitionBusy || otherLogin || preparingServer || reconnecting,
+            loginDisabled: otherLogin || preparingServer || reconnecting || (startLogin == nil && transitionBusy),
             error:error,transitionEnabled:transitionEnabled,begin:{
                 let home=selected
                 invalidateInspection(keepingValue:true);loading=true
                 Task {
                     defer{loading=false}
                     do {
-                        let found:[CodexAccountTransitionTarget]
-                        do{found=try await targets()}
-                        catch{try Task.checkCancellation();guard preferredHome==nil else{throw error};found=[]}
+                        let target: CodexAccountTransitionTarget
+                        if preferredHome != nil {
+                            let live = try await targets()
+                            guard let scoped = live.first(where: { $0.home == home }) else {
+                                throw AppError.message("선택한 세션의 연결이 바뀌었습니다. 계정을 새로 확인해주세요.")
+                            }
+                            target = scoped
+                        } else {
+                            target = homes.first(where: { $0.home == home }) ?? .init(home: home, executable: "codex")
+                        }
                         try Task.checkCancellation()
-                        let target:CodexAccountTransitionTarget
-                        if let live=found.first(where:{$0.home==home}){target=live}
-                        else if preferredHome==nil{target = .init(home:home,executable:found.first?.executable ?? "codex")}
-                        else{throw AppError.message("선택한 세션의 연결이 바뀌었습니다. 계정을 새로 확인해주세요.")}
-                        try accounts.beginNativeCodexLogin(target);job=accounts.nativeCodexLogin;error=nil
+                        if let startLogin { try await startLogin(target) }
+                        else { try accounts.beginNativeCodexLogin(target) }
+                        job=accounts.nativeCodexLogin;error=nil
                     }catch{self.error=error.localizedDescription}
                 }
             },cancel:{
@@ -241,6 +248,7 @@ struct CodexLoginContent: View {
     let loading: Bool
     let job: NativeCodexLoginState?
     let disabled: Bool
+    var loginDisabled: Bool? = nil
     let error: String?
     let transitionEnabled: Bool
     let begin: () -> Void
@@ -345,8 +353,8 @@ struct CodexLoginContent: View {
                 .help("계정만 읽습니다. 자동 전환 설정과 무관하며 작업을 중단하거나 서버를 전환하지 않습니다.")
         }
         Button(job == nil ? "브라우저로 로그인":"다시 로그인",action:begin)
-            .disabled(active || loading || disabled)
-            .help(disabled ? "진행 중인 로그인·서버 전환이 끝난 뒤 로그인해주세요.":"선택한 Codex 홈에서 공식 브라우저 로그인을 시작합니다.")
+            .disabled(active || loading || (loginDisabled ?? disabled))
+            .help((loginDisabled ?? disabled) ? "진행 중인 로그인·서버 전환이 끝난 뒤 로그인해주세요.":"선택한 Codex 홈에서 공식 브라우저 로그인을 시작합니다.")
         if active{Button("로그인 취소",action:cancel)}
         if loading{ProgressView().controlSize(.small).accessibilityLabel("Codex 홈 확인 중")}
     }

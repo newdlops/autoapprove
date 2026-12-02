@@ -111,7 +111,7 @@ private struct CodexMoveDestination:Identifiable {
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                             CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTarget(destination)},
                                 transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,
-                                completed:{},preferredHome:destination.target.home,
+                                completed:{},startLogin:engine.startCodexBrowserLogin,preferredHome:destination.target.home,
                                 setupHomes:{[destination.target.home]},
                                 serverStatus:{try await engine.codexManagedServerStatus(home:$0)},
                                 prepareServer:{try await engine.prepareCodexManagedServer(home:$0)},

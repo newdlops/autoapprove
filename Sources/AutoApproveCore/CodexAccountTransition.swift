@@ -100,6 +100,10 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
     public var resumeReservations:[String:String]?
     public var resumeResults:[String:CodexAccountContinuationResult]?
     public var held: Bool { [.stopping, .waiting, .restarting, .reconnecting, .resuming, .review].contains(phase) }
+    var canRefreshPreparation: Bool {
+        [.review, .stopping, .waiting].contains(phase) && !restartReserved && reservations.isEmpty &&
+            resumeServerID == nil && (resumeReservations ?? [:]).isEmpty
+    }
     public var canCancel: Bool { held && ![.restarting, .reconnecting].contains(phase) }
     var prioritizesInterruption: Bool { loginRequestID != nil || priorityRequested == true }
     public init() {}
@@ -131,6 +135,30 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             let observe = idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
             let observed = try await observe(target)
             try Task.checkCancellation()
+            // Before any interrupt or restart, a changed list can be sampled again.
+            // Newly active turns wait for idle rather than inheriting an old interrupt request.
+            if state.canRefreshPreparation, observed.savedAccount == state.account,
+               observed.serverID == state.serverID, observed.serverAccount == state.originalAccount {
+                let previous = Dictionary(uniqueKeysWithValues: state.threads.map { ($0.id, $0) })
+                let membershipChanged = Set(previous.keys) != Set(observed.threads.map(\.id))
+                let turnsChanged = observed.threads.contains { previous[$0.id]?.turnID != $0.turnID }
+                if membershipChanged || turnsChanged || state.witnesses != target.witnesses {
+                    if observed.threads.contains(where: { current in
+                        current.needsQuiescence && (previous[current.id]?.needsQuiescence != true || previous[current.id]?.turnID != current.turnID)
+                    }) {
+                        state.detail = "전환 준비 중 새 작업이 시작되어 완료를 기다립니다."
+                        changed(state); return
+                    }
+                    state.phase = .stopping
+                    state.threads = observed.threads.sorted { $0.id < $1.id }
+                    state.witnesses = target.witnesses
+                    state.continuationHolds = Dictionary(uniqueKeysWithValues: observed.threads.filter { !$0.active }.map { ($0.id, $0.stopToken) })
+                    state.waitingThread = nil
+                    state.since = now
+                    state.detail = "현재 창과 대화 목록을 갱신했습니다. 새 로그인 적용을 이어갑니다."
+                    try persist(); return
+                }
+            }
             if state.phase == .review,!state.restartReserved,state.resumeServerID==nil {
                 // A missing acknowledgement is not proof that the interrupt
                 // failed. Inspect the exact reserved turns; never send again.

@@ -98,7 +98,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
                                     Text(account.individual ? "이 서버에 연결된 열린 세션은 1개입니다.":"같은 서버의 열린 Codex \(account.sharedSessions)개에 함께 적용됩니다.")
                                         .fixedSize(horizontal:false,vertical:true)
                                     CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTargets(account)},
-                                        transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},preferredHome:account.target.home,
+                                        transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},startLogin:engine.startCodexBrowserLogin,preferredHome:account.target.home,
                                         reconnect:{try await engine.reconnectCodexLogin(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)})
                                         .id(account.serverPID)
                                     Divider()

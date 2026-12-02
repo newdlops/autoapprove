@@ -956,6 +956,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
             catch {codexMigrationReconnectRecoveryError=error.localizedDescription}
         }
     }
+    public func startCodexBrowserLogin(_ target: CodexAccountTransitionTarget) async throws {
+        let home = try CodexAccountTransitionTarget.canonicalHome(target.home)
+        try validateCodexLoginHome(home)
+        if let inspection = codexAccountCheckTask { await inspection.value }
+        try Task.checkCancellation()
+        guard !remoteInputStopped, !agentAccounts.codexLoginActive, !codexAccountTransitionBusy else {
+            throw AppError.message(codexAccountControlBlockReason() ?? "현재 로그인 상태를 확인해주세요.")
+        }
+        // A fresh explicit login supersedes only a preparation that has issued no commands.
+        if codexAccountTransitionStates[home]?.canRefreshPreparation == true {
+            try cancelCodexAccountTransition(home: home)
+        }
+        try agentAccounts.beginNativeCodexLogin(target)
+    }
+
     private func configureNativeCodexLogin() {
         codexNativeAttachmentTask?.cancel();codexNativeAttachmentTask=nil;codexNativeAttachmentPending.removeAll()
         let accounts=agentAccounts
@@ -15842,7 +15857,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for target in targets.sorted(by: { $0.home < $1.home }) {
                 if codexNativeAttachmentFailures.contains(target.home) || codexSessionAttachments.values.contains(where:{plan in plan.home==target.home && plan.goalBeforePause != nil && (plan.phase == .review && records.contains(where:{$0.key==plan.context.session.id}) || plan.phase == .connected && plan.stoppedThread==nil)}) {codexAccountTransitionNotice="기존 Goal의 서버 연결을 먼저 확인해주세요. 계정 전환은 보류했습니다.";continue}
                 guard !Task.isCancelled, epoch == codexAccountTransitionEpoch else { return }
-                if codexAccountCoordinators[target.home] == nil || (codexAccountCoordinators[target.home]?.target != target && codexAccountTransitionStates[target.home]?.held != true) {
+                if codexAccountCoordinators[target.home] == nil || (codexAccountCoordinators[target.home]?.target != target && (codexAccountTransitionStates[target.home]?.held != true || codexAccountTransitionStates[target.home]?.canRefreshPreparation == true)) {
                     let home = target.home
                     let coordinator = CodexAccountTransitionCoordinator(target: target, state: codexAccountTransitionStates[home],
                         services: codexAccountTransitionServices, save: { [weak self] state in

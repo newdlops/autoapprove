@@ -80,7 +80,7 @@ struct CodexAccountsLayout<Content:View>:View {
             }
             CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await engine.codexLoginTargets()},
                 transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:engine.codexAccountTransitionBusy || engine.codexAccountTransitionHeld,
-                completed:{},reconnect:{try await engine.reconnectCodexLogin(home:$0)},
+                completed:{},startLogin:engine.startCodexBrowserLogin,reconnect:{try await engine.reconnectCodexLogin(home:$0)},
                 setupHomes:{try await engine.codexServerSetupHomes()},serverStatus:{try await engine.codexManagedServerStatus(home:$0)},
                 prepareServer:{try await engine.prepareCodexManagedServer(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)},
                 speedEngine:engine,homeNames:homeNames,requestedHome:requestedHome,groupFocusRequest:focusHome,onLoginActivityChanged:{loginBusy=$0})
