@@ -1,5 +1,27 @@
 import Foundation
 
+private enum ActivityPattern {
+    static let interruptHint = try! NSRegularExpression(pattern: #"(?i)(?:esc|ctrl\+c) to (?:interrupt|stop)|tab to queue"#)
+    static let backgroundActivity = try! NSRegularExpression(pattern: #"(?i)\b[1-9][0-9]* (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b|running in (?:the )?background"#)
+    static let tokenTotals = try! NSRegularExpression(pattern: #"(?i)^[0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out)(?: · [0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out))*$"#)
+    static let shortcutHint = try! NSRegularExpression(pattern: #"\?\s*for shortcuts|shift\+tab to cycle"#)
+    static let contextFooter = try! NSRegularExpression(pattern: #"[0-9]{1,3}% (?:context )?left|^[^·]+ · [~/]"#)
+    static let numberedPrompt = try! NSRegularExpression(pattern: #"^[0-9]+\."#)
+    static let codexPlaceholder = try! NSRegularExpression(pattern: #"^(?:Ask Codex to do anything|Ask anything|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Implement \{feature\}|Use /skills to list available skills)$"#)
+    static let claudePlaceholder = try! NSRegularExpression(pattern: #"^Try [\"“].+[\"”]$"#)
+    static let reviewQueue = try! NSRegularExpression(pattern: #"(?i)\b1\s*(?:t\s*o\s*)?r\s*e\s*v\s*i\s*e\s*w\s*·\s*2\s*(?:t\s*o\s*)?s\s*e\s*n\s*d\s*·\s*0\s*(?:t\s*o\s*)?d\s*i\s*s\s*m\s*i\s*s\s*s\b"#)
+    static let managedShells = try! NSRegularExpression(pattern: #"^(?:⏵⏵ [^·]{1,40} · )?[0-9]{1,4} shells? · (?:← [0-9]{1,4} agents? · )?↓ to manage$"#)
+    static let remainingShells = try! NSRegularExpression(pattern: #"(?i)^(?:[✻✶✽✢✳] [^·]{1,64} · )?[•●·⏵▶↳\s]*[0-9]{1,4} shells? still running\.?(?:\s*·\s*[^·]{1,64})?$"#)
+    static let backgroundTasks = try! NSRegularExpression(pattern: #"(?i)^[•·⏵▶↳\s]*[0-9]+ (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b"#)
+    static let autoMode = try! NSRegularExpression(pattern: #"^⏵⏵ auto mode on · (?:[1-9][0-9]{0,2} shells?(?: · [1-9][0-9]{0,2} feedback drafts?)?|[1-9][0-9]{0,2} feedback drafts?)$"#)
+    static let compactShellCount = try! NSRegularExpression(pattern: #" · [1-9][0-9]{0,2} shells?(?: ·|$)"#)
+    static let usageSummary = try! NSRegularExpression(pattern: #"^[^|\r\n]{1,200}\|[^|\r\n]{1,200}\|\s*(?:Opus|Sonnet|Haiku) [0-9]+(?:\.[0-9]+){0,2}(?:\s*\|\s*ctx (?:100|[0-9]{1,2})%(?:\s*\|\s*(?:5h (?:100|[0-9]{1,2})%\s+)?7d (?:100|[0-9]{1,2})%)?)?\s*$"#)
+    static let warnings = try! NSRegularExpression(pattern: #"^⚠\s*[1-9][0-9]{0,2} warnings? · f2 to view$"#)
+    static let contextUsage = try! NSRegularExpression(pattern: #"(?i)^(?:Context|weekly|5h) [0-9]{1,3}% (?:left|used)\b"#)
+    static let backgroundCount = try! NSRegularExpression(pattern: #"(?i)\b\d{1,4}(?= (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?|shells?)\b)"#)
+}
+
+
 struct CodexComposerStatusLine {
     let model: String
     let effort: String
@@ -20,7 +42,7 @@ struct CodexComposerStatusLine {
         // The optional branch sits before the state. A branch named "Working" alone is not a state.
         status = [2, 3].first(where: { index in
             parts.count > index + 1 && ["Working", "Ready", "Waiting"].contains(parts[index]) &&
-                parts[index + 1].range(of: #"(?i)^(?:Context|weekly|5h) [0-9]{1,3}% (?:left|used)\b"#, options: .regularExpression) != nil
+                ActivityPattern.contextUsage.matchesScreenText(parts[index + 1])
         }).map { parts[$0] }
     }
 }
@@ -61,7 +83,7 @@ public enum ActivityDetector {
         let unknown = ActivityObservation(phase: .unknown, detail: "현재 화면에서 작업 중인지 입력 대기 중인지 확인하지 못했습니다.")
         guard agent != .agy, agent != .shell, !tail.isEmpty else { return unknown }
         let bottom = tail.suffix(8).joined(separator: "\n")
-        if matches(bottom, #"(?i)(?:esc|ctrl\+c) to (?:interrupt|stop)|tab to queue"#) {
+        if ActivityPattern.interruptHint.matchesScreenText(bottom) {
             return ActivityObservation(phase: .working, detail: "CLI 화면에 실행 중인 작업 또는 중단 안내가 표시되어 있습니다.")
         }
         if permissionPrompt() {
@@ -75,7 +97,7 @@ public enum ActivityDetector {
             }
         }
         let compact = agent == .claude ? compactClaudeFooter(tail) : nil
-        let background = compact?.monitoring == true || tail.suffix(5).contains(where: isRemainingShellHint) || (agent == .claude && tail.suffix(5).contains(where: isManagedShellFooter)) || matches(bottom, #"(?i)\b[1-9][0-9]* (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b|running in (?:the )?background"#)
+        let background = compact?.monitoring == true || tail.suffix(5).contains(where: isRemainingShellHint) || (agent == .claude && tail.suffix(5).contains(where: isManagedShellFooter)) || ActivityPattern.backgroundActivity.matchesScreenText(bottom)
         let unresolved = background ? ActivityObservation(phase: .working, detail: "백그라운드 작업이 보이지만 다음 지시를 받을 준비가 됐는지 아직 확인하지 못했습니다.") : unknown
         let glyphs = agent == .claude ? "❯" : "›»"
         guard let index = tail.lastIndex(where: { line in line.first.map { glyphs.contains($0) } == true }) else { return unresolved }
@@ -91,11 +113,11 @@ public enum ActivityDetector {
         }
         if codexFooter?.status == "Waiting" { return unresolved }
         let wrappedUsage = codexFooter?.status == "Ready" && footer.count > 1 &&
-            matches(footer[1], #"(?i)^[0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out)(?: · [0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out))*$"#)
+            ActivityPattern.tokenTotals.matchesScreenText(footer[1])
         let isHint: (String) -> Bool = { line in
-            matches(line, #"\?\s*for shortcuts|shift\+tab to cycle"#)
+            ActivityPattern.shortcutHint.matchesScreenText(line)
                 || isRemainingShellHint(line) || (agent == .claude && (isCompactClaudeFooter(line) || isManagedShellFooter(line)))
-                || (agent == .codex && matches(line, #"[0-9]{1,3}% (?:context )?left|^[^·]+ · [~/]"#))
+                || (agent == .codex && ActivityPattern.contextFooter.matchesScreenText(line))
         }
         let isDecoration: (String) -> Bool = { isHint($0) || (wrappedUsage && $0 == footer[1]) || isBackgroundHint($0) || $0.allSatisfy { "─━╌- ".contains($0) } }
         guard !footer.isEmpty, footer.count <= 6, !bottom.contains("```"),
@@ -104,10 +126,10 @@ public enum ActivityDetector {
                 || (agent == .claude && isWrappedClaudeStatusFooter(footer,decoration:isDecoration))
                 || (agent == .codex && CodexResumeCheck.goalStalled(tail))) else { return unresolved }
         // Option menus and questions also use prompt glyphs; they are never idle composers.
-        if matches(prompt, #"^[0-9]+\."#) { return unknown }
+        if ActivityPattern.numberedPrompt.matchesScreenText(prompt) { return unknown }
         let placeholder = agent == .codex
-            ? matches(prompt, #"^(?:Ask Codex to do anything|Ask anything|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Implement \{feature\}|Use /skills to list available skills)$"#)
-            : matches(prompt, #"^Try [\"“].+[\"”]$"#)
+            ? ActivityPattern.codexPlaceholder.matchesScreenText(prompt)
+            : ActivityPattern.claudePlaceholder.matchesScreenText(prompt)
         guard prompt.isEmpty || placeholder else {
             return ActivityObservation(phase: .input, detail: "CLI 입력창에 내용이 있습니다. 터미널에서 확인해주세요.")
         }
@@ -115,7 +137,7 @@ public enum ActivityDetector {
         // can split even a label's letters; tolerate whitespace only inside this
         // fixed negative guard, never in command identities or arbitrary text.
         // A real draft disables these shortcuts and keeps the input phase above.
-        if compact != nil, matches(tail.joined(separator:" "), #"(?i)\b1\s*(?:t\s*o\s*)?r\s*e\s*v\s*i\s*e\s*w\s*·\s*2\s*(?:t\s*o\s*)?s\s*e\s*n\s*d\s*·\s*0\s*(?:t\s*o\s*)?d\s*i\s*s\s*m\s*i\s*s\s*s\b"#) {return unknown}
+        if compact != nil, ActivityPattern.reviewQueue.matchesScreenText(tail.joined(separator:" ")) {return unknown}
         return ActivityObservation(phase: .idle,
             detail: background ? "다음 지시를 받을 수 있습니다. 백그라운드 작업이 남아 있어 모니터링 중으로 표시합니다." : "CLI의 입력 대기 화면을 반복 확인했습니다. 새 지시를 기다리고 있습니다.",
             monitoring: background)
@@ -134,26 +156,25 @@ public enum ActivityDetector {
         }
         if let compact = compactClaudeFooter(footer) { lines.append(compact.text) }
         for line in lines where isBackgroundHint(line) || isCompactClaudeFooter(line) || (agent == .claude && isManagedShellFooter(line)) {
-            let pattern = #"(?i)\b\d{1,4}(?= (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?|shells?)\b)"#
-            if let range = line.range(of:pattern,options:.regularExpression) { return Int(line[range]) }
+            if let range = ActivityPattern.backgroundCount.screenRange(in: line) { return Int(line[range]) }
         }
         return nil
     }
 
     private static func isManagedShellFooter(_ line: String) -> Bool {
-        matches(line, #"^(?:⏵⏵ [^·]{1,40} · )?[0-9]{1,4} shells? · (?:← [0-9]{1,4} agents? · )?↓ to manage$"#)
+        ActivityPattern.managedShells.matchesScreenText(line)
     }
 
     private static func isRemainingShellHint(_ line: String) -> Bool {
-        matches(line, #"(?i)^(?:[✻✶✽✢✳] [^·]{1,64} · )?[•●·⏵▶↳\s]*[0-9]{1,4} shells? still running\.?(?:\s*·\s*[^·]{1,64})?$"#)
+        ActivityPattern.remainingShells.matchesScreenText(line)
     }
 
     private static func isBackgroundHint(_ line: String) -> Bool {
-        isRemainingShellHint(line) || matches(line, #"(?i)^[•·⏵▶↳\s]*[0-9]+ (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b"#)
+        isRemainingShellHint(line) || ActivityPattern.backgroundTasks.matchesScreenText(line)
     }
 
     private static func isCompactClaudeFooter(_ line:String) -> Bool {
-        matches(line, #"^⏵⏵ auto mode on · (?:[1-9][0-9]{0,2} shells?(?: · [1-9][0-9]{0,2} feedback drafts?)?|[1-9][0-9]{0,2} feedback drafts?)$"#)
+        ActivityPattern.autoMode.matchesScreenText(line)
     }
 
     /// At most three short rows and seven fixed-grammar candidates. A missing
@@ -165,7 +186,7 @@ public enum ActivityDetector {
             var candidates=[rows[0]]
             for row in rows.dropFirst() {candidates=candidates.flatMap {[$0+row,$0+" "+row]}}
             if let text=candidates.first(where:isCompactClaudeFooter) {
-                return (start,text,matches(text,#" · [1-9][0-9]{0,2} shells?(?: ·|$)"#))
+                return (start,text,ActivityPattern.compactShellCount.matchesScreenText(text))
             }
         }
         return nil
@@ -197,9 +218,9 @@ public enum ActivityDetector {
             guard line.contains("|") else { return false }
             // Usage metadata can be absent, or show both five-hour and weekly
             // quotas. It remains supplemental to a visible composer and hint.
-            return matches(line, #"^[^|\r\n]{1,200}\|[^|\r\n]{1,200}\|\s*(?:Opus|Sonnet|Haiku) [0-9]+(?:\.[0-9]+){0,2}(?:\s*\|\s*ctx (?:100|[0-9]{1,2})%(?:\s*\|\s*(?:5h (?:100|[0-9]{1,2})%\s+)?7d (?:100|[0-9]{1,2})%)?)?\s*$"#)
+            return ActivityPattern.usageSummary.matchesScreenText(line)
         case .codex:
-            return line.hasPrefix("⚠") && matches(line, #"^⚠\s*[1-9][0-9]{0,2} warnings? · f2 to view$"#)
+            return line.hasPrefix("⚠") && ActivityPattern.warnings.matchesScreenText(line)
         case .agy, .shell: return false
         }
     }
@@ -233,9 +254,6 @@ public enum ActivityDetector {
         return Array(rows.reversed())
     }
 
-    private static func matches(_ value: String, _ pattern: String) -> Bool {
-        value.range(of: pattern, options: .regularExpression) != nil
-    }
 }
 
 public struct ActivityTracker {

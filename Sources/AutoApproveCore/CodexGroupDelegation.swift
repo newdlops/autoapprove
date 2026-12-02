@@ -37,14 +37,40 @@ enum CodexGroupDelegation {
         case child(Ancestry?)
     }
 
+    private static let reader = LineageReader()
+
     static func lineage(of child: UUID, home: String) async -> Lineage {
-        await Task.detached(priority: .utility) { read(child, home: home) }.value
+        await reader.lookup(child, home: home)
     }
 
-    private static func read(_ child: UUID, home: String) -> Lineage {
-        let database = URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path
-        guard let db = try? CodexHistoryAccess.open(database, subject: "서브에이전트 연결") else { return .independent }
-        defer { sqlite3_close_v2(db) }
+    private actor LineageReader {
+        private let connections = CodexHistoryConnectionCache(capacity: 1)
+        private var cached: (path: String, identity: String, child: UUID, version: Int64, value: Ancestry)?
+
+        func lookup(_ child: UUID, home: String) -> Lineage {
+            let path = URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path
+            guard let db = try? connections.open(path, subject: "서브에이전트 연결") else {
+                cached = nil
+                return .independent
+            }
+            guard let identity = connections.identity(for: path) else {
+                cached = nil
+                defer { sqlite3_close_v2(db) }
+                return read(child, db: db)
+            }
+            let version = try? connections.dataVersion(db)
+            if let cached, cached.path == path, cached.identity == identity, cached.child == child,
+               cached.version == version { return .child(cached.value) }
+            cached = nil
+            let result = read(child, db: db)
+            if case .child(let ancestry?) = result, let version {
+                cached = (path, identity, child, version, ancestry)
+            }
+            return result
+        }
+    }
+
+    private static func read(_ child: UUID, db: OpaquePointer) -> Lineage {
         let sql = """
         WITH RECURSIVE ancestors(id, depth) AS (
             SELECT ?1, 0

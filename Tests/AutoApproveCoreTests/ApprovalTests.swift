@@ -49,6 +49,14 @@ import AutoApproveCore
     }
 
     func testScreenAnalysisPreservesSourceUTF8ByteCountAcrossLinePreparation() throws {
+        let ordinary = String(repeating: "한글 작업 기록 ──────────\n", count: 300)
+        try expect(!DetectionLines(ordinary).mayContainInteractiveRows(agent: .codex))
+        for space in ["\u{00a0}", "\u{2003}", "\u{3000}"] {
+            for marker in ["›", "❯", "»", ">"] {
+                try expect(DetectionLines(ordinary + space + marker + " 1. Yes").mayContainInteractiveRows(agent: .codex))
+            }
+            try expect(DetectionLines(ordinary + space + "Question").mayContainInteractiveRows(agent: .codex))
+        }
         let samples = [
             "ASCII\r\ntrailing spaces  \n",
             "e\u{301}\r\n🙂\u{2028}text\r",

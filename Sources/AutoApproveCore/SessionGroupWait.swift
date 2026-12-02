@@ -39,7 +39,7 @@ struct GroupWaitRecord {
         ["waitID": request.id.uuidString, "memberID": request.member.uuidString,
          "taskID": request.task?.uuidString as Any? ?? NSNull(), "source": request.source,
          "mode": request.mode.rawValue, "dependencies": request.inputs, "external": request.external,
-         "externalReady": externalReady, "deadline": ISO8601DateFormatter().string(from: deadline),
+         "externalReady": externalReady, "deadline": InternetTimestamp.shared.string(from: deadline),
          "state": state, "detail": detail]
     }
 }

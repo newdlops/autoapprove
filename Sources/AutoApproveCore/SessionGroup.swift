@@ -679,16 +679,37 @@ public struct SessionGroupStore {
     public init(directory: URL) { self.directory = directory }
     private var file: URL { directory.appendingPathComponent("session-groups.json") }
 
+    private struct Stamp: Equatable {
+        let device: dev_t, inode: ino_t, size: off_t
+        let modifiedSeconds: Int, modifiedNanos: Int, changedSeconds: Int, changedNanos: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+    private static let cacheLock = NSLock()
+    private static var cache: [String: (stamp: Stamp, groups: [SessionGroup])] = [:]
+
     public func load() throws -> [SessionGroup] {
         try TerminalProfileStore(directory: directory).prepare()
+        let path = file.path
         var info = stat()
-        if lstat(file.path, &info) != 0 {
+        if lstat(path, &info) != 0 {
             guard errno == ENOENT else { throw AppError.message("세션 그룹 파일을 확인하지 못했습니다.") }
+            _ = Self.cacheLock.withLock { Self.cache.removeValue(forKey: path) }
             return []
         }
         guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
             throw AppError.message("세션 그룹 파일의 소유자와 형식을 확인해주세요.")
         }
+        let stamp = Stamp(info)
+        if let cached = Self.cacheLock.withLock({ Self.cache[path] }), cached.stamp == stamp { return cached.groups }
         let data = try TerminalProfileStore.read(file)
         let groups: [SessionGroup]
         do { groups = try JSONDecoder().decode([SessionGroup].self, from: data).map { try $0.validated() } }
@@ -696,6 +717,15 @@ public struct SessionGroupStore {
         let ids = Set(groups.map(\.id))
         guard groups.count <= 200, ids.count == groups.count, groups.allSatisfy({ ids.isSuperset(of: $0.parentGroupIDs) }) else {
             throw AppError.message("세션 그룹 파일의 그룹 수 또는 ID를 확인해주세요.")
+        }
+        var after = stat()
+        if lstat(path, &after) == 0, Stamp(after) == stamp {
+            Self.cacheLock.withLock {
+                if Self.cache.count >= 16, Self.cache[path] == nil, let evicted = Self.cache.keys.first {
+                    Self.cache.removeValue(forKey: evicted)
+                }
+                Self.cache[path] = (stamp, groups)
+            }
         }
         return groups
     }
@@ -715,6 +745,7 @@ public struct SessionGroupStore {
         let data = try encoder.encode(values)
         guard data.count <= TerminalProfileStore.maximumBytes else { throw AppError.message("세션 그룹 파일이 너무 큽니다.") }
         try TerminalProfileStore.write(data, to: file)
+        _ = Self.cacheLock.withLock { Self.cache.removeValue(forKey: file.path) }
     }
 }
 

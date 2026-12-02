@@ -77,7 +77,7 @@ public enum RemoteDiagnostics {
             return ["serverID":homeID(home),"phase":state.phase.rawValue,"held":state.held,"detail":safe(state.detail),"witnesses":state.witnesses.count,"threads":state.threads.count,"verified":state.verified]
         }
         let eventRows:[JSONObject]=events.filter{$0.summary=="Codex 세션 서버 연결"}.prefix(30).map {event in
-            ["date":ISO8601DateFormatter().string(from:event.date),"sessionID":event.sessionID,"detail":safe(event.outcome)]
+            ["date":InternetTimestamp.shared.string(from:event.date),"sessionID":event.sessionID,"detail":safe(event.outcome)]
         }
         #if arch(arm64)
         let architecture="arm64"
@@ -89,7 +89,7 @@ public enum RemoteDiagnostics {
         let knownHosts = Set(ScreenHost.allCases.map(\.title))
         let gateway = AutomationIPC.shared.snapshot().byHost.filter { knownHosts.contains($0.key) }
         let automationIPC = (try? JSONEncoder().encode(gateway)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
-        return ["automationIPC":automationIPC,"schemaVersion":1,"generatedAt":ISO8601DateFormatter().string(from:Date()),"node":node,
+        return ["automationIPC":automationIPC,"schemaVersion":1,"generatedAt":InternetTimestamp.shared.string(from:Date()),"node":node,
                 "summary":["level":records==nil || targets==nil ? "unavailable":managed<active.count || reviews>0 || !errors.isEmpty ? "attention":"ok","title":"Codex \(active.count)개 · 관리형 연결 \(managed)개","managedSessions":managed,"standaloneSessions":0,"unverifiedSessions":active.count-managed,"historicalRecords":historical] as JSONObject,
                 "permissions":permissionRows,"servers":serverRows,"sessions":sessionRows,"attachments":planRows,"transitions":transitionRows,"events":eventRows,"checks":checks]
     }

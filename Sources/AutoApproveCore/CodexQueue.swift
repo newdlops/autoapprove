@@ -167,6 +167,7 @@ public struct CodexQueueTransport: Sendable {
 /// All blocking I/O runs off the main actor and is bounded by one deadline.
 final class CodexQueueConnection {
     private var fd: Int32 = -1
+    private var buffered = Data()
     private var deadline = Date().addingTimeInterval(8)
     private var sequence = 0
     private let captureApprovals: Bool
@@ -220,9 +221,17 @@ final class CodexQueueConnection {
             let key = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
             try write(Data("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\nSec-WebSocket-Version: 13\r\n\r\n".utf8))
             var head = Data()
-            while !head.suffix(4).elementsEqual([13, 10, 13, 10]) {
-                guard head.count < 16_384 else { throw AppError.message("Codex 서버 응답이 너무 큽니다.") }
-                head.append(try read(1))
+            let terminator = Data([13, 10, 13, 10])
+            while true {
+                let searchStart = max(0, head.count - 3)
+                let remaining = 16_384 - head.count
+                guard remaining > 0 else { throw AppError.message("Codex 서버 응답이 너무 큽니다.") }
+                head.append(try readChunk(maximum: min(4096, remaining)))
+                if let delimiter = head.range(of: terminator, in: searchStart..<head.endIndex) {
+                    buffered = Data(head[delimiter.upperBound...])
+                    head.removeSubrange(delimiter.upperBound..<head.endIndex)
+                    break
+                }
             }
             let lines = String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n")
             var headers: [String: String] = [:]
@@ -321,15 +330,23 @@ final class CodexQueueConnection {
             return
         }
     }
-    private func read(_ count: Int) throws -> Data {
-        var result = Data()
-        while result.count < count {
+    private func readChunk(maximum: Int) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: maximum)
+        while true {
             try wait(POLLIN)
-            var bytes = [UInt8](repeating: 0, count: min(65_536, count - result.count))
             let size = Darwin.recv(fd, &bytes, bytes.count, 0)
             if size < 0 && [EINTR, EAGAIN].contains(errno) { continue }
             guard size > 0 else { throw CodexControlConnectionError("Codex 서버 연결이 끝났습니다.") }
-            result.append(contentsOf: bytes.prefix(size))
+            return Data(bytes.prefix(size))
+        }
+    }
+
+    private func read(_ count: Int) throws -> Data {
+        let prefix = min(count, buffered.count)
+        var result = Data(buffered.prefix(prefix))
+        buffered.removeFirst(prefix)
+        while result.count < count {
+            result.append(try readChunk(maximum: min(65_536, count - result.count)))
         }
         return result
     }
@@ -343,7 +360,7 @@ final class CodexQueueConnection {
         for _ in 0..<256 {
             if let key,resolvedRequests.contains(key) { return }
             var descriptor=pollfd(fd:fd,events:Int16(POLLIN),revents:0)
-            guard Darwin.poll(&descriptor,1,150)>0 else { return }
+            guard !buffered.isEmpty || Darwin.poll(&descriptor,1,150)>0 else { return }
             let object=try JSONSerialization.jsonObject(with:message()) as? JSONObject ?? [:]
             if object["id"] != nil,object["method"] != nil { pendingRequests.append(object) }
             if object["method"] as? String == "serverRequest/resolved",let params=object["params"] as? JSONObject,let id=params["requestId"],let rpcKey=Self.requestKey(id) { resolvedRequests.insert(rpcKey) }

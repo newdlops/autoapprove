@@ -42,7 +42,8 @@ extension ApprovalTests {
             context.evaluateScript("""
             const ObjC={import:()=>{}}, tty='/dev/ttys980';
             const tab={tty:()=>tty,processes:()=>['login','zsh'],busy:()=>false,contents:()=>'$ '};
-            let front=31,active=true,writes=0;
+            const $={CGEventSourceSecondsSinceLastEventType:()=>0, CGEventSourceFlagsState:()=>0};
+            let front=22,active=true,writes=0;
             const windows={id:()=>front===31?[31,22]:[22,31],tabs:{tty:()=>windows.id().map(id=>[id===22?tty:'/dev/ttys931'])},
               byId:id=>({id:()=>id,exists:()=>[22,31].includes(id),set index(value){if(value===1)front=id;},
                          tabs:{whose:query=>()=>id===22&&query.tty===tty?[tab]:[]}})};
@@ -56,7 +57,7 @@ extension ApprovalTests {
             var now=0.0, reason:String?, reply=""
             func awaitBackground(releaseAt:Double) throws {
                 try TerminalProfileLaunchObservation.sendWhenReady(clock:{now},pause:{now += $0},waitingReason:{reason},shellReady:{true}) {
-                    if now>=releaseAt {context.evaluateScript("active=false;")}
+                    if now>=releaseAt {context.evaluateScript("front=31;active=false;")}
                     guard let value=context.evaluateScript(body)?.toString(), context.exception == nil else {
                         throw AppError.message("Background delivery script failed")
                     }
@@ -71,7 +72,7 @@ extension ApprovalTests {
                 }
             }
             do { try awaitBackground(releaseAt:.infinity);throw AppError.message("Unexpected delivery") }
-            catch {try expect(error.localizedDescription.contains("다른 Terminal 탭을 사용 중"))}
+            catch {try expect(error.localizedDescription.contains("대상 탭의 키보드 입력이 끝나기"))}
             try expectEqual(context.evaluateScript("writes")?.toInt32(),0)
             now=0
             try awaitBackground(releaseAt:1)

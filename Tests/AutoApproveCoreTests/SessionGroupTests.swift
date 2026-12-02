@@ -433,6 +433,14 @@ extension ApprovalTests {
         }
         try expectEqual(try store.load(), [group])
         let file = directory.appendingPathComponent("session-groups.json")
+        let replacement = SessionGroup(name: "외부 작업")
+        try JSONEncoder().encode([replacement]).write(to: file, options: .atomic)
+        try expectEqual(try store.load(), [replacement])
+        try expectThrows(try store.save([], expected: [group]))
+        try FileManager.default.removeItem(at: file)
+        try expectEqual(try store.load(), [])
+        try store.save([replacement])
+        _ = try store.load()
         let corrupt = Data("{invalid".utf8)
         try corrupt.write(to: file)
         do {

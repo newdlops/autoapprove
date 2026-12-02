@@ -126,7 +126,7 @@ public struct SessionGroupMessage: Equatable {
     }
 
     public var json: JSONObject {
-        let date = ISO8601DateFormatter()
+        let date = InternetTimestamp.shared
         var value: JSONObject = ["messageID": id.uuidString, "sequence": sequence, "groupID": groupID.uuidString,
                 "senderMemberID": senderID.uuidString, "memberID": recipientID.uuidString, "kind": kind.rawValue,
                 "priority": priority.rawValue, "category": category.rawValue, "text": text, "createdAt": date.string(from: createdAt),
@@ -176,6 +176,25 @@ public struct SessionGroupConversationPage: Equatable {
 /// Receipts retain their IDs, including after acknowledgement, so a repeated request cannot create a second message.
 public final class SessionGroupMailbox {
     private var db: OpaquePointer?
+    private let eventChanges = RemoteTerminalChangeSignal()
+    private var walSource: DispatchSourceFileSystemObject?
+
+    func observeEvents() -> RemoteTerminalObservation {
+        if walSource == nil, let filename = sqlite3_db_filename(db, "main") {
+            let path = String(cString: filename)
+            // WAL writes include events inserted by SQL triggers and other clients.
+            let wal = open(path + "-wal", O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+            if wal >= 0 {
+                let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: wal, eventMask: [.write, .extend, .delete, .rename], queue: .global(qos: .utility))
+                source.setEventHandler { [eventChanges] in eventChanges.notify() }
+                source.setCancelHandler { close(wal) }
+                walSource = source
+                source.resume()
+            }
+        }
+        return eventChanges.observe()
+    }
+
     private let maximumPending: Int
     private let columns = "sequence,id,group_id,sender_id,recipient_id,kind,body,created,acknowledged,attempts,next_attempt,last_result,last_error,source_key,EXISTS(SELECT 1 FROM group_original_reports o WHERE o.message_id=messages.id),requested_priority,priority_override,category,original_body,edited_by,inbox_deleted,inbox_revision"
 
@@ -299,7 +318,7 @@ public final class SessionGroupMailbox {
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
-    deinit { sqlite3_close(db) }
+    deinit { walSource?.cancel(); sqlite3_close(db) }
 
     private func installConversationRevision() throws {
         guard try scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='conversation_revision'") == 0 else { return }
@@ -717,7 +736,7 @@ public final class SessionGroupMailbox {
             case SQLITE_ROW:
                 page.append(["cursor": Int(sqlite3_column_int64(q, 0)), "memberID": String(cString: sqlite3_column_text(q, 1)),
                     "referenceID": String(cString: sqlite3_column_text(q, 2)), "event": String(cString: sqlite3_column_text(q, 3)),
-                    "observedAt": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: sqlite3_column_double(q, 4))),
+                    "observedAt": InternetTimestamp.shared.string(from: Date(timeIntervalSince1970: sqlite3_column_double(q, 4))),
                     "elapsedSeconds": Int(sqlite3_column_int64(q, 5))])
                 if sqlite3_column_type(q,6) != SQLITE_NULL { page[page.count-1]["exitCode"] = Int(sqlite3_column_int64(q,6)) }
             case SQLITE_DONE: return page
@@ -744,7 +763,7 @@ public final class SessionGroupMailbox {
         }
         var result: JSONObject = ["messageID": m.id.uuidString, "memberID": m.recipientID.uuidString, "stage": stage,
             "nextAction": next, "evidence": m.lastResult ?? "mailbox", "attempts": m.attempts,
-            "observedAt": (m.acknowledgedAt ?? last).map(ISO8601DateFormatter().string(from:)) as Any? ?? NSNull()]
+            "observedAt": (m.acknowledgedAt ?? last).map(InternetTimestamp.shared.string(from:)) as Any? ?? NSNull()]
         result["reason"] = m.lastError
         return result
     }

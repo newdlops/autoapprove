@@ -69,7 +69,7 @@ private final class TerminalHistoryFiles:@unchecked Sendable {
         if offsets.isEmpty {offsets=[0]}
         if bytes>0,last != 10 {lines+=1}
         succeeded=true
-        return .init(id:id,sessionID:sessionID,source:source,capturedAt:ISO8601DateFormatter().string(from:at),file:file,offsets:offsets,totalBytes:bytes,totalLines:lines)
+        return .init(id:id,sessionID:sessionID,source:source,capturedAt:InternetTimestamp.shared.string(from:at),file:file,offsets:offsets,totalBytes:bytes,totalLines:lines)
     }
     func read(_ snapshot:TerminalHistorySnapshot,page:Int) throws -> String {
         let start=snapshot.offsets[page],end=page+1<snapshot.offsets.count ? snapshot.offsets[page+1]:UInt64(snapshot.totalBytes)

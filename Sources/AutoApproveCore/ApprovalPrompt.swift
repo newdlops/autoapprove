@@ -1,4 +1,20 @@
 import Foundation
+
+private enum PromptPattern {
+    static let selectedFirst = try! NSRegularExpression(pattern: #"^[›❯»>]\s*1\.\s+"#)
+    static let selectionMarker = try! NSRegularExpression(pattern: #"^[›❯»>]"#)
+    static let numericQuestion = try! NSRegularExpression(pattern: #"^[0-9]+\?$"#)
+    static let shellCommand = try! NSRegularExpression(pattern: #"^\$\s+\S"#)
+    static let numberedLine = try! NSRegularExpression(pattern: #"^\d+\s"#)
+    static let footerHint = try! NSRegularExpression(pattern: #"(?i)^(?:(?:press )?enter to (?:confirm|select|submit)|esc to cancel|tab to amend|ctrl-g to edit|tab/arrow keys to navigate|o to open thread)"#)
+    static let footerPattern: String = {
+        let action = #"(?:(?:press\s+)?enter\s+to\s+(?:confirm|select|submit)|esc\s+to\s+cancel|tab\s+to\s+amend|ctrl-g\s+to\s+edit|tab/arrow\s+keys\s+to\s+navigate|o\s+to\s+open\s+thread)"#
+        return "(?i)^" + action + #"(?:(?:\s*(?:[,·•|/]|or|and)\s*|\s+)"# + action + #")*[.!]?$"#
+    }()
+    static let completeFooter = try! NSRegularExpression(pattern: footerPattern)
+    static let compactFooter = try! NSRegularExpression(pattern: footerPattern.replacingOccurrences(of:#"\s+"#,with:"").replacingOccurrences(of:#"\s*"#,with:""))
+}
+
 import CryptoKit
 import CoreFoundation
 
@@ -52,11 +68,11 @@ public enum PromptDetector {
         // A long command can push its title beyond the old 32-line window.
         guard agent == .codex || lines.count - promptIndex <= 300 else { return nil }
         let dialog = Array(lines[promptIndex...]), indents = rawLines[promptIndex...].map { $0.prefix { $0 == " " }.count }
-        guard let selectedYes = dialog.firstIndex(where: { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) != nil }) else { return nil }
+        guard let selectedYes = dialog.firstIndex(where: { PromptPattern.selectedFirst.matchesScreenText($0) }) else { return nil }
         let rows = optionRows(dialog, indents: indents, from: selectedYes)
         let lastOption = rows.last ?? selectedYes
         guard let footerStart = dialogFooterStart(in: dialog, after: lastOption) else { return nil }
-        guard rows.filter({ dialog[$0].range(of: #"^[›❯»>]"#, options: .regularExpression) != nil }).count == 1 else { return nil }
+        guard rows.filter({ PromptPattern.selectionMarker.matchesScreenText(dialog[$0]) }).count == 1 else { return nil }
         var labels: [String] = [], labelColumn = 0
         for index in selectedYes..<footerStart {
             let line = dialog[index]
@@ -68,7 +84,7 @@ public enum PromptDetector {
             } else if !line.isEmpty {
                 // Narrow terminal windows can wrap a permission scope onto another line. Wrapped
                 // text keeps the label's column and may start with `>`; a selection cursor may not.
-                guard indents[index] >= labelColumn || line.range(of: #"^[›❯»>]"#, options: .regularExpression) == nil else { return nil }
+                guard indents[index] >= labelColumn || !PromptPattern.selectionMarker.matchesScreenText(line) else { return nil }
                 labels[labels.count - 1] += " " + line
             }
         }
@@ -237,7 +253,7 @@ public enum PromptDetector {
     /// complete final keyboard hint. Later output and clipped menus cannot opt in.
     private static func hasCompleteSelectedPermissionTail(_ raw: [String]) -> Bool {
         let lines = raw.map { $0.trimmingCharacters(in: .whitespaces) }
-        guard lines.contains(where: { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) != nil }),
+        guard lines.contains(where: { PromptPattern.selectedFirst.matchesScreenText($0) }),
               let last = lines.lastIndex(where: isOption) else { return false }
         return dialogFooterStart(in: lines, after: last) != nil
     }
@@ -338,7 +354,7 @@ public enum PromptDetector {
                             // The terminal ID and closing question mark must be present. Either
                             // can wrap, but an incomplete title or unrelated question cannot match.
                             let terminal = String(candidate.dropFirst(expected.count))
-                            if terminal.range(of: #"^[0-9]+\?$"#, options: .regularExpression) != nil {
+                            if PromptPattern.numericQuestion.matchesScreenText(terminal) {
                                 return (index, row, marker)
                             }
                             guard terminal.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { break }
@@ -357,14 +373,14 @@ public enum PromptDetector {
                                 }
                                 let priorRequest=(enclosing.end..<index).contains { position in
                                     let text=lineAt(position).trimmingCharacters(in:.whitespaces)
-                                    return isOption(text) || text.range(of:#"^\$\s+\S"#,options:.regularExpression) != nil
+                                    return isOption(text) || PromptPattern.shellCommand.matchesScreenText(text)
                                 }
                                 if reason && !priorRequest {
                                     var commandBelow=false
                                     for position in (row+1)..<count {
                                         let text=lineAt(position).trimmingCharacters(in:.whitespaces)
                                         if isOption(text){break}
-                                        if text.range(of:#"^\$\s+\S"#,options:.regularExpression) != nil {commandBelow=true;break}
+                                        if PromptPattern.shellCommand.matchesScreenText(text) {commandBelow=true;break}
                                     }
                                     // A sentence in the reason before the real
                                     // command cannot replace its permission title.
@@ -393,7 +409,7 @@ public enum PromptDetector {
         // The native panel names the path above the preview and repeats its name in the question.
         let pathRows = rows[(start + 1)..<heading].prefix { row in
             !row.isEmpty && !row.hasPrefix("╌") && !row.hasPrefix("─") &&
-                row.range(of: #"^\d+\s"#, options: .regularExpression) == nil
+                !PromptPattern.numberedLine.matchesScreenText(row)
         }
         let path = pathRows.joined()
         let question = rows[heading..<selected].joined()
@@ -405,25 +421,26 @@ public enum PromptDetector {
     }
 
     static let optionPrefix = #"^[›❯»>]?\s*[1-9][0-9]?\.\s+"#
+    private static let optionExpression = try! NSRegularExpression(pattern: optionPrefix)
     static func isOption(_ line: String) -> Bool {
         // An ASCII option number or selection cursor must be the first nonspace
         // character. Ordinary output cannot match, so avoid its regex work entirely.
         guard let first = line.first, first.isWhitespace || "›❯»>123456789".contains(first) else { return false }
-        return line.range(of: optionPrefix, options: .regularExpression) != nil
+        return optionExpression.matchesScreenText(line)
     }
     /// A new option starts left of the previous label. A long label wraps at that label's
     /// column, where its text can look like a selection cursor (`=>`, `> file`) or `2. …`.
     static func optionRows(_ lines: [String], indents: [Int], from start: Int) -> [Int] {
         var rows: [Int] = [], labelColumn = Int.max
         for index in start..<lines.count where indents[index] < labelColumn {
-            guard let prefix = lines[index].range(of: optionPrefix, options: .regularExpression) else { continue }
+            guard let prefix = optionExpression.screenRange(in: lines[index]) else { continue }
             rows.append(index)
             labelColumn = indents[index] + lines[index].distance(from: lines[index].startIndex, to: prefix.upperBound)
         }
         return rows
     }
     static func isDialogFooter(_ line: String) -> Bool {
-        line.range(of: #"(?i)^(?:(?:press )?enter to (?:confirm|select|submit)|esc to cancel|tab to amend|ctrl-g to edit|tab/arrow keys to navigate|o to open thread)"#, options: .regularExpression) != nil
+        PromptPattern.footerHint.matchesScreenText(line)
             || line.allSatisfy { "─━╌- ".contains($0) }
     }
 
@@ -433,8 +450,6 @@ public enum PromptDetector {
         guard lastOption + 1 < lines.count else { return nil }
         // Claude Code 2.1.28x adds `· Tab to amend` while Yes or No is selected. Codex adds
         // `or o to open thread` when a sub-agent's request is shown in the parent session.
-        let action = #"(?:(?:press\s+)?enter\s+to\s+(?:confirm|select|submit)|esc\s+to\s+cancel|tab\s+to\s+amend|ctrl-g\s+to\s+edit|tab/arrow\s+keys\s+to\s+navigate|o\s+to\s+open\s+thread)"#
-        let pattern = "(?i)^" + action + #"(?:(?:\s*(?:[,·•|/]|or|and)\s*|\s+)"# + action + #")*[.!]?$"#
         let prefixes=["pressentertoconfirm","pressentertoselect","pressentertosubmit",
                       "entertoconfirm","entertoselect","entertosubmit","esctocancel",
                       "ctrl-gtoedit","tab/arrowkeystonavigate"]
@@ -442,13 +457,12 @@ public enum PromptDetector {
             let first=lines[start].filter {!$0.isWhitespace}.lowercased()
             guard !first.isEmpty,prefixes.contains(where:{$0.hasPrefix(first)||first.hasPrefix($0)}) else {continue}
             let hint=lines[start...].filter {!$0.isEmpty && !$0.allSatisfy {"─━╌- ".contains($0)}}.joined(separator:" ")
-            if hint.range(of:pattern,options:.regularExpression) != nil {return start}
+            if PromptPattern.completeFooter.matchesScreenText(hint) {return start}
             // Terminal cells can hard-wrap inside `Press`, `enter` or `confirm`.
             // Only the fixed, complete hint grammar is whitespace-insensitive;
             // the original dialog and all later text still take part in validation.
             let compact=hint.filter {!$0.isWhitespace}
-            let compactPattern=pattern.replacingOccurrences(of:#"\s+"#,with:"").replacingOccurrences(of:#"\s*"#,with:"")
-            if compact.range(of:compactPattern,options:.regularExpression) != nil {return start}
+            if PromptPattern.compactFooter.matchesScreenText(compact) {return start}
             // Later hints cannot hide unrelated output after the first hint.
             return nil
         }

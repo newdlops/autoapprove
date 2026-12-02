@@ -135,7 +135,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             if matches(text, protectedStartupPattern) { return true }
             var wrappedValue: String?
             if text.utf8.contains(10) {
-                let wrapped = text.replacingOccurrences(of: #"\n[ \t]*"#, with: "", options: .regularExpression)
+                let wrapped = wrappedLine.replacingMatches(in: text, with: "")
                 if !wrapped.utf8.elementsEqual(text.utf8) {
                     if matches(wrapped, protectedStartupPattern) { return true }
                     wrappedValue = wrapped
@@ -185,12 +185,15 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
               let resolved = FileDeletionCommand.physicalPath(path) else { return false }
         let file = URL(fileURLWithPath: resolved).standardizedFileURL.path
         guard file.hasPrefix(root + "/"),
-              file.range(of: #"(?i)^/Users/[^/]+/Library/(?:Preferences|Containers|Group Containers)/"#, options: .regularExpression) == nil,
+              userSettingsDirectory.screenRange(in: file) == nil,
               FileDeletionCommand.pathRisk(file, cwd: cwd, literalPath: true) == nil,
               fileWriteRisk(path, cwd: cwd) == nil else { return false }
         return true
     }
 
+    private static let wrappedLine = try! NSRegularExpression(pattern: #"\n[ \t]*"#)
+    private static let userSettingsDirectory = try! NSRegularExpression(pattern: #"(?i)^/Users/[^/]+/Library/(?:Preferences|Containers|Group Containers)/"#)
+    private static let scriptPath = try! NSRegularExpression(pattern: #"(?:[A-Za-z0-9_./-]+\.(?:py|sh|mjs|js))(?=\s|['\"]|$)"#)
     private static let projectDefaults = try! NSRegularExpression(pattern:
         #"^\s*(?:/usr/bin/)?defaults\s+(?:write|delete)\s+(?:"(/[^"]+\.plist)"|'(/[^']+\.plist)'|(/[^\s'"!]+\.plist))(?=\s|$)"#)
 
@@ -381,7 +384,7 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
     }
     private static func localScript(_ command: String, cwd: String) -> String? {
         let command = command.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
-        guard !cwd.isEmpty, let range = command.range(of: #"(?:[A-Za-z0-9_./-]+\.(?:py|sh|mjs|js))(?=\s|['\"]|$)"#, options: .regularExpression) else { return nil }
+        guard !cwd.isEmpty, let range = scriptPath.screenRange(in: command) else { return nil }
         let path = String(command[range]), base = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().standardizedFileURL
         let file = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : base.appendingPathComponent(path)).resolvingSymlinksInPath().standardizedFileURL
         guard file.path.hasPrefix(base.path + "/"), let stream = try? FileHandle(forReadingFrom: file) else { return nil }

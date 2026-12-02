@@ -170,6 +170,12 @@ final class DetectionLines {
         } ?? true
     }
 
+    private static let selectedOption = try! NSRegularExpression(pattern: #"^[›❯»>]\s*[1-9][0-9]?\.\s+"#)
+
+    private static func selectedRow(_ line: String) -> InteractiveRow {
+        selectedOption.numberOfMatches(in: line, range: NSRange(location: 0, length: line.utf16.count)) > 0 ? .possible : .ordinary
+    }
+
     private enum InteractiveRow: Equatable { case blank, ordinary, possible }
 
     /// Foreign strings keep their original UTF-16 storage. One aligned buffer
@@ -204,6 +210,7 @@ final class DetectionLines {
                     if next >= 49, next <= 57 { return .possible }
                     if next >= 33, next < 127 { return .ordinary }
                 }
+                if (0xac00...0xd7a3).contains(first) || (0x2500...0x257f).contains(first) { return .ordinary }
                 // Scalar slicing preserves the normalizer's repaired UTF-16
                 // behavior; row boundaries never split a valid surrogate pair.
                 let scalars = screen.unicodeScalars
@@ -213,7 +220,7 @@ final class DetectionLines {
                 if value.trimmingCharacters(in: .whitespaces).isEmpty { return .blank }
                 let line = value.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespaces)
                 if codex, line.hasPrefix("Question") { return .possible }
-                return line.range(of: #"^[›❯»>]\s*[1-9][0-9]?\.\s+"#, options: .regularExpression) == nil ? .ordinary : .possible
+                return Self.selectedRow(line)
             }
             var end = length, count = 0, skippingTrailingBlanks = true
             while count < 300 {
@@ -247,13 +254,18 @@ final class DetectionLines {
             if next >= 49, next <= 57 { return .possible }
             if next >= 33, next < 127 { return .ordinary }
         }
+        // Hangul syllables and box drawing glyphs cannot normalize to a selection prefix.
+        if (0xea...0xec).contains(first) || (first == 0xed && index + 1 < end && bytes[index + 1] <= 0x9e)
+            || (first == 0xe2 && index + 1 < end && (0x94...0x95).contains(bytes[index + 1])) {
+            return .ordinary
+        }
         // Unicode starts, other controls and Unicode spacing use exactly the
         // existing per-row normalization and selected-option regex semantics.
         let value = String(decoding: bytes[start..<end], as: UTF8.self)
         if value.trimmingCharacters(in: .whitespaces).isEmpty { return .blank }
         let line = value.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespaces)
         if codex, line.hasPrefix("Question") { return .possible }
-        return line.range(of: #"^[›❯»>]\s*[1-9][0-9]?\.\s+"#, options: .regularExpression) == nil ? .ordinary : .possible
+        return Self.selectedRow(line)
     }
 
     @inline(__always) private static func nativeRowStart(_ bytes: UnsafeBufferPointer<UInt8>, endingAt end: Int) -> Int {

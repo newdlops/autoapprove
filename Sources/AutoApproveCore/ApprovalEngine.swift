@@ -3089,6 +3089,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var groupIdentityObservationTask: Task<[SessionGroupLiveSession], Error>?
     private var groupStatusQueries: Set<String> = []
     private var groupClearOperations: [SessionGroupClearOperation]?
+    private let groupDeliveryChanges = RemoteTerminalChangeSignal()
     private let groupClearChanges = RemoteTerminalChangeSignal()
     private var groupClearTask: Task<Void, Never>?
     private var groupClearDiscoveryReady = false
@@ -4358,7 +4359,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var receipt = messageAtReturn.json
         if !includeReceiptText { receipt.removeValue(forKey: "text") }
         var output: JSONObject = ["accepted": true, "messageID": message.id.uuidString, "receipt": receipt,
-                "deliveryObservedAt": ISO8601DateFormatter().string(from:Date()), "deliveryStage": messageAtReturn.acknowledgedAt == nil ? "accepted" : "acknowledged",
+                "deliveryObservedAt": InternetTimestamp.shared.string(from:Date()), "deliveryStage": messageAtReturn.acknowledgedAt == nil ? "accepted" : "acknowledged",
                 "delivered": messageAtReturn.acknowledgedAt != nil, "transport": "local_mailbox", "networkRequired": false,
                 "message": "로컬 수신함에 저장했습니다."]
         if let wait { output["wait"] = wait.json }
@@ -4753,7 +4754,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard let session else { return local("승인창이 열린 터미널과 그룹원의 대화를 연결하지 못했습니다. 원본에서 확인해주세요.") }
         route["requestID"] = session.pendingRequestID
         route["taskID"] = task?.id.uuidString
-        if let frame { route["observedAt"] = ISO8601DateFormatter().string(from: frame.observedAt) }
+        if let frame { route["observedAt"] = InternetTimestamp.shared.string(from: frame.observedAt) }
         guard !snapshot.paused, !remoteInputStopped else { return local("자동화가 일시정지되어 있습니다.") }
         if let risk = session.systemCommandRisk, !risk.allowsGroupDeletionReview { return local(risk.detail) }
         guard !hasOSPermissionWait(session.id), systemSafetyStates[session.id]?.notice.isPending != true else {
@@ -4779,7 +4780,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   message.lastResult != "superseded", !message.isExpired {
             route["state"] = "delegated"
             route["messageID"] = message.id.uuidString
-            route["observedAt"] = ISO8601DateFormatter().string(from: question.seenAt)
+            route["observedAt"] = InternetTimestamp.shared.string(from: question.seenAt)
         } else {
             route["state"] = "pending"
             route["reason"] = "현재 승인 요청이 그룹장 수신함에 등록되지 않았습니다."
@@ -4789,7 +4790,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func groupOverview(_ group: SessionGroup, observed: [SessionGroupLiveSession], models: [String: SessionGroupModelSettings], state: SessionGroupOrchestration) throws -> JSONObject {
         let inbox = try groupMailbox().inboxOperations(groupID: group.id)
-        let formatter = ISO8601DateFormatter()
+        let formatter = InternetTimestamp.shared
         let rows: [JSONObject] = try group.treeOrder.map { entry in
             let member = entry.member
             let live = SessionGroupMatching.match(member, in: observed).flatMap { observed -> SessionGroupLiveSession? in
@@ -4882,11 +4883,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let lines = ActivityDetector.nonemptyTail(screen)
                 if let prompt = lines.lastIndex(where: { $0.hasPrefix("❯") || $0.hasPrefix("›") || $0.hasPrefix(">") }) {
                     let footer = lines.suffix(from: prompt + 1).suffix(5).joined(separator: " ")
-                    for (field, pattern) in [("contextUsedPercent", #"(?i)\b(?:ctx|context used)\s*[:=]?\s*(\d{1,3})%"#),
-                                             ("contextRemainingPercent", #"(?i)\b(\d{1,3})%\s+context left"#),
-                                             ("fiveHourUsedPercent", #"(?i)\b5h\s*[:=]?\s*(\d{1,3})%"#)] {
-                        if let match = footer.range(of: pattern, options: .regularExpression),
-                           let digits = footer[match].range(of: #"\d{1,3}(?=%)"#, options: .regularExpression),
+                    for (field, pattern) in Self.footerPercentages {
+                        if let match = pattern.firstMatch(in: footer, range: NSRange(location: 0, length: footer.utf16.count)),
+                           let digits = Range(match.range(at: 1), in: footer),
                            let value = Int(footer[digits]), value <= 100 { row[field] = value }
                     }
                 }
@@ -4916,7 +4915,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private static func taskOwnershipConflict(_ task: SessionGroupAssignment) -> RemoteHTTPError {
         let title = String(SessionGroupOrchestration.oneLine(task.task).prefix(96))
-        let date = ISO8601DateFormatter().string(from:task.sentAt)
+        let date = InternetTimestamp.shared.string(from:task.sentAt)
         return RemoteHTTPError(409,"다른 상위 세션이 지시한 작업이 진행 중입니다. \(title) (\(date), 구성원 \(task.parentMemberID.uuidString))",
             diagnostics:["delivery":"not_started","taskID":task.id.uuidString,"assignedBy":task.parentMemberID.uuidString,"assignedAt":date,"taskTitle":title])
     }
@@ -5334,9 +5333,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let cursor = try number("cursor", max: Int.max)
             let deadline = Date().addingTimeInterval(Double(try number("waitSeconds", max: 20)))
+            let observation = box.observeEvents()
             var rows = try box.events(group: groupID, after: cursor)
             while rows.isEmpty && Date() < deadline {
-                try await Task.sleep(for: .milliseconds(400))
+                await observation.waitForChange(timeout: min(2, max(0, deadline.timeIntervalSinceNow)))
+                try Task.checkCancellation()
                 rows = try box.events(group: groupID, after: cursor)
             }
             guard try await leader().sameMembership(as: group) else { throw RemoteHTTPError(409, "그룹이 변경됐습니다.") }
@@ -5363,7 +5364,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var result = try box.deliveryExplanation(latest)
         if let draftAt, latest.acknowledgedAt == nil, latest.lastResult == message.lastResult {
             result["stage"] = "draftVisible"; result["evidence"] = "exactComposerMatch"
-            result["nextAction"] = "inspectComposer"; result["observedAt"] = ISO8601DateFormatter().string(from: draftAt)
+            result["nextAction"] = "inspectComposer"; result["observedAt"] = InternetTimestamp.shared.string(from: draftAt)
         }
         return result
     }
@@ -5612,7 +5613,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let tail = frame.screen.utf8.suffix(12000).drop(while: { $0 & 0xc0 == 0x80 })
         return ["groupID": groupID.uuidString, "memberID": memberID.uuidString, "conversationID": latest.conversationID,
                 "title": latest.nickname ?? latest.title, "phase": groupDisplayPhase(after.session, observation: after).rawValue,
-                "observedAt": ISO8601DateFormatter().string(from: frame.observedAt), "screen": String(decoding: tail, as: UTF8.self),
+                "observedAt": InternetTimestamp.shared.string(from: frame.observedAt), "screen": String(decoding: tail, as: UTF8.self),
                 "truncated": tail.count < frame.screen.utf8.count]
     }
 
@@ -6261,6 +6262,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let data = try JSONEncoder().encode(state)
         try store.set(SessionGroupOrchestration.storeKey, String(decoding: data, as: UTF8.self))
         let previous = Dictionary((groupOrchestrationCache?.assignments ?? []).map { ($0.id,$0.status) }, uniquingKeysWith: { _,new in new })
+        if groupOrchestrationCache != state { groupDeliveryChanges.notify() }
         groupOrchestrationCache = state
         if let box = try? groupMailbox() {
             for item in state.assignments where previous[item.id] != item.status {
@@ -6826,12 +6828,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var lastMissingReportCheck = Date.distantPast
 
     private func scheduleGroupDelivery() {
-        guard groupDeliveryTask == nil else { return }
+        guard groupDeliveryTask == nil else { groupDeliveryChanges.notify(); return }
+        let observation = groupDeliveryChanges.observe()
         groupDeliveryTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 if await !self.deliverGroupReports() { self.groupDeliveryTask = nil; return }
-                try? await Task.sleep(for: .seconds(self.groupDeliveryInterval))
+                await observation.waitForChange(timeout: self.groupDeliveryInterval)
             }
         }
     }
@@ -7280,7 +7283,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func groupTaskJSON(_ assignment: SessionGroupAssignment?) -> Any {
         guard let assignment else { return NSNull() }
-        let formatter = ISO8601DateFormatter()
+        let formatter = InternetTimestamp.shared
         return ["id": assignment.id.uuidString, "status": assignment.status.rawValue, "task": assignment.task,
                 "sentAt": formatter.string(from: assignment.sentAt), "delivered": assignment.isDelivered,
                 "completedAt": assignment.completedAt.map(formatter.string(from:)) as Any? ?? NSNull(),
@@ -7441,6 +7444,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // An empty inventory on startup does not establish that the original
         // processes exited. Resume only after a successful discovery snapshot.
         guard groupClearDiscoveryReady, groupClearTask == nil, !remoteInputStopped else { return }
+        let observation = groupClearChanges.observe()
         groupClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             while !Task.isCancelled, let self, !self.remoteInputStopped {
@@ -7453,7 +7457,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         }
                     }
                 }
-                try? await Task.sleep(for: .seconds(self.groupClearInterval))
+                await observation.waitForChange(timeout: self.groupClearInterval)
             }
         }
     }
@@ -7827,7 +7831,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try await performGroupMCPAction(object, queuedID:nil)
     }
 
-    private func performGroupMCPAction(_ request: JSONObject, queuedID: UUID?) async throws -> JSONObject {
+    private func performGroupMCPAction(_ request: JSONObject, queuedID: UUID?, batchSessions: [SessionGroupLiveSession]? = nil) async throws -> JSONObject {
         let object = try await CodexGroupDelegation.request(request)
         guard let owner = object["owner"] as? String, UUID(uuidString: owner) != nil,
               let tool = object["tool"] as? String else { throw RemoteHTTPError(400, "MCP 연결 정보가 필요합니다.") }
@@ -8130,7 +8134,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     var value = item.json
                     value["deliveryPosition"] = offset + Int64(index) + 1
                     if item.lastResult == "not_started" {
-                        value["nextAttemptAt"] = ISO8601DateFormatter().string(from: item.nextAttemptAt)
+                        value["nextAttemptAt"] = InternetTimestamp.shared.string(from: item.nextAttemptAt)
                     }
                     return value
                 }
@@ -8187,7 +8191,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             "model": live.flatMap { modelSettings[$0.id]?.model } as Any? ?? NSNull(),
                             "reasoningEffort": live.flatMap { modelSettings[$0.id]?.reasoningEffort } as Any? ?? NSNull(),
                             "modelSettingsSource": live.flatMap { modelSettings[$0.id]?.source } as Any? ?? NSNull(),
-                            "modelSettingsRecordedAt": live.flatMap { modelSettings[$0.id]?.recordedAt }.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                            "modelSettingsRecordedAt": live.flatMap { modelSettings[$0.id]?.recordedAt }.map { InternetTimestamp.shared.string(from: $0) } as Any? ?? NSNull(),
                             "isCaller": member.id == callerMember.id, "sameAgent": member.agent == caller.session.agent,
                             "canAskQuestion": member.id != callerMember.id && Self.canAddressGroupMember(member, live: live) && UUID(uuidString: callerMember.conversationID) != nil && groupMemberIsCaller(callerMember, in: group, caller: caller, observed: observed),
                             "canReconnect": canReconnectGroupMember(member, group: group, caller: caller, callerMember: callerMember, observed: observed),
@@ -8264,7 +8268,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             "model": live.flatMap { modelSettings[$0.id]?.model } as Any? ?? NSNull(),
                             "reasoningEffort": live.flatMap { modelSettings[$0.id]?.reasoningEffort } as Any? ?? NSNull(),
                             "modelSettingsSource": live.flatMap { modelSettings[$0.id]?.source } as Any? ?? NSNull(),
-                            "modelSettingsRecordedAt": live.flatMap { modelSettings[$0.id]?.recordedAt }.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                            "modelSettingsRecordedAt": live.flatMap { modelSettings[$0.id]?.recordedAt }.map { InternetTimestamp.shared.string(from: $0) } as Any? ?? NSNull(),
                             "depth": entry.depth, "isLeader": group.isLeader(member.id), "isCaller": member.id == callerMember.id,
                             "parentMemberIDs": group.parentIDs(of: member.id).map(\.uuidString),
                             "parentMemberID": group.parentID(of: member.id)?.uuidString as Any? ?? NSNull(),
@@ -8371,6 +8375,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 guard let id = try GroupWaitRequest.uuid(item, "memberID"), seen.insert(id).inserted,
                       (item["task"] ?? object["task"]) is String else { throw RemoteHTTPError(400, "각 배정에는 고유한 구성원과 작업이 필요합니다.") }
             }
+            var batch: [SessionGroupLiveSession]?
             var results: [JSONObject] = []
             for item in items {
                 try Task.checkCancellation()
@@ -8381,7 +8386,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 params["workScope"] = item["workScope"]
                 params["allowScopeConflict"] = item["allowScopeConflict"]
                 params["requestID"] = item["requestID"]
-                do { results.append(try await mcpAction(params)) }
+                do {
+                    if batch == nil { batch = try await sessionGroupSessions() }
+                    results.append(try await performGroupMCPAction(params, queuedID: nil, batchSessions: batch))
+                }
                 catch {
                     var failure: JSONObject = ["workerMemberID": item["memberID"]!, "error": error.localizedDescription]
                     if let detail = (error as? RemoteHTTPError)?.diagnostics { failure["detail"] = detail }
@@ -8417,7 +8425,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let after = try GroupWaitRequest.uuid(object, "afterTaskID")
             if after != nil { _ = try await groupMailboxCaller(object, groupID: groupID, verified: true) }
-            let observed = try await sessionGroupSessions()
+            let observed: [SessionGroupLiveSession]
+            if let batchSessions { observed = batchSessions } else { observed = try await sessionGroupSessions() }
             let (group, caller, callerMember, target) = try await directedGroupMembers(object, groupID: groupID, memberID: memberID, observed: observed)
             let replacementID = replacing ? try GroupWaitRequest.uuid(object, "taskID") : nil
             let allowConflict = try GroupWaitRequest.flag(object, "allowScopeConflict")
@@ -15400,7 +15409,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if codexDiagnostics.status(requestID:request) != nil {return try diagnosticJobObject(codexDiagnostics.cancel(requestID:request))}
             guard var preparation=diagnosticPreparations[request] else{throw RemoteHTTPError(404,"진단 요청을 찾을 수 없습니다.")}
             if preparation.phase=="running" {
-                preparation.phase="cancelled";preparation.message="진단 자료 수집을 취소했습니다.";preparation.updatedAt=ISO8601DateFormatter().string(from:Date());diagnosticPreparations[request]=preparation
+                preparation.phase="cancelled";preparation.message="진단 자료 수집을 취소했습니다.";preparation.updatedAt=InternetTimestamp.shared.string(from:Date());diagnosticPreparations[request]=preparation
                 if diagnosticCollectingRequest==request {diagnosticPreparationTask?.cancel()}
             }
             return try diagnosticJobObject(preparation)
@@ -15416,7 +15425,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         guard !codexDiagnostics.busy,diagnosticCollectingRequest==nil else{throw RemoteHTTPError(409,"이 Mac의 다른 진단이 끝난 뒤 시작해주세요.")}
         guard diagnosticRequestIntents.count<256 else{throw RemoteHTTPError(429,"진단 요청 한도에 도달했습니다. 앱을 다시 시작해주세요.")}
-        let stamp=ISO8601DateFormatter().string(from:Date())
+        let stamp=InternetTimestamp.shared.string(from:Date())
         let preparation=CodexDiagnosticJob(id:request,phase:"running",startedAt:stamp,updatedAt:stamp,message:"이 Mac의 진단 자료를 수집 중입니다.",result:nil)
         diagnosticRequestIntents[request]=intent;diagnosticPreparations[request]=preparation;latestDiagnosticRequestID=request;diagnosticCollectingRequest=request
         // Reservation is immediately observable. Losing the HTTP reply cannot
@@ -15443,7 +15452,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 _ = try self.codexDiagnostics.start(requestID:request,home:home,executable:executable,snapshot:data,question:RemoteDiagnostics.text(question,limit:2000))
             } catch {
                 guard var failed=self.diagnosticPreparations[request],failed.phase=="running" else{return}
-                failed.phase=Task.isCancelled ? "cancelled":"failed";failed.updatedAt=ISO8601DateFormatter().string(from:Date());failed.message=Task.isCancelled ? "진단 준비를 취소했습니다.":"진단 준비를 완료하지 못했습니다. 상태와 로그인 홈을 새로 확인해주세요.";self.diagnosticPreparations[request]=failed
+                failed.phase=Task.isCancelled ? "cancelled":"failed";failed.updatedAt=InternetTimestamp.shared.string(from:Date());failed.message=Task.isCancelled ? "진단 준비를 취소했습니다.":"진단 준비를 완료하지 못했습니다. 상태와 로그인 홈을 새로 확인해주세요.";self.diagnosticPreparations[request]=failed
             }
         }
         return try diagnosticJobObject(preparation)
@@ -17416,18 +17425,30 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
+    private static let footerPercentages = [
+        ("contextUsedPercent", try! NSRegularExpression(pattern: #"(?i)\b(?:ctx|context used)\s*[:=]?\s*(\d{1,3})%"#)),
+        ("contextRemainingPercent", try! NSRegularExpression(pattern: #"(?i)\b(\d{1,3})%\s+context left"#)),
+        ("fiveHourUsedPercent", try! NSRegularExpression(pattern: #"(?i)\b5h\s*[:=]?\s*(\d{1,3})%"#)),
+    ]
+    private static let selectedOption = try! NSRegularExpression(pattern: #"^[›❯»>]\s*1\.\s+"#)
+    private static let deletionDescription = try! NSRegularExpression(pattern: #"(?i)^description:\s*(?:delete|remove)(?:\s|$)"#)
+    private static let diffCounts = try! NSRegularExpression(pattern: #"^\d+\s+[+-]| \(\+\d+ -\d+\)$"#)
+    private static let trailingCounts = try! NSRegularExpression(pattern: #" \(\+[0-9]+ -[0-9]+\)$"#)
+    private static let numberedPath = try! NSRegularExpression(pattern: #"^\d+\s"#)
+    private static let selectedOptionLine = try! NSRegularExpression(pattern: #"(?m)^\s*[›❯»>]\s*1\.\s+"#)
+
     private static func classifyScreenApproval(_ prompt:ApprovalPrompt,agent:AgentKind,cwd:String)->SystemCommandRisk? {
         if agent == .claude, let path = prompt.fileEditDestination {
             return SystemCommandRisk.fileWriteRisk(path, cwd: cwd)
         }
         if isCodexFileEdit(prompt, agent: agent) {
             let rows = prompt.dialog.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-            let body = rows.prefix { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) == nil }
+            let body = rows.prefix { selectedOption.screenRange(in: $0) == nil }
             var risks = [FileDeletionCommand.patchRisk(body.joined(separator: "\n"), cwd: cwd)].compactMap { $0 }
             let deletion = body.indices.contains { i in
                 guard body[i].hasPrefix("Description:") else { return false }
                 let description = body[i...].prefix { !$0.isEmpty && !$0.hasPrefix("Destination:") }.joined()
-                return description.range(of: #"(?i)^description:\s*(?:delete|remove)(?:\s|$)"#, options: .regularExpression) != nil
+                return deletionDescription.screenRange(in: description) != nil
             }
             let deletionHeaders = ["Deleted ", "Delete File: ", "*** Delete File: "]
             let headers = deletionHeaders + ["Destination: ", "*** Add File: ", "*** Update File: ", "*** Move to: "]
@@ -17443,12 +17464,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     for rest in body.dropFirst(i + 1) {
                         guard !rest.isEmpty, !headers.contains(where: rest.hasPrefix), !rest.hasPrefix("Description:"),
                               !rest.hasPrefix("*** "), !rest.hasPrefix("@@"), !rest.hasPrefix("+"), !rest.hasPrefix("-"),
-                              rest.range(of: #"^\d+\s+[+-]| \(\+\d+ -\d+\)$"#, options: .regularExpression) == nil else { break }
+                              diffCounts.screenRange(in: rest) == nil else { break }
                         path += rest
                     }
                     if deletion || deletionHeaders.contains(header) { removals.insert(path) }
                     else { writes.insert(path) }
-                } else if let counts = row.range(of: #" \(\+[0-9]+ -[0-9]+\)$"#, options: .regularExpression) {
+                } else if let counts = trailingCounts.screenRange(in: row) {
                     // A diff summary starts a new paragraph. The path can wrap before the counts.
                     let last = String(row[..<counts.lowerBound])
                     let path = body[paragraphStart..<i].joined() + last
@@ -17457,7 +17478,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         if deletion { removals.insert(last) } else { writes.insert(last) }
                     }
                     guard !path.isEmpty, !path.hasPrefix("+"), !path.hasPrefix("-"), !path.hasPrefix("@@"),
-                          path.range(of: #"^\d+\s"#, options: .regularExpression) == nil else { continue }
+                          numberedPath.screenRange(in: path) == nil else { continue }
                     if deletion { removals.insert(path) } else { writes.insert(path) }
                 }
             }
@@ -17487,7 +17508,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             switch body {
             case .incomplete, .command: return body.risk(cwd: cwd)
             case .other:
-                if let option = prompt.dialog.range(of: #"(?m)^\s*[›❯»>]\s*1\.\s+"#, options: .regularExpression) {
+                if let option = selectedOptionLine.screenRange(in: prompt.dialog) {
                     return SystemCommandRisk.detect(String(prompt.dialog[..<option.lowerBound]), cwd: cwd)
                 }
             }

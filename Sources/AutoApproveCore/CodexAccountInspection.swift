@@ -26,7 +26,7 @@ public struct CodexAccountInspection:Sendable {
     /// Private local IPC/CLI output, never part of the public LAN inventory.
     public var json:JSONObject {
         var result:JSONObject=["home":home,"comparison":comparison.rawValue,"connectedSessions":connectedSessions,
-            "observedAt":ISO8601DateFormatter().string(from:observedAt),"detail":detail,"identity":NSNull()]
+            "observedAt":InternetTimestamp.shared.string(from:observedAt),"detail":detail,"identity":NSNull()]
         if let identity {
             var value:JSONObject=["provider":identity.provider,"authenticated":identity.authenticated]
             if let email=identity.email {value["email"]=email};if let plan=identity.plan {value["plan"]=plan}

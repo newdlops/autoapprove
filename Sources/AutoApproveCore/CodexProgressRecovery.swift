@@ -53,6 +53,10 @@ public struct CodexProgressTracker:Sendable {
 }
 
 public enum CodexProgressScreen {
+    private static let elapsedTime = try! NSRegularExpression(pattern: #"\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|m|mins?|h|hrs?)\b"#)
+    private static let busyHint = try! NSRegularExpression(pattern: #"\([^\n]*(?:esc to interrupt|tab to queue)[^\n]*\)"#, options: .caseInsensitive)
+    private static let placeholder = try! NSRegularExpression(pattern: #"^(?:Ask Codex to do anything|Ask anything|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Implement \{feature\}|Use /skills to list available skills)$"#)
+
     /// The empty composer must be visible even while Working is displayed.
     public static func workingFingerprint(_ raw:String)->String? {
         let tail=ActivityDetector.nonemptyTail(raw).map {String($0.prefix(2048))}.joined(separator:"\n")
@@ -62,8 +66,8 @@ public enum CodexProgressScreen {
             var text=String(line.prefix(2048))
             text=String(text.unicodeScalars.drop(while:{(0x2800...0x28ff).contains($0.value)||CharacterSet.whitespaces.contains($0)}))
             if text.localizedCaseInsensitiveContains("esc to interrupt") || text.localizedCaseInsensitiveContains("tab to queue") {
-                text=text.replacingOccurrences(of:#"\([^\n]*(?:esc to interrupt|tab to queue)[^\n]*\)"#,with:"(busy)",options:[.regularExpression,.caseInsensitive])
-                text=text.replacingOccurrences(of:#"\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|m|mins?|h|hrs?)\b"#,with:"time",options:.regularExpression)
+                text=busyHint.replacingMatches(in: text, with: "(busy)")
+                text=elapsedTime.replacingMatches(in: text, with: "time")
             }
             return text
         }
@@ -73,7 +77,7 @@ public enum CodexProgressScreen {
         let rows=ActivityDetector.nonemptyTail(raw)
         guard let line=rows.last(where:{$0.hasPrefix("›")||$0.hasPrefix("»")}) else {return false}
         let text=String(line.dropFirst()).trimmingCharacters(in:.whitespaces)
-        return text.isEmpty || text.range(of:#"^(?:Ask Codex to do anything|Ask anything|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Implement \{feature\}|Use /skills to list available skills)$"#,options:.regularExpression) != nil
+        return text.isEmpty || placeholder.matchesScreenText(text)
     }
     public static func ready(_ raw:String)->Bool {
         ActivityDetector.detect(raw,agent:.codex).phase == .idle && emptyComposer(raw) && !RemoteMessageReadiness.hasMenu(raw,agent:.codex)

@@ -41,10 +41,10 @@ package struct GroupBackgroundJob: Codable {
 
     var json: JSONObject {
         var row: JSONObject = ["jobID":id, "memberID":member.uuidString, "providerJobID":process, "command":command,
-            "status":status, "canStop":status == "running", "firstObservedAt":ISO8601DateFormatter().string(from:firstSeen),
+            "status":status, "canStop":status == "running", "firstObservedAt":InternetTimestamp.shared.string(from:firstSeen),
             "observedSeconds":max(0,Int((finishedAt ?? Date()).timeIntervalSince(firstSeen)))]
         if let startedAt {
-            row["startedAt"] = ISO8601DateFormatter().string(from:startedAt)
+            row["startedAt"] = InternetTimestamp.shared.string(from:startedAt)
             row["elapsedSeconds"] = max(0,Int((finishedAt ?? Date()).timeIntervalSince(startedAt)))
         }
         row["exitCode"] = exitCode

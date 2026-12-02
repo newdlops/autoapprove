@@ -6,7 +6,7 @@ extension ApprovalTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-audit-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let paths = AppPaths(directory: directory); try paths.prepare()
-        let session = AgentSession(id: "fixture", agent: .codex, pid: 42, started: "fixture", tty: "/dev/ttys-test", cwd: "/tmp/한글 프로젝트", terminal: .terminal)
+        let session = AgentSession(id: "fixture", agent: .codex, pid: 932147, started: "fixture", tty: "/dev/ttys-test", cwd: "/tmp/한글 프로젝트", terminal: .terminal)
         let through = Date()
         do {
             let store = try AuditStore(path: paths.database)
@@ -27,6 +27,12 @@ extension ApprovalTests {
         try expectEqual(first.events.count, 100)
         try expectEqual(first.events[0].outcome, "승인 입력 전달", "Acknowledgement updates the same persisted attempt")
         try expectEqual(Set(first.events.map(\.id)).intersection(Set(second.events.map(\.id))).count, 0)
+        let pidPage = try reopened.history(search: "932147", through: through, offset: 2003)
+        try expectEqual(pidPage.total, 2005)
+        try expectEqual(pidPage.events.map(\.summary), ["명령 2003", "명령 2004"])
+        let beyond = try reopened.history(search: "932147", through: through, offset: 2005)
+        try expectEqual(beyond.total, 2005)
+        try expect(beyond.events.isEmpty)
         try expectEqual(try reopened.history(search: "한글 프로젝트", through: through).total, 2005)
         try expectEqual(try reopened.history(search: "100%_literal", through: through).total, 2005)
         try expectEqual(try reopened.history(search: "100%wildcard", through: through).total, 0)

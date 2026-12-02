@@ -92,6 +92,7 @@ package final class AutomationIPC: @unchecked Sendable {
         init(budget: TimeInterval) { super.init(budget); finished.enter() }
     }
     package static let shared = AutomationIPC(healthProbe: { try HostAutomationPermission.countWindows($0) })
+    private let changes = RemoteTerminalChangeSignal()
     private let workers = IPCWorkers()
     private let threadKey = UUID().uuidString
     private let lock = NSLock()
@@ -132,6 +133,7 @@ package final class AutomationIPC: @unchecked Sendable {
     private func expire(_ host:String, _ flight: Flight, _ reason: Failure) {
         guard active[host] === flight, flight.failed == nil else { return }
         flight.failed = reason
+        changes.notify()
         if reason == .timeout { deferRecovery(host, readOnly:flight.readOnly) }
         permissions.removeValue(forKey:host)
         if reason == .timeout { metrics.timeouts += 1; record(\.timeouts, host:host, purpose:flight.purpose) } else { metrics.cancelled += 1 }
@@ -197,6 +199,7 @@ package final class AutomationIPC: @unchecked Sendable {
                     probes.removeValue(forKey:host)
                 }
                 flight.finished.leave()
+                changes.notify()
             }
         }
         return flight
@@ -298,6 +301,7 @@ package final class AutomationIPC: @unchecked Sendable {
         lock.withLock {
             waiters[host]?.removeAll { $0 == admission.ticket }
             if waiters[host]?.isEmpty == true { waiters.removeValue(forKey:host) }
+            changes.notify()
         }
     }
 
@@ -305,13 +309,20 @@ package final class AutomationIPC: @unchecked Sendable {
                             body:@escaping () throws -> T) throws -> ResultFlight<T> {
         var admission = Admission(until:now + admissionWait)
         defer { release(admission,host:host) }
+        let wake = DispatchSemaphore(value: 0)
+        let registration = admissionWait > 0 ? changes.add { wake.signal() } : nil
+        defer { if let registration { changes.remove(registration) } }
         while true {
             try Task.checkCancellation()
             switch try attempt(host,readOnly:readOnly,budget:budget,admission:&admission,purpose:readOnly ? .validation : .input,body:body) {
             case .granted(let flight): return flight
             case .probe(let flight):
                 do { _ = try wait(flight,host:host) } catch { lock.withLock { reject(host,purpose:.input) }; throw Failure.open }
-            case .waiting: Thread.sleep(forTimeInterval:0.02)
+            case .waiting:
+                let remaining = max(0, admission.until - now)
+                // A synchronous caller inside a Swift task has no cancellation handler.
+                let interval = withUnsafeCurrentTask { $0 == nil ? remaining : min(remaining, 0.02) }
+                _ = wake.wait(timeout: .now() + interval)
             }
         }
     }
@@ -322,6 +333,7 @@ package final class AutomationIPC: @unchecked Sendable {
         let deadline = now + budget
         var admission = Admission(until:now + (readOnly ? min(budget,admissionWait) : admissionWait))
         defer { release(admission,host:host) }
+        let observation = changes.observe()
         while true {
             try Task.checkCancellation()
             switch try attempt(host,readOnly:readOnly,budget:readOnly ? deadline-now : budget,admission:&admission,purpose:purpose,body:body) {
@@ -330,7 +342,7 @@ package final class AutomationIPC: @unchecked Sendable {
                 do { try await waitAsync(flight,host:host) }
                 catch is CancellationError { throw CancellationError() }
                 catch { lock.withLock { reject(host,purpose:.input) }; throw Failure.open }
-            case .waiting: try await Task.sleep(for:.milliseconds(20))
+            case .waiting: await observation.waitForChange(timeout: max(0, admission.until - now))
             }
         }
     }
@@ -351,6 +363,7 @@ package final class AutomationIPC: @unchecked Sendable {
     }
 
     private func waitAsync<T>(_ flight:ResultFlight<T>,host:String) async throws -> T {
+        let observation = changes.observe()
         do {
             while true {
                 try Task.checkCancellation()
@@ -359,13 +372,15 @@ package final class AutomationIPC: @unchecked Sendable {
                     if let failure = flight.failed { return .failure(failure) }
                     return flight.result
                 }) { return try result.get() }
-                try await Task.sleep(for:.milliseconds(8))
+                await observation.waitForChange(timeout: max(0, flight.deadline - now))
             }
         } catch is CancellationError {
             lock.withLock { expire(host,flight,.invalidated) }
             throw CancellationError()
         }
     }
+
+    fileprivate func observeChanges() -> RemoteTerminalObservation { changes.observe() }
 
     package func cooldownRemaining(_ host: String) -> TimeInterval {
         lock.withLock { max(0, (reopen[host]?.retryAt ?? 0) - now) }
@@ -421,6 +436,7 @@ package final class AutomationIPC: @unchecked Sendable {
         lock.withLock {
             permissions.removeValue(forKey:host)
             waiters.removeValue(forKey:host)
+            changes.notify()
             if let flight = active[host] { expire(host,flight,.invalidated) }
         }
     }
@@ -475,6 +491,7 @@ enum HostAutomationPermission {
     static func check(_ host:ScreenHost) async throws -> Bool {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:host.bundleID).first else { return false }
         let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let observation = AutomationIPC.shared.observeChanges()
         repeat {
             try Task.checkCancellation()
             do {
@@ -484,7 +501,7 @@ enum HostAutomationPermission {
                     throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))
                 }
             } catch AutomationIPC.Failure.busy {}
-            try await Task.sleep(for:.milliseconds(20))
+            await observation.waitForChange(timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw AutomationIPC.Failure.timeout
     }

@@ -102,7 +102,7 @@ public struct CodexDiagnosticServices: Sendable {
         guard var job = jobs[id], job.phase == "running" else { return }
         job.phase = phase; job.updatedAt = Self.timestamp(); job.message = message; job.result = result; jobs[id] = job
     }
-    private static func timestamp() -> String { ISO8601DateFormatter().string(from:Date()) }
+    private static func timestamp() -> String { InternetTimestamp.shared.string(from:Date()) }
     private static func decodeResult(_ bytes:Data) throws -> CodexDiagnosticResult {
         guard bytes.count <= 131_072, let object = try? JSONSerialization.jsonObject(with:bytes) as? [String:Any],
               Set(object.keys) == Set(["summary","findings","limitations"]),

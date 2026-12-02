@@ -182,9 +182,40 @@ public enum AutoApproveMCPServer {
         default: return ["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found"]]
         }
     }
+    private static let queryTools = Set(Self.tools.compactMap { tool -> String? in
+            guard (tool["annotations"] as? JSONObject)?["readOnlyHint"] as? Bool == true else { return nil }
+            return tool["name"] as? String
+        }).union(["get_group_status"])
+    private static let groupTools: Set<String> = ["wait_group_dependencies", "update_group_wait", "complete_group_task", "get_session_groups", "get_group_status", "get_group_topology", "set_group_relationship", "manage_group_subgroup", "assign_group_task", "assign_group_tasks", "list_group_background_jobs","stop_group_background_job","watch_group_events","explain_group_delivery","get_group_member_goal","manage_group_member_goal","manage_group_task","retry_group_submission","replace_group_task","clear_group_composer","interrupt_group_task", "manage_group_inbox", "cancel_group_messages", "set_group_message_priority", "answer_group_question", "reconnect_group_member", "send_group_message", "ask_group_question", "reply_group_question", "get_group_messages", "get_group_member_terminal", "ack_group_messages", "clear_session_group", "clear_group_member", "set_group_member_title", "set_group_member_tab_color", "get_group_clear_status"]
+
+    private final class ParentContext {
+        private let lock = NSLock()
+        private var cached: (parent: pid_t, agent: ProcessRecord, environment: [String: String])?
+
+        func resolve(environment: [String: String]) -> (agent: ProcessRecord?, home: String?) {
+            let parent = getppid()
+            if let previous = lock.withLock({ cached }), previous.parent == parent,
+               previous.agent.pid == parent, let current = try? ProcessDiscovery.read(pid: parent).first,
+               current.started == previous.agent.started, current.executable == previous.agent.executable,
+               current.tty == previous.agent.tty, getppid() == parent {
+                return (current, CodexGroupIdentity.home(environment: previous.environment))
+            }
+            let agent = try? ProcessDiscovery.enclosingAgent(of: parent)
+            guard getppid() == parent else {
+                lock.withLock { cached = nil }
+                return (nil, CodexGroupIdentity.home(environment: environment))
+            }
+            let source = environment["CODEX_HOME"] != nil ? environment : (agent.flatMap(ProcessEnvironment.read) ?? environment)
+            let homeEnvironment = source["CODEX_HOME"].map { ["CODEX_HOME": $0] } ?? [:]
+            lock.withLock { cached = agent.map { (parent, $0, homeEnvironment) } }
+            return (agent, CodexGroupIdentity.home(environment: homeEnvironment))
+        }
+    }
+
     public static func run(paths: AppPaths, profile: MCPToolProfile = .all) {
         MCPProcessEnvironment.configure()
         let owner = UUID().uuidString
+        let parentContext = ParentContext()
         defer { _ = try? SocketClient.request(path: paths.socket, message: ["method": "mcp", "params": ["tool": "disconnect", "owner": owner]], timeout: 2) }
         // Keep protocol health/list requests responsive while a bridge tool is
         // waiting. Mutations retain arrival order and a bounded queue; no effects
@@ -192,10 +223,6 @@ public enum AutoApproveMCPServer {
         let tools = DispatchQueue(label: "autoapprove.mcp.tools")
         let queries = OperationQueue()
         queries.name = "autoapprove.mcp.queries"; queries.maxConcurrentOperationCount = 4
-        let queryTools = Set(Self.tools.compactMap { tool -> String? in
-            guard (tool["annotations"] as? JSONObject)?["readOnlyHint"] as? Bool == true else { return nil }
-            return tool["name"] as? String
-        }).union(["get_group_status"])
         let slots = DispatchSemaphore(value: 16), output = NSLock()
         func reply(_ value: JSONObject) { output.lock(); defer { output.unlock() }; write(value) }
         defer { tools.sync {}; queries.waitUntilAllOperationsAreFinished() }
@@ -221,7 +248,7 @@ public enum AutoApproveMCPServer {
             let handle = {
             if let value = response(message, profile: profile, call: { tool, arguments in
                 var params = arguments; params["tool"] = tool; params["owner"] = owner
-                let groupTool = ["wait_group_dependencies", "update_group_wait", "complete_group_task", "get_session_groups", "get_group_status", "get_group_topology", "set_group_relationship", "manage_group_subgroup", "assign_group_task", "assign_group_tasks", "list_group_background_jobs","stop_group_background_job","watch_group_events","explain_group_delivery","get_group_member_goal","manage_group_member_goal","manage_group_task","retry_group_submission","replace_group_task","clear_group_composer","interrupt_group_task", "manage_group_inbox", "cancel_group_messages", "set_group_message_priority", "answer_group_question", "reconnect_group_member", "send_group_message", "ask_group_question", "reply_group_question", "get_group_messages", "get_group_member_terminal", "ack_group_messages", "clear_session_group", "clear_group_member", "set_group_member_title", "set_group_member_tab_color", "get_group_clear_status"].contains(tool)
+                let groupTool = Self.groupTools.contains(tool)
                 params.removeValue(forKey: "codexCallerRuntimeID")
                 if groupTool {
                     params.removeValue(forKey: "sessionID"); params.removeValue(forKey: "agentKind")
@@ -232,9 +259,7 @@ public enum AutoApproveMCPServer {
                 }
                 if tool == "ask_user" || tool == "start_screen_share" || groupTool {
                     let environment = ProcessInfo.processInfo.environment
-                    let parent = getppid()
-                    let enclosing = try? ProcessDiscovery.enclosingAgent(of: parent)
-                    let agent = getppid() == parent ? enclosing : nil
+                    let (agent, home) = parentContext.resolve(environment: environment)
                     let callID = groupTool && agent?.agent != .agy && agent?.agent != .claude ? try CodexGroupIdentity.conversationID(in: message) : nil
                     let isSubagent = groupTool && agent?.agent != .agy && agent?.agent != .claude && CodexGroupIdentity.isSubagentCall(message)
                     let codexID = callID ?? (groupTool && agent?.agent != .agy && agent?.agent != .claude ?
@@ -245,9 +270,7 @@ public enum AutoApproveMCPServer {
                         }
                         params["agentKind"] = AgentKind.codex.rawValue
                         params["conversationID"] = id
-                        let homeEnvironment = environment["CODEX_HOME"] != nil ? environment :
-                            (agent.flatMap(ProcessEnvironment.read) ?? environment)
-                        params["codexCallerHome"] = CodexGroupIdentity.home(environment: homeEnvironment)
+                        params["codexCallerHome"] = home
                         if isSubagent {
                             let context = try CodexGroupIdentity.subagentParents(in: message)
                             params["codexCallerSessionID"] = context.session?.uuidString.lowercased()

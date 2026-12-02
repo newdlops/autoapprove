@@ -3,15 +3,37 @@ import CSQLite
 
 public final class AuditStore {
     private var db: OpaquePointer?
+    private let connectionLock = NSRecursiveLock()
+    private var statements: [String: OpaquePointer] = [:]
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
     public init(path: String, readOnly: Bool = false) throws {
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         guard sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.") }
-        sqlite3_busy_timeout(db, 250)
+        sqlite3_busy_timeout(db, readOnly ? 1000 : 250)
         if !readOnly {
             try execute("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, date REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_date ON events(date DESC, id DESC); CREATE TABLE IF NOT EXISTS claude_hooks (id TEXT PRIMARY KEY, logical_id TEXT, expires REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS claude_hooks_logical ON claude_hooks(logical_id);")
         }
     }
-    deinit { sqlite3_close(db) }
+    deinit {
+        for statement in statements.values { sqlite3_finalize(statement) }
+        sqlite3_close(db)
+    }
+
+    // The caller holds connectionLock until the row has been copied or the write completes.
+    private func prepared(_ sql: String) -> OpaquePointer? {
+        if let statement = statements[sql] { return statement }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
+        statements[sql] = statement
+        return statement
+    }
+
+    private func release(_ statement: OpaquePointer) {
+        sqlite3_reset(statement)
+        sqlite3_clear_bindings(statement)
+    }
     private func execute(_ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw AppError.message("설정 또는 승인 기록 저장에 실패했습니다.") }
     }
@@ -25,21 +47,22 @@ public final class AuditStore {
         return Data(bytes: text, count: count)
     }
     public func value(_ key: String) -> String? {
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, "SELECT value FROM settings WHERE key = ?", -1, &statement, nil) == SQLITE_OK else { return nil }
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard let statement = prepared("SELECT value FROM settings WHERE key = ?") else { return nil }
+        defer { release(statement) }
         bind(key, to: statement, at: 1)
         guard sqlite3_step(statement) == SQLITE_ROW, let value = sqlite3_column_text(statement, 0) else { return nil }
         return String(cString: value)
     }
     public func set(_ key: String, _ value: String) throws {
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO settings VALUES (?, ?)", -1, &statement, nil) == SQLITE_OK else { throw AppError.message("설정을 저장하지 못했습니다.") }
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard let statement = prepared("INSERT OR REPLACE INTO settings VALUES (?, ?)") else { throw AppError.message("설정을 저장하지 못했습니다.") }
+        defer { release(statement) }
         bind(key, to: statement, at: 1); bind(value, to: statement, at: 2)
         guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("설정을 저장하지 못했습니다.") }
     }
     func discardSetting(_ key: String, matching value: String) throws {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         guard sqlite3_prepare_v2(db, "DELETE FROM settings WHERE key=? AND value=?", -1, &statement, nil) == SQLITE_OK else { throw AppError.message("이전 보호 상태를 정리하지 못했습니다.") }
@@ -48,6 +71,7 @@ public final class AuditStore {
         guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("이전 보호 상태를 정리하지 못했습니다.") }
     }
     public func setValues(_ values: [String: String]) throws {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         try execute("BEGIN IMMEDIATE")
         do {
             for (key, value) in values { try set(key, value) }
@@ -167,6 +191,7 @@ public final class AuditStore {
     /// Save the audit row and its active screen identity together. Identical
     /// commands can recur after a confirmed return to work or an idle composer.
     func recordScreenGuard(_ event: AuditEvent, sessionID: String, identity: String) throws -> Bool {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         try execute("BEGIN IMMEDIATE")
         var committed = false
         defer { if !committed { try? execute("ROLLBACK") } }
@@ -185,6 +210,7 @@ public final class AuditStore {
     }
     /// The one-time deletion decision and the receipt for its terminal input survive a restart together.
     func saveGroupDeletionReply(key: String, receipt: String, audit: AuditEvent) throws -> Bool {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         try execute("BEGIN IMMEDIATE")
         var committed = false
         defer { if !committed { try? execute("ROLLBACK") } }
@@ -195,37 +221,37 @@ public final class AuditStore {
         return inserted
     }
     @discardableResult func writeEvent(_ event: AuditEvent, insertOnly: Bool) throws -> Bool {
-        let data = try JSONEncoder().encode(event)
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        let data = try encoder.encode(event)
         let conflict = insertOnly ? "DO NOTHING" : "DO UPDATE SET json=excluded.json"
-        guard sqlite3_prepare_v2(db, "INSERT INTO events VALUES (?, ?, ?) ON CONFLICT(id) " + conflict, -1, &statement, nil) == SQLITE_OK else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
+        guard let statement = prepared("INSERT INTO events VALUES (?, ?, ?) ON CONFLICT(id) " + conflict) else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
+        defer { release(statement) }
         bind(event.id, to: statement, at: 1); sqlite3_bind_double(statement, 2, event.date.timeIntervalSince1970)
         bind(String(decoding: data, as: UTF8.self), to: statement, at: 3)
         guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.message("승인 내역을 저장하지 못했습니다.") }
         return sqlite3_changes(db) > 0
     }
     func claudeHook(id: String? = nil, logicalID: String? = nil) throws -> ClaudeHookReceipt? {
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
+        connectionLock.lock(); defer { connectionLock.unlock() }
         let column = id != nil ? "id" : "logical_id"
-        guard sqlite3_prepare_v2(db, "SELECT json FROM claude_hooks WHERE \(column) = ? ORDER BY expires DESC LIMIT 1", -1, &statement, nil) == SQLITE_OK else {
+        guard let statement = prepared("SELECT json FROM claude_hooks WHERE \(column) = ? ORDER BY expires DESC LIMIT 1") else {
             throw AppError.message("Claude 응답 기록을 읽지 못했습니다.")
         }
+        defer { release(statement) }
         bind(id ?? logicalID ?? "", to: statement, at: 1)
         let status = sqlite3_step(statement)
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW, let value = sqlite3_column_text(statement, 0) else { throw AppError.message("Claude 응답 기록을 읽지 못했습니다.") }
-        return try JSONDecoder().decode(ClaudeHookReceipt.self, from: Data(String(cString: value).utf8))
+        return try decoder.decode(ClaudeHookReceipt.self, from: Data(String(cString: value).utf8))
     }
     /// The decision and its audit commit together before either is exposed to the helper.
     func saveClaudeHook(_ receipt: ClaudeHookReceipt) throws {
-        let json = String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self)
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        let json = String(decoding: try encoder.encode(receipt), as: UTF8.self)
         try execute("BEGIN IMMEDIATE")
         do {
-            var statement: OpaquePointer?
-            defer { sqlite3_finalize(statement) }
-            guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO claude_hooks VALUES (?, ?, ?, ?)", -1, &statement, nil) == SQLITE_OK else { throw AppError.message("Claude 응답을 저장하지 못했습니다.") }
+            guard let statement = prepared("INSERT OR REPLACE INTO claude_hooks VALUES (?, ?, ?, ?)") else { throw AppError.message("Claude 응답을 저장하지 못했습니다.") }
+            defer { release(statement) }
             bind(receipt.id, to: statement, at: 1)
             if let logicalID = receipt.logicalID { bind(logicalID, to: statement, at: 2) } else { sqlite3_bind_null(statement, 2) }
             sqlite3_bind_double(statement, 3, receipt.expiresAt.timeIntervalSince1970)
@@ -237,11 +263,11 @@ public final class AuditStore {
         } catch { try? execute("ROLLBACK"); throw error }
     }
     public func recent(limit: Int = 200) -> [AuditEvent] {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         guard sqlite3_prepare_v2(db, "SELECT json FROM events ORDER BY date DESC LIMIT ?", -1, &statement, nil) == SQLITE_OK else { return [] }
         sqlite3_bind_int(statement, 1, Int32(limit))
-        let decoder = JSONDecoder()
         var events: [AuditEvent] = []
         while sqlite3_step(statement) == SQLITE_ROW {
             if let data = eventData(from: statement), let event = try? decoder.decode(AuditEvent.self, from: data) { events.append(event) }
@@ -250,11 +276,12 @@ public final class AuditStore {
     }
 
     public func history(search: String = "", result: AuditResult? = nil, through: Date = Date(), offset: Int = 0, limit: Int = 100) throws -> AuditPage {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         var conditions = ["date <= ?"]
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty {
             let fields = ["summary", "request", "answer", "outcome", "source", "tool", "sessionID", "context.cwd", "context.agent", "context.tty", "context.pid"]
-            conditions.append("(" + fields.map { "COALESCE(json_extract(json, '$.\($0)'), '') LIKE ? ESCAPE '\\'" }.joined(separator: " OR ") + ")")
+            conditions.append("(" + fields.map { "COALESCE(json_extract(json, '$.\($0)'), '') LIKE ?2 ESCAPE '\\'" }.joined(separator: " OR ") + ")")
         }
         if let result {
             let outcome = "json_extract(json, '$.outcome')"
@@ -271,16 +298,41 @@ public final class AuditStore {
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw AppError.message("저장된 승인 내역을 읽지 못했습니다.") }
             sqlite3_bind_double(statement, 1, through.timeIntervalSince1970)
-            if !query.isEmpty { for index in 2...11 { bind("%\(escaped)%", to: statement, at: Int32(index)) } }
+            if !query.isEmpty { bind("%\(escaped)%", to: statement, at: 2) }
             return statement
+        }
+        let pageLimit = max(1, min(limit, 200))
+        let pageOffset = max(0, offset)
+        if !query.isEmpty {
+            // Evaluate the JSON predicate once. Materialize keys only, then load the page's payloads.
+            let sql = """
+                WITH matches AS MATERIALIZED (SELECT rowid AS rid, date, id FROM events WHERE \(predicate)),
+                page AS (SELECT * FROM matches ORDER BY date DESC, id DESC LIMIT \(pageLimit) OFFSET \(pageOffset))
+                SELECT events.json, totals.n FROM (SELECT COUNT(*) AS n FROM matches) AS totals
+                LEFT JOIN page ON 1 LEFT JOIN events ON events.rowid = page.rid
+                ORDER BY page.date DESC, page.id DESC
+                """
+            let statement = try prepare(sql)
+            defer { sqlite3_finalize(statement) }
+            var events: [AuditEvent] = [], total = 0
+            var status = sqlite3_step(statement)
+            while status == SQLITE_ROW {
+                total = Int(sqlite3_column_int64(statement, 1))
+                if sqlite3_column_type(statement, 0) != SQLITE_NULL {
+                    guard let data = eventData(from: statement) else { throw AppError.message("승인 내역에 읽을 수 없는 데이터가 있습니다.") }
+                    events.append(try decoder.decode(AuditEvent.self, from: data))
+                }
+                status = sqlite3_step(statement)
+            }
+            guard status == SQLITE_DONE else { throw AppError.message("저장된 승인 내역을 읽지 못했습니다.") }
+            return AuditPage(events: events, total: total)
         }
         let count = try prepare("SELECT COUNT(*) FROM events WHERE \(predicate)")
         defer { sqlite3_finalize(count) }
         guard sqlite3_step(count) == SQLITE_ROW else { throw AppError.message("저장된 승인 내역을 읽지 못했습니다.") }
         let total = Int(sqlite3_column_int64(count, 0))
-        let statement = try prepare("SELECT json FROM events WHERE \(predicate) ORDER BY date DESC, id DESC LIMIT \(max(1, min(limit, 200))) OFFSET \(max(0, offset))")
+        let statement = try prepare("SELECT json FROM events WHERE \(predicate) ORDER BY date DESC, id DESC LIMIT \(pageLimit) OFFSET \(pageOffset)")
         defer { sqlite3_finalize(statement) }
-        let decoder = JSONDecoder()
         var events: [AuditEvent] = []
         var status = sqlite3_step(statement)
         while status == SQLITE_ROW {

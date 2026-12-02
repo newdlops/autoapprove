@@ -44,9 +44,7 @@ enum AgyTranscript {
                     guard let prompt, row["status"] as? String == "DONE", row["truncated_fields"] == nil,
                           let step = row["step_index"] as? Int, let answer = row["content"] as? String, !answer.isEmpty,
                           let timestamp = row["created_at"] as? String else { continue }
-                    let format = ISO8601DateFormatter()
-                    format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                    guard let date = format.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp) else { continue }
+                    guard let date = InternetTimestamp.shared.date(from: timestamp) else { continue }
                     turn = Turn(prompt: prompt, step: step, answer: answer, date: date)
                 }
             }

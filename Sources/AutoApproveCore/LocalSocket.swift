@@ -38,7 +38,7 @@ public final class SocketConnection: @unchecked Sendable {
     private var buffer = Data()
     private var reader: DispatchSourceRead?
     private static let maximumMessageBytes = 2_000_000
-    init(fd: Int32) { self.fd = fd; configureSocket(fd, timeout: 20) }
+    init(fd: Int32, timeout: Int = 20) { self.fd = fd; configureSocket(fd, timeout: timeout) }
     public func close() {
         lock.lock(); defer { lock.unlock() }
         guard !closed else { return }; closed = true
@@ -142,6 +142,7 @@ public final class SocketServer: @unchecked Sendable {
     private let handler: (JSONObject, SocketConnection) -> Void
     private let disconnected: (String) -> Void
     private let queue = DispatchQueue(label: "autoapprove.local-socket", qos: .utility)
+    private var availablePeerQueues: [DispatchQueue] = []
     private let queueKey = DispatchSpecificKey<Bool>()
     private var listener: DispatchSourceRead?
     private var peers: [String: SocketConnection] = [:]
@@ -206,11 +207,11 @@ public final class SocketServer: @unchecked Sendable {
             let disconnected = disconnected
             // A slow writer may wait in the existing synchronous handler. Keep
             // its serial work separate so it cannot stall healthy peers.
-            let receiveQueue = DispatchQueue(label: "autoapprove.local-peer", qos: .utility)
+            let receiveQueue = availablePeerQueues.popLast() ?? DispatchQueue(label: "autoapprove.local-peer", qos: .utility)
             peer.startReceiving(on: receiveQueue, handler: handler, disconnected: { [weak self] id in
                 guard let self else { disconnected(id); return }
                 self.queue.async { [weak self] in
-                    self?.peers.removeValue(forKey: id)
+                    if self?.peers.removeValue(forKey: id) != nil { self?.availablePeerQueues.append(receiveQueue) }
                     disconnected(id)
                 }
             })
@@ -246,12 +247,9 @@ public enum SocketClient {
         var address = try socketAddress(path)
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AppError.message("연결을 생성하지 못했습니다.") }
-        configureSocket(fd, timeout: timeout)
-        do { try connect(fd, address: &address, timeout: timeout) }
-        catch { Darwin.close(fd); throw error }
-        let connection = SocketConnection(fd: fd)
-        configureSocket(fd, timeout: timeout)
+        let connection = SocketConnection(fd: fd, timeout: timeout)
         defer { connection.close() }
+        try connect(fd, address: &address, timeout: timeout)
         guard connection.send(message), let response = connection.receive() else { throw AppError.message("AutoApprove가 응답하지 않았습니다.") }
         if let error = response["error"] as? String { throw AppError.message(error) }
         return response["result"] as? JSONObject ?? response
