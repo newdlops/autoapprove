@@ -4,6 +4,7 @@ import AutoApproveCore
 struct CodexSubagentGoalView:View {
     let read:@MainActor () async throws ->CodexSubagentGoal
     let change:@MainActor (CodexSubagentGoal,CodexSubagentGoalAction,UUID) async throws ->CodexSubagentGoalReceipt
+    @Environment(\.automationWindowVisible) private var windowVisible
     @State private var expanded=false
     @State private var snapshot:CodexSubagentGoal?
     @State private var busy=false
@@ -53,8 +54,8 @@ struct CodexSubagentGoalView:View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }.padding(.top,6).frame(maxWidth:.infinity,alignment:.leading)
         }.font(.caption)
-        .task(id:expanded) {
-            guard expanded else {return}
+        .task(id: expanded && windowVisible) {
+            guard expanded && windowVisible else {return}
             await load()
             while !Task.isCancelled {
                 do {try await Task.sleep(for:.seconds(10))} catch {return}

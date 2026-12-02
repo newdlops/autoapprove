@@ -2,6 +2,7 @@ import SwiftUI
 import AutoApproveCore
 
 struct CodexApprovalConnectionView: View {
+    @Environment(\.automationWindowVisible) private var windowVisible
     let session: AgentSession
     let engine: ApprovalEngine
     @State private var choices: [CodexQueueConversation] = []
@@ -91,7 +92,8 @@ struct CodexApprovalConnectionView: View {
                 }
             }
         }
-        .task(id: session.id) {
+        .task(id: windowVisible ? session.id : nil) {
+            guard windowVisible else { return }
             // Initial attachment can race server recovery. Retry observation
             // until a binding exists; its engine worker then owns polling.
             while !Task.isCancelled {

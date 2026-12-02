@@ -8,6 +8,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
 
 @MainActor struct CodexSessionAccountView: View {
     let engine:ApprovalEngine
+    @Environment(\.automationWindowVisible) private var windowVisible
     let sessionID:String
     @State private var account:CodexSessionAccount?
     @State private var standalone:CodexStandaloneSession?
@@ -53,7 +54,8 @@ private struct CodexAccountLoginPresentation:Identifiable {
                 serverLink:serverLink,serverLinkError:serverLinkError,linkingServer:linkingServer,
                 verifyServerLink:{verifyServerLink()})
                 .padding(.horizontal,24).padding(.vertical,12)
-                .task(id:refreshRequest) {
+                .task(id: windowVisible ? refreshRequest : nil) {
+                    guard windowVisible else { return }
                     let request = refreshRequest
                     guard transition?.reconnecting != true else { return }
                     while !Task.isCancelled && request == refreshRequest {

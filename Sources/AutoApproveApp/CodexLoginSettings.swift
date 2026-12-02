@@ -3,6 +3,7 @@ import AppKit
 import AutoApproveCore
 
 @MainActor struct CodexLoginSettings: View {
+    @Environment(\.automationWindowVisible) private var windowVisible
     let accounts: AgentAccounts
     let targets: () async throws -> [CodexAccountTransitionTarget]
     let transitionEnabled: Bool
@@ -46,15 +47,17 @@ import AutoApproveCore
     @State private var inspectionHome:String?
     @State private var inspectionTask:Task<Void,Never>?
     @State private var checkingAccount=false
+    @State private var canonicalSelection: String?
+    @State private var canonicalPreference: String?
     private var scopedJob:NativeCodexLoginState? {
         let current=accounts.nativeCodexLogin
         let home=current?.resolvedHome ?? current.flatMap{try? CodexAccountTransitionTarget.canonicalHome($0.home)}
-        let preferred=preferredHome.flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}
+        let preferred=canonicalPreference
         return preferredHome==nil || home==preferred ? current:nil
     }
     private func belongsToSelection(_ job:NativeCodexLoginState?)->Bool {
         guard let job,let home=job.resolvedHome ?? (try? CodexAccountTransitionTarget.canonicalHome(job.home)) else{return false}
-        return home==(try? CodexAccountTransitionTarget.canonicalHome(selected))
+        return home==canonicalSelection
     }
     var body:some View {
         CodexLoginContent(homes:homes.map(\.home),selected:$selected,loading:loading,
@@ -122,7 +125,9 @@ import AutoApproveCore
                 selected=canonical;requestServerStatus(force:true);requestAccountInspection(force:true)
             }
         }
-        .onChange(of:selected){_,_ in
+        .onChange(of:selected){_,newHome in
+            canonicalSelection = try? CodexAccountTransitionTarget.canonicalHome(newHome)
+            otherLogin=accounts.codexLoginActive && (job?.active != true || !belongsToSelection(job))
             if serverHome != selected{
                 serverRequest=UUID();serverTask?.cancel();serverTask=nil;checkingServer=false;managedServer=nil;serverObservedAt=nil;serverHome=nil
             }
@@ -137,8 +142,13 @@ import AutoApproveCore
             visible=false;targetsRequest=UUID();serverRequest=UUID();serverTask?.cancel();serverTask=nil
             invalidateInspection(keepingValue:true)
         }
-        .task {
-            visible=true;job=scopedJob
+        .task(id: windowVisible ? (preferredHome ?? "") : nil) {
+            guard windowVisible else { visible=false; return }
+            visible=true
+            canonicalSelection = try? CodexAccountTransitionTarget.canonicalHome(selected)
+            canonicalPreference = preferredHome.flatMap { try? CodexAccountTransitionTarget.canonicalHome($0) }
+            let waitForLogin = accounts.observeCodexLogin()
+            if job == nil { job = scopedJob }
             var reportedBusy=accounts.codexLoginActive
             onLoginActivityChanged?(reportedBusy)
             await reloadTargets(preferJob:true)
@@ -156,7 +166,7 @@ import AutoApproveCore
                     if next?.active != true{requestAccountInspection(force:true)}
                 }
                 if succeeded{error=nil;await completed();await reloadTargets()}
-                do{try await Task.sleep(for:.milliseconds(250))}catch{return}
+                await waitForLogin()
             }
         }
     }

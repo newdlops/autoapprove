@@ -530,6 +530,7 @@ private enum SessionListSort: String, CaseIterable {
         content.frame(minWidth: 780, minHeight: 560)
         .windowUpdates(viewUpdates, sources: [
             engine.presentationUpdates.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            engine.$codexAccountTransitionStates.windowChanges,
             engine.$initialDiscoveryComplete.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             notifications.objectWillChange.eraseToAnyPublisher()
         ])
@@ -948,6 +949,8 @@ private struct SessionDetail: View {
     var assignOSPermission:((String,String,Bool) throws -> Void)?=nil
     var removeOSPermissionTarget:((String) throws -> Void)?=nil
     var acknowledgeOSPermission:((String,String) throws -> Void)?=nil
+    @State private var noticesExpanded = false
+    @State private var historyExpanded = false
     @State private var automationResetMessage: String?
     @State private var automationResetFailed = false
     var body: some View {
@@ -1005,7 +1008,7 @@ private struct SessionDetail: View {
                     }
                 }
                 if session.agent == .codex, let approvalEngine, session.phase != .ended {
-                    CodexAutomationHoldView(engine:approvalEngine,sessionID:session.id)
+                    CodexAutomationHoldView(reason: session.automatic ? approvalEngine.codexApprovalHoldReason(sessionID: session.id) : nil)
                 }
                 if session.agent == .codex, let approvalEngine {
                     CodexSessionAccountView(engine:approvalEngine,sessionID:session.id)
@@ -1144,36 +1147,40 @@ private struct SessionDetail: View {
                     }
                 }
                 if let notices = session.notices, !notices.isEmpty {
-                    DisclosureGroup("최근 알림 · \(notices.count)개") {
-                        ForEach(notices.prefix(5)) { notice in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Label(notice.title, systemImage: notice.kind == .completion ? "checkmark.circle" : "bubble.left")
-                                        .font(.callout.weight(.medium))
-                                    Spacer(minLength: 4)
-                                    Text(notice.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        .help(notice.date.formatted(date: .complete, time: .standard))
+                    DisclosureGroup("최근 알림 · \(notices.count)개", isExpanded: $noticesExpanded) {
+                        if noticesExpanded {
+                            ForEach(notices.prefix(5)) { notice in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Label(notice.title, systemImage: notice.kind == .completion ? "checkmark.circle" : "bubble.left")
+                                            .font(.callout.weight(.medium))
+                                        Spacer(minLength: 4)
+                                        Text(notice.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            .help(notice.date.formatted(date: .complete, time: .standard))
+                                    }
+                                    Text(notice.summary).font(.callout).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                                 }
-                                Text(notice.summary).font(.callout).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                             }
+                            Text("이 화면을 열람하면 읽음으로 표시됩니다. 질문에 대한 답변은 별도로 진행해주세요.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        Text("이 화면을 열람하면 읽음으로 표시됩니다. 질문에 대한 답변은 별도로 진행해주세요.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Divider()
                 }
                 if session.agent != .shell {
-                    DisclosureGroup("최근 승인 내역 · \(events.count)건") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button("전체 내역 보기", action: showHistory).controlSize(.small)
-                                .help(AppHelp.history)
-                            if events.isEmpty {
-                                Text("아직 처리한 요청이 없습니다.\n이 세션에서 발생한 승인 내역이 여기에 표시됩니다.").font(.callout).foregroundStyle(.secondary).lineSpacing(4)
-                            }
-                            ForEach(events.prefix(40)) { event in
-                                ApprovalEventDisclosure(event: event)
-                                if event.id != events.prefix(40).last?.id { Divider() }
+                    DisclosureGroup("최근 승인 내역 · \(events.count)건", isExpanded: $historyExpanded) {
+                        if historyExpanded {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Button("전체 내역 보기", action: showHistory).controlSize(.small)
+                                    .help(AppHelp.history)
+                                if events.isEmpty {
+                                    Text("아직 처리한 요청이 없습니다.\n이 세션에서 발생한 승인 내역이 여기에 표시됩니다.").font(.callout).foregroundStyle(.secondary).lineSpacing(4)
+                                }
+                                ForEach(events.prefix(40)) { event in
+                                    ApprovalEventDisclosure(event: event)
+                                    if event.id != events.prefix(40).last?.id { Divider() }
+                                }
                             }
                         }
                     }

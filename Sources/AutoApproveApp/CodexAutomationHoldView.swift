@@ -2,12 +2,10 @@ import SwiftUI
 import AutoApproveCore
 
 struct CodexAutomationHoldView:View {
-    @ObservedObject var engine:ApprovalEngine
-    let sessionID:String
+    let reason: String?
     @Environment(\.openWindow) private var openWindow
     var body:some View {
-        if engine.snapshot.sessions.first(where:{$0.id==sessionID})?.automatic == true,
-           let reason=engine.codexApprovalHoldReason(sessionID:sessionID) {
+        if let reason {
             CodexAutomationHoldNotice(reason:reason,openAccounts:{openWindow(id:"accounts")})
         }
     }

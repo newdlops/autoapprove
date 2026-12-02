@@ -47,7 +47,8 @@ struct CodexAccountsLayout<Content:View>:View {
     @State private var moveError:String?
     @State private var moveNotice:String?
     @State private var reconnectingMove:String?
-    private var homeNames:[String:String] {
+    @State private var homeNames: [String:String] = [:]
+    private func names(for groups: [CodexLoginGroup]) -> [String:String] {
         var names=Dictionary(groups.map{((try? CodexAccountTransitionTarget.canonicalHome($0.home)) ?? $0.home,$0.name)},uniquingKeysWith:{first,_ in first})
         if let home=try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex"){names[home]="기본 로그인"}
         return names
@@ -129,7 +130,7 @@ struct CodexAccountsLayout<Content:View>:View {
                     do {try engine.cancelCodexAccountTransition(home:home);error=nil}
                     catch {self.error=error.localizedDescription}
                 })
-        }.windowUpdates(viewUpdates,sources:[engine.objectWillChange])
+        }.windowUpdates(viewUpdates,sources:[engine.$codexAccountTransitionEnabled.windowChanges, engine.$codexAccountTransitionBusy.windowChanges, engine.$codexAccountTransitionStates.windowChanges, engine.$codexAccountTransitionNotice.windowChanges, engine.$codexSessionAttachmentNotice.windowChanges])
         .task{await reloadGroups();reloadMoves()}
         .onDisappear{groupsRequest=UUID();loadingGroups=false}
         .sheet(isPresented:$newGroup,onDismiss:{focusHome=requestedHome}) {
@@ -161,7 +162,7 @@ struct CodexAccountsLayout<Content:View>:View {
         do {
             let values=try await engine.codexLoginGroups()
             guard groupsRequest==request,!Task.isCancelled else{return}
-            groups=values;groupError=nil
+            groups=values;homeNames=names(for: values);groupError=nil
         }catch{if groupsRequest==request,!Task.isCancelled{groupError=error.localizedDescription}}
     }
 }

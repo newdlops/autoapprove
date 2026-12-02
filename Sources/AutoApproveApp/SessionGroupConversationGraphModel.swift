@@ -145,7 +145,7 @@ actor ConversationGraphReader {
                     }
                     return result
                 },
-                sessions: engine.$snapshot.map { snapshot in
+                sessions: engine.presentationUpdates.map { snapshot in
                     snapshot.sessions.map { SessionKey(id: $0.id, phase: $0.phase, title: $0.customization?.title ?? "") }
                 }.eraseToAnyPublisher(),
                 refreshConnections: { try await engine.refreshGroupConnectionObservation() })

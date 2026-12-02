@@ -115,24 +115,55 @@ private struct StatusMenuLabel: View {
     private var subscription: AnyCancellable?
     init(engine: ApprovalEngine) {
         value = Value(engine.snapshot)
-        subscription = engine.$snapshot.map(Value.init).removeDuplicates().dropFirst().sink { [weak self] in self?.value = $0 }
+        subscription = engine.presentationUpdates.map(Value.init).removeDuplicates().dropFirst().sink { [weak self] in self?.value = $0 }
     }
 }
 
 private struct StatusMenu: View {
-    @ObservedObject var engine: ApprovalEngine
+    let engine: ApprovalEngine
+    @StateObject private var state: MenuState
+    init(engine: ApprovalEngine) {
+        self.engine = engine
+        _state = StateObject(wrappedValue: MenuState(engine))
+    }
+    @MainActor private final class MenuState: ObservableObject {
+        struct Summary: Equatable {
+            let active, automatic, working, idle, monitoring, attention: Int
+            let paused, holding: Bool
+            let events: [AuditEvent]
+            init(_ snapshot: EngineSnapshot) {
+                let sessions = snapshot.sessions.filter { $0.phase != .ended }
+                active = sessions.count
+                automatic = sessions.filter { $0.automatic && $0.canApprove }.count
+                working = sessions.filter { $0.phase == .working }.count
+                idle = snapshot.idleCount
+                monitoring = snapshot.monitoringCount
+                attention = snapshot.attentionCount
+                paused = snapshot.paused
+                holding = snapshot.keepAwake?.phase == .holding
+                events = Array(snapshot.events.prefix(3))
+            }
+        }
+        @Published var summary: Summary
+        private var subscription: AnyCancellable?
+        init(_ engine: ApprovalEngine) {
+            summary = Summary(engine.snapshot)
+            subscription = engine.presentationUpdates.map(Summary.init).removeDuplicates().dropFirst()
+                .sink { [weak self] in self?.summary = $0 }
+        }
+    }
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        let active = engine.snapshot.sessions.filter { $0.phase != .ended }
-        Text("세션 \(active.count)개 · 자동 승인 \(active.filter { $0.automatic && $0.canApprove }.count)개")
-        Text("대기 중 \(engine.snapshot.idleCount)개 · 작업 중 \(active.filter { $0.phase == .working }.count)개")
-        if engine.snapshot.monitoringCount > 0 {
-            Text("대기 중인 세션 중 모니터링 \(engine.snapshot.monitoringCount)개")
+        let summary = state.summary
+        Text("세션 \(summary.active)개 · 자동 승인 \(summary.automatic)개")
+        Text("대기 중 \(summary.idle)개 · 작업 중 \(summary.working)개")
+        if summary.monitoring > 0 {
+            Text("대기 중인 세션 중 모니터링 \(summary.monitoring)개")
                 .help("다음 지시를 받을 수 있지만 백그라운드 작업이 남아 있는 세션입니다.")
         }
-        Text("응답 필요 \(engine.snapshot.attentionCount)건")
-        if engine.snapshot.paused { Text("자동 승인 일시정지됨") }
-        if engine.snapshot.keepAwake?.phase == .holding { Text("앱 실행 중 잠자기·자동 화면 꺼짐 방지") }
+        Text("응답 필요 \(summary.attention)건")
+        if summary.paused { Text("자동 승인 일시정지됨") }
+        if summary.holding { Text("앱 실행 중 잠자기·자동 화면 꺼짐 방지") }
         Divider()
         Button("관리 창 열기") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
             .keyboardShortcut("o")
@@ -148,10 +179,10 @@ private struct StatusMenu: View {
             .help("이 Mac의 Codex 로그인과 서버·세션 연결을 확인합니다. ⌘⇧L")
         Button("세션 프로필…") {openWindow(id:"profiles");NSApp.activate(ignoringOtherApps:true)}
             .help("창별 Codex·Claude Code 대화를 여러 프로필 파일로 저장하고 다시 엽니다.")
-        Button(engine.snapshot.paused ? "자동 승인 재개" : "자동 승인 일시정지") { try? engine.setPaused(!engine.snapshot.paused) }
-            .help(AppHelp.pause(engine.snapshot.paused))
+        Button(summary.paused ? "자동 승인 재개" : "자동 승인 일시정지") { try? engine.setPaused(!engine.snapshot.paused) }
+            .help(AppHelp.pause(summary.paused))
         Divider()
-        ForEach(engine.snapshot.events.prefix(3)) { event in
+        ForEach(summary.events) { event in
             Text("\(event.outcome) · \(event.summary.replacingOccurrences(of: "\n", with: " ").prefix(48))")
         }
         Divider()

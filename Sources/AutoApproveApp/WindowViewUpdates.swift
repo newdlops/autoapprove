@@ -222,12 +222,23 @@ import AutoApproveCore
     }
 }
 
+private struct AutomationWindowVisibility: EnvironmentKey {
+    static let defaultValue = true
+}
+extension EnvironmentValues {
+    var automationWindowVisible: Bool {
+        get { self[AutomationWindowVisibility.self] }
+        set { self[AutomationWindowVisibility.self] = newValue }
+    }
+}
+
 extension View {
     @MainActor func windowUpdates(_ updates: WindowViewUpdates, sources: [ObservableObjectPublisher]) -> some View {
         windowUpdates(updates, sources: sources.map { $0.eraseToAnyPublisher() })
     }
     @MainActor func windowUpdates(_ updates: WindowViewUpdates, sources: [AnyPublisher<Void, Never>]) -> some View {
-        background(WindowUpdatesProbe(updates: updates).frame(width: 0, height: 0).accessibilityHidden(true))
+        environment(\.automationWindowVisible, updates.isVisible)
+            .background(WindowUpdatesProbe(updates: updates).frame(width: 0, height: 0).accessibilityHidden(true))
             .onAppear { updates.observe(sources) }
             .onDisappear { updates.stop() }
     }

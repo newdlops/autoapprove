@@ -22,7 +22,12 @@ public struct NativeCodexLoginState: Equatable, Sendable {
         var resolvedCodexHome:String?
         var terminal:ManagedPTY?,task:Task<Void,Never>?,sequence=0
         let writer=UUID().uuidString
-        var phase="starting",url:String?,code:String?,message:String?,submitted=false
+        var changed: (() -> Void)?
+        var phase = "starting" { didSet { if phase != oldValue { changed?() } } }
+        var url: String? { didSet { if url != oldValue { changed?() } } }
+        var code: String? { didSet { if code != oldValue { changed?() } } }
+        var message: String?
+        var submitted=false
         var nativeFinishNotified=false
         init(id:String,owner:String,agent:String,terminal:ManagedPTY?,now:Date,services:AgentAccountServices) {
             self.services=services
@@ -41,6 +46,11 @@ public struct NativeCodexLoginState: Equatable, Sendable {
     private let services:AgentAccountServices
     private let codexServices:@Sendable(CodexAccountTransitionTarget) throws -> AgentAccountServices
     private let nativeOwner=UUID().uuidString
+    private let loginChanges = RemoteTerminalChangeSignal()
+    package func observeCodexLogin() -> @Sendable () async -> Void {
+        let observation = loginChanges.observe()
+        return { await observation.waitForChange() }
+    }
     private var nativeJob:String?
     var nativeCodexLoginCompleted:((String)->Void)?
     var nativeCodexLoginWillStart:((CodexAccountTransitionTarget)throws->Void)?
@@ -84,6 +94,7 @@ public struct NativeCodexLoginState: Equatable, Sendable {
         generation=UUID();checking?.cancel();checking=nil
         retiredTTYs=retiredTTYs.filter{$0.value>Date()}
         for job in jobs.values {if let tty = job.tty { retiredTTYs[tty]=Date().addingTimeInterval(60) };job.task?.cancel();job.finish("cancelled")}
+        loginChanges.notify()
         jobs.removeAll();grants.removeAll();seen.removeAll();cached=[];cachedAt = .distantPast;crypto=AgentAccountCrypto()
     }
     public func encrypted(_ envelope:JSONObject,node:String,pin:RemoteTunnelPIN?) async throws -> JSONObject {
@@ -101,7 +112,9 @@ public struct NativeCodexLoginState: Equatable, Sendable {
             if pinStamp != stamp {grants.removeAll();pinStamp=stamp}
             grants=grants.filter{$0.value>now}
             for job in jobs.values where job.active && (job.expires<=now || job.owner != nativeOwner && grants[job.owner]==nil) {job.task?.cancel();job.finish("expired","인증 시간이 만료됐습니다. 다시 로그인해주세요.")}
+            let priorNative = nativeJob.flatMap { jobs[$0] }
             jobs=jobs.filter{$0.value.expires.addingTimeInterval(120)>now}
+            if priorNative != nil, let nativeJob, jobs[nativeJob] == nil { loginChanges.notify() }
             let object=request.object
             if object["action"] as? String=="unlock" {
                 failures=failures.filter{now.timeIntervalSince($0)<60}
@@ -170,7 +183,9 @@ public struct NativeCodexLoginState: Equatable, Sendable {
         let prepare = services.prepareLaunch
         let terminal = try prepare == nil ? services.launch(agent) : nil
         let job = Job(id:id,owner:owner,agent:agent,terminal:terminal,now:Date(),services:services)
+        if agent == "codex" { job.changed = { [loginChanges] in loginChanges.notify() } }
         jobs[id] = job
+        job.changed?()
         let epoch = generation
         job.task = Task { [weak self, weak job] in
             guard let self, let job else { return }

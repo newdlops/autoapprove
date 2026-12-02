@@ -159,6 +159,10 @@ import AutoApproveCore
     }
 
     private func detail(_ group: SessionGroup) -> some View {
+        let matches = Dictionary(uniqueKeysWithValues: group.members.compactMap { member in
+            SessionGroupMatching.match(member, in: live).map { (member.id, $0) }
+        })
+        let matchedSessions = Set(matches.values.map(\.id))
         let warnings = SessionGroupMatching.identityWarnings(group, live: live)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
@@ -212,7 +216,7 @@ import AutoApproveCore
             } else {
                 List(group.treeOrder) { entry in
                     let member = entry.member
-                    let match = SessionGroupMatching.match(member, in: live)
+                    let match = matches[member.id]
                     let connection = SessionGroupMatching.connection(member, in: live)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .top) {
@@ -232,7 +236,7 @@ import AutoApproveCore
                         }
                         if group.isLeader(member.id) {
                             let targets = group.children(of: member.id).compactMap { child -> LeaderRepair? in
-                                guard let target = SessionGroupMatching.match(child, in: live),
+                                guard let target = matches[child.id],
                                       (try? SessionGroupMatching.restoringLeader(member.id, from: child.id, in: group, target: target)) != nil else { return nil }
                                 return LeaderRepair(group: group, leader: member.id, child: child.id, target: target)
                             }
@@ -267,8 +271,7 @@ import AutoApproveCore
                             Menu("새 대화로 교체…") {
                                 let choices = live.filter { candidate in
                                     SessionGroupMatching.replacement(member, in: live, selected: candidate.id) != nil &&
-                                        (member.agent != .claude || !group.members.contains { $0.id != member.id &&
-                                            SessionGroupMatching.match($0, in: live)?.id == candidate.id })
+                                        (member.agent != .claude || !matchedSessions.contains(candidate.id) || match?.id == candidate.id)
                                 }
                                 if choices.isEmpty { Text("같은 설정 홈과 프로젝트에 연결할 수 있는 \(member.agent.title) 대화가 없습니다") }
                                 ForEach(choices) { target in
@@ -419,9 +422,13 @@ import AutoApproveCore
     private func refreshObservation() async {
         guard !loading else { return }
         do {
+            let originalGroups = groups
             let observed = try await engine.sessionGroupSessions()
             guard !loading, !Task.isCancelled else { return }
-            let saved = try store.load()
+            let directory = engine.paths.directory
+            let saved = try await Task.detached(priority: .utility) { try SessionGroupStore(directory: directory).load() }.value
+            try Task.checkCancellation()
+            guard !loading, groups == originalGroups else { return }
             let tasks = try engine.sessionGroupAssignments()
             if !live.elementsEqual(observed, by: { $0.hasSamePresentation(as: $1) }) { live = observed }
             if groups != saved { groups = saved }
@@ -434,7 +441,9 @@ import AutoApproveCore
         do {
             let sessions = try await engine.sessionGroupSessions()
             try Task.checkCancellation()
-            let saved = try store.load()
+            let directory = engine.paths.directory
+            let saved = try await Task.detached(priority: .utility) { try SessionGroupStore(directory: directory).load() }.value
+            try Task.checkCancellation()
             groups = saved; live = sessions; assignments = try engine.sessionGroupAssignments(); error = nil
             await viewUpdates.refreshModels(engine, sessions: sessions)
             observed = true

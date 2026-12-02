@@ -10,6 +10,7 @@ import AutoApproveCore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var busy = false
+    @State private var helperAvailable = false
     @State private var agyInstalled = AgyHookInstaller.isInstalled()
     @State private var notice: String?
     @State private var questionDelayText = ""
@@ -161,7 +162,7 @@ import AutoApproveCore
                                 agyInstalled = AgyHookInstaller.isInstalled()
                                 notice = agyInstalled ? "설치했습니다. 상태가 표시되지 않으면 agy 세션을 다시 열어주세요." : "agy 훅을 제거했습니다."
                             } catch { notice = error.localizedDescription }
-                        }.disabled(!agyInstalled && !FileManager.default.isExecutableFile(atPath: helper))
+                        }.disabled(!agyInstalled && !helperAvailable)
                     }
                     Divider()
                     section("Claude Code", icon: "bolt.horizontal", status: engine.snapshot.health.claude) {
@@ -170,8 +171,8 @@ import AutoApproveCore
                             Button("Claude 훅 설치") {
                                 do { try engine.installClaude(executable: helper); notice = "설치했습니다. Claude의 다음 이벤트를 기다립니다. 연결되지 않으면 /hooks에서 설정을 확인하거나 대화를 이어하기 해주세요." }
                                 catch { notice = error.localizedDescription }
-                            }.disabled(!FileManager.default.isExecutableFile(atPath: helper))
-                                .help(FileManager.default.isExecutableFile(atPath: helper) ? "기존 Claude 설정을 백업하고 AutoApprove의 권한 요청·작업 이벤트 훅을 추가합니다." : "앱에 포함된 연결 도구를 찾지 못했습니다. 패키징된 AutoApprove 앱에서 설치하세요.")
+                            }.disabled(!helperAvailable)
+                                .help(helperAvailable ? "기존 Claude 설정을 백업하고 AutoApprove의 권한 요청·작업 이벤트 훅을 추가합니다." : "앱에 포함된 연결 도구를 찾지 못했습니다. 패키징된 AutoApprove 앱에서 설치하세요.")
                             Button("훅 제거") { do { try engine.removeClaude(); notice = "AutoApprove 훅만 제거했습니다." } catch { notice = error.localizedDescription } }
                                 .help("Claude 설정에서 AutoApprove가 추가한 훅을 제거합니다. 다른 훅은 유지합니다.")
                         }
@@ -206,7 +207,11 @@ import AutoApproveCore
                 engine.groupMessageTTLChanges.eraseToAnyPublisher(),
                 notifications.objectWillChange.eraseToAnyPublisher()
             ])
+            .onChange(of: viewUpdates.isVisible) { _,visible in
+                if visible { helperAvailable = FileManager.default.isExecutableFile(atPath: helper) }
+            }
             .onAppear {
+                helperAvailable = FileManager.default.isExecutableFile(atPath: helper)
                 questionDelayText = String(engine.snapshot.questionNotificationDelay)
                 groupTTLText = String(engine.groupMessageTTLMinutes)
                 refreshTerminalPermissions()

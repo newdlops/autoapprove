@@ -9,10 +9,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DispatchQueue.main.async { self.trimEmptyMenus() }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.willCloseNotification, NSMenu.didAddItemNotification, NSMenu.didRemoveItemNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(scheduleTrim), name: name, object: nil)
+        }
+        scheduleTrim()
+
     }
 
-    func applicationDidUpdate(_ notification: Notification) { trimEmptyMenus() }
+    private var trimScheduled = false
+    @objc private func scheduleTrim() {
+        guard !trimScheduled else { return }
+        trimScheduled = true
+        DispatchQueue.main.async {
+            self.trimEmptyMenus()
+            self.trimScheduled = false
+        }
+    }
 
     private func trimEmptyMenus() {
         // AppKit adds its full-screen item outside SwiftUI command groups.

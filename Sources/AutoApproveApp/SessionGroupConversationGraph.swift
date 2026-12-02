@@ -400,7 +400,7 @@ import AutoApproveCore
         let messages = content.page.messages.filter { $0.senderID == id || $0.recipientID == id }
         let inset = Self.textInset
         return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 Button { selected = nil } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.left").font(.caption.weight(.semibold)).frame(width: 10)
@@ -753,6 +753,37 @@ private extension AgentKind {
         var edges: [SessionGroupGraph.Edge] = []
         var points: [UUID: CGPoint] = [:]
     }
+    private struct GeometryKey: Equatable {
+        let nodes: [GraphNode]
+        let edges, all: [SessionGroupGraph.Edge]
+        let layout: SessionGroupGraph.Layout
+        let scope: SessionGroupGraph.Scope
+        let hasLeader: Bool
+        let moved: [UUID: CGSize]
+    }
+    private struct Geometry {
+        let placement: Placement
+        let bends: [SessionGroupGraph.EdgeKey: Double]
+        let grid: [[SessionGroupGraph.MatrixCell]]
+        let spots: [SessionGroupGraph.MatrixSpot]
+    }
+    private final class GeometryCache {
+        var entry: (GeometryKey, Geometry)?
+    }
+    @State private var geometryCache = GeometryCache()
+    private func geometry(for key: GeometryKey) -> Geometry {
+        if let entry = geometryCache.entry, entry.0 == key { return entry.1 }
+        let placement = place(layout: key.layout, moved: key.moved)
+        let bends = key.layout.drawsNodes ? SessionGroupGraph.bends(key.edges, points: placement.points, radii: placement.radii) : [:]
+        let grid = key.layout.drawsNodes ? [] : SessionGroupGraph.matrix(order: nodes.map(\.id), edges: key.edges)
+        let indices = nodes.indices
+        let spots: [SessionGroupGraph.MatrixSpot] = key.layout.drawsNodes ? [] :
+            indices.map { .columnHeader($0) } + indices.map { .rowHeader($0) }
+            + indices.flatMap { row in indices.map { .cell(row: row, column: $0) } }
+        let result = Geometry(placement: placement, bends: bends, grid: grid, spots: spots)
+        geometryCache.entry = (key, result)
+        return result
+    }
     @State private var forceCache = ForceCache()
     @State private var movingNode: UUID?
     @State private var preview = ConversationDragPreview()
@@ -805,7 +836,8 @@ private extension AgentKind {
         /// Circle diameters from each member's message step in the current view; the spacing
         /// between nodes comes from the "전체" view's steps instead.
         let diameters: [UUID: Double]
-        var radii: [UUID: Double] { diameters.mapValues { $0 / 2 } }
+        let radii: [UUID: Double]
+        let clearances: [UUID: Double]
         /// Every node with its ring and name band, for fitting and for the pan limit.
         let content: CGRect
         let leader: CGPoint?
@@ -817,7 +849,8 @@ private extension AgentKind {
         let layout = forcedLayout ?? storedLayout
         let edges = scope == .recent ? recent : all
         let moved = offsets[layout] ?? [:]
-        let placement = place(layout: layout, moved: moved)
+        let geometry = geometry(for: .init(nodes: nodes, edges: edges, all: all, layout: layout, scope: scope, hasLeader: hasLeader, moved: moved))
+        let placement = geometry.placement
         VStack(alignment: .leading, spacing: 0) {
             controls(layout: layout, moved: !moved.isEmpty)
             // The hidden full legend reserves the height, so a state or line kind appearing
@@ -832,7 +865,7 @@ private extension AgentKind {
                 let view = viewport(placement, size: size)
                 /* graph-probe: viewport */
                 /* graph-probe: selection */
-                let bends = layout.drawsNodes ? SessionGroupGraph.bends(edges, points: placement.points, radii: placement.radii) : [:]
+                let bends = geometry.bends
                 let related = selection.map { chosen in Set(edges.filter { $0.touches(chosen) }.flatMap { [$0.from, $0.to] }).union([chosen]) }
                 // A scroll view that never scrolls: zoom and pan move the graph instead. Its container
                 // takes the first click in an inactive window, as the graph did when it scrolled, so
@@ -859,7 +892,7 @@ private extension AgentKind {
                             }
                         }
                     } else {
-                        matrixGrid(edges, view: view, placement: placement, size: size)
+                        matrixGrid(geometry, view: view, placement: placement, size: size)
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -1242,7 +1275,7 @@ private extension AgentKind {
     private func place(layout: SessionGroupGraph.Layout, moved: [UUID: CGSize]) -> Placement {
         guard layout.drawsNodes else {
             let content = SessionGroupGraph.matrixContent(count: nodes.count)
-            return Placement(base: [:], points: [:], diameters: [:], content: content, leader: content.origin, topAligned: true)
+            return Placement(base: [:], points: [:], diameters: [:], radii: [:], clearances: [:], content: content, leader: content.origin, topAligned: true)
         }
         let diameters = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0.size(scope).diameter) })
         let spacing = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0.size(.all).diameter) })
@@ -1263,7 +1296,11 @@ private extension AgentKind {
         }
         var points = base
         for (id, offset) in moved { if let point = base[id] { points[id] = CGPoint(x: point.x + offset.width, y: point.y + offset.height) } }
-        return Placement(base: base, points: points, diameters: diameters,
+        let radii = diameters.mapValues { $0 / 2 }
+        let clearances = Dictionary(uniqueKeysWithValues: nodes.filter { $0.status.blocked || $0.status.needsResponse }.map {
+            ($0.id, SessionGroupGraph.markClearance(radius: radii[$0.id] ?? SessionGroupGraph.nodeRadius))
+        })
+        return Placement(base: base, points: points, diameters: diameters, radii: radii, clearances: clearances,
                          content: SessionGroupGraph.contentBounds(points, largestDiameter: largest),
                          leader: nodes.first.flatMap { points[$0.id] })
     }
@@ -1277,14 +1314,13 @@ private extension AgentKind {
     /// Row and column headers and one cell per sender and recipient pair, each drawn at the zoom
     /// and placed by the viewport like the nodes. The selected member's row and column keep full
     /// strength and the other cells fade.
-    @ViewBuilder private func matrixGrid(_ edges: [SessionGroupGraph.Edge], view: SessionGroupGraph.Viewport,
+    @ViewBuilder private func matrixGrid(_ geometry: Geometry, view: SessionGroupGraph.Viewport,
                                          placement: Placement, size: CGSize) -> some View {
         let count = nodes.count
-        let grid = SessionGroupGraph.matrix(order: nodes.map(\.id), edges: edges)
+        let grid = geometry.grid
         let chosen = selection.flatMap { id in nodes.firstIndex { $0.id == id } }
         let current = Self.clamped(matrixCurrent, count: count)
-        let spots: [SessionGroupGraph.MatrixSpot] = (0..<count).map { .columnHeader($0) } + (0..<count).map { .rowHeader($0) }
-            + (0..<count).flatMap { row in (0..<count).map { .cell(row: row, column: $0) } }
+        let spots = geometry.spots
         // Elements are placed by `position`, so the stack only groups them for accessibility.
         ZStack(alignment: .topLeading) {
             ForEach(spots, id: \.self) { spot in
@@ -1292,6 +1328,8 @@ private extension AgentKind {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .scaleEffect(view.scale, anchor: .topLeading)
+        .offset(x: view.offset.x, y: view.offset.y)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("인접 행렬. 행은 보낸 구성원, 열은 받은 구성원")
     }
@@ -1305,27 +1343,12 @@ private extension AgentKind {
         }
     }
 
-    private func matrixItem(_ spot: SessionGroupGraph.MatrixSpot, grid: [[SessionGroupGraph.MatrixCell]], chosen: Int?,
-                            current: SessionGroupGraph.MatrixSpot, view: SessionGroupGraph.Viewport,
-                            placement: Placement, size: CGSize) -> some View {
-        let scale = CGFloat(view.scale)
-        let rect = spot.rect()
-        let origin = view.screen(rect.origin)
-        let member: GraphNode
-        let probeName: String, label: String, hint: String
-        var selected = false, related = false, header = false
-        var fill = Color.clear, border: Color?
-        let content: AnyView
+    @ViewBuilder private func matrixContent(_ spot: SessionGroupGraph.MatrixSpot, member: GraphNode,
+                                            grid: [[SessionGroupGraph.MatrixCell]], selected: Bool) -> some View {
+        let scale: CGFloat = 1
         switch spot {
-        case let .rowHeader(row), let .columnHeader(row):
+        case .columnHeader, .rowHeader:
             let column: Bool = { if case .columnHeader = spot { return true }; return false }()
-            member = nodes[row]
-            header = true
-            selected = chosen == row
-            related = selected
-            probeName = (column ? "col:" : "row:") + member.name
-            label = "\(member.name), \(member.status.title), \(member.modelLabel)"
-            hint = column ? "받은 메시지 열의 머리입니다. 누르면 이 구성원을 고릅니다." : "보낸 메시지 행의 머리입니다. 누르면 이 구성원을 고릅니다."
             let symbol = GraphNodeSymbol(agent: member.agent, status: member.status, role: member.isLeader ? .leader : .member, diameter: 18 * scale)
                 .frame(width: 26 * scale, height: 26 * scale)
             let name = VStack(alignment: column ? .center : .leading, spacing: scale) {
@@ -1336,26 +1359,18 @@ private extension AgentKind {
                 .font(.system(size: Self.captionSize * scale, weight: selected ? .semibold : .regular))
                 .foregroundStyle(member.provisional ? .secondary : .primary)
                 .truncationMode(.middle)
-            content = column
-                ? AnyView(VStack(spacing: 2 * scale) { symbol; name.lineLimit(2).multilineTextAlignment(.center) }
+            if column {
+                VStack(spacing: 2 * scale) { symbol; name.lineLimit(2).multilineTextAlignment(.center) }
                     .padding(.horizontal, 3 * scale).padding(.bottom, 4 * scale)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom))
-                : AnyView(HStack(spacing: 4 * scale) { symbol; name.lineLimit(1) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            } else {
+                HStack(spacing: 4 * scale) { symbol; name.lineLimit(1) }
                     .padding(.horizontal, 6 * scale)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
         case let .cell(row, column):
             let cell = grid[row][column]
-            member = nodes[row]
-            let recipient = nodes[column]
-            selected = chosen == row
-            related = chosen == row || chosen == column
-            probeName = member.name + ">" + recipient.name
-            label = SessionGroupGraph.matrixCellAccessibility(from: member.name, to: recipient.name, cell: cell)
-            hint = "누르면 보낸 구성원 \(member.name)을 고릅니다."
-            // The diagonal is crossed out instead of filled, so it never reads as a one-message shade.
-            fill = cell.isSelf ? .clear : Self.matrixFill(cell.shade)
-            border = cell.pendingQuestions > 0 ? .orange : nil
-            content = AnyView(ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .topTrailing) {
                 if cell.isSelf {
                     Canvas { context, size in
                         var slash = Path()
@@ -1373,12 +1388,47 @@ private extension AgentKind {
                         .foregroundStyle(Color.orange)
                         .padding(.top, 4 * scale).padding(.trailing, 5 * scale)
                 }
-            })
+            }
+        }
+    }
+
+    private func matrixItem(_ spot: SessionGroupGraph.MatrixSpot, grid: [[SessionGroupGraph.MatrixCell]], chosen: Int?,
+                            current: SessionGroupGraph.MatrixSpot, view: SessionGroupGraph.Viewport,
+                            placement: Placement, size: CGSize) -> some View {
+        let scale: CGFloat = 1
+        let rect = spot.rect()
+        let origin = rect.origin
+        let member: GraphNode
+        let probeName: String, label: String, hint: String
+        var selected = false, related = false, header = false
+        var fill = Color.clear, border: Color?
+        switch spot {
+        case let .rowHeader(row), let .columnHeader(row):
+            let column: Bool = { if case .columnHeader = spot { return true }; return false }()
+            member = nodes[row]
+            header = true
+            selected = chosen == row
+            related = selected
+            probeName = (column ? "col:" : "row:") + member.name
+            label = "\(member.name), \(member.status.title), \(member.modelLabel)"
+            hint = column ? "받은 메시지 열의 머리입니다. 누르면 이 구성원을 고릅니다." : "보낸 메시지 행의 머리입니다. 누르면 이 구성원을 고릅니다."
+        case let .cell(row, column):
+            let cell = grid[row][column]
+            member = nodes[row]
+            let recipient = nodes[column]
+            selected = chosen == row
+            related = chosen == row || chosen == column
+            probeName = member.name + ">" + recipient.name
+            label = SessionGroupGraph.matrixCellAccessibility(from: member.name, to: recipient.name, cell: cell)
+            hint = "누르면 보낸 구성원 \(member.name)을 고릅니다."
+            // The diagonal is crossed out instead of filled, so it never reads as a one-message shade.
+            fill = cell.isSelf ? .clear : Self.matrixFill(cell.shade)
+            border = cell.pendingQuestions > 0 ? .orange : nil
         }
         let pressed = matrixPressed == spot && selected
         return GraphMatrixItem(fill: fill, tint: related ? Color.accentColor.opacity(header ? 0.16 : 0.08) : nil, border: border,
                                grid: !header, pressed: pressed, focused: matrixFocus == spot,
-                               dimmed: chosen != nil && !header && !related, scale: scale, content: content)
+                               dimmed: chosen != nil && !header && !related, scale: scale, content: matrixContent(spot, member: member, grid: grid, selected: selected))
             .frame(width: rect.width * scale, height: rect.height * scale)
             .accessibilityIdentifier(probeName)
             /* graph-probe: cell */
@@ -1434,8 +1484,7 @@ private extension AgentKind {
 
     /// Room a line end keeps from a node whose warning or speech bubble mark sticks out.
     private func clearance(_ id: UUID, _ placement: Placement) -> Double {
-        guard let status = nodes.first(where: { $0.id == id })?.status, status.blocked || status.needsResponse else { return 0 }
-        return SessionGroupGraph.markClearance(radius: placement.radii[id] ?? SessionGroupGraph.nodeRadius)
+        placement.clearances[id] ?? 0
     }
 
     private func draw(_ edges: [SessionGroupGraph.Edge], placement: Placement, bends: [SessionGroupGraph.EdgeKey: Double],
@@ -1799,7 +1848,7 @@ private struct GraphNodeView: View, Equatable {
 /// A matrix header or cell: a light fill on hover, an accent tint for the selected member's row,
 /// column and headers, an accent outline on the element last pressed, an orange inner border for
 /// waiting questions and the keyboard focus ring colour when focused.
-private struct GraphMatrixItem: View {
+private struct GraphMatrixItem<Content: View>: View {
     let fill: Color
     let tint: Color?
     let border: Color?
@@ -1809,7 +1858,7 @@ private struct GraphMatrixItem: View {
     let focused: Bool
     let dimmed: Bool
     let scale: CGFloat
-    let content: AnyView
+    let content: Content
     @State private var hovering = false
 
     var body: some View {
