@@ -1472,11 +1472,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let first = try await observe()
         let id: String
         var name: String?
+        var confirmedHome = first.providerHome
         if let known = first.conversationID.flatMap(UUID.init(uuidString:)) {
             id = known.uuidString.lowercased()
         } else {
             guard remoteCanRead(original) else { throw AppError.message("연결 설정에서 이 탭의 터미널 앱을 연결한 뒤 다시 조회해주세요.") }
-            if let named = await groupNamedConversation(original), named.home == first.providerHome {
+            if let named = await profileNamedConversation(original, home: first.providerHome) {
+                confirmedHome = named.home
                 id = named.id
                 name = named.name
             } else {
@@ -1485,24 +1487,50 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         guard let uuid = UUID(uuidString: id) else { throw changed }
         var evidence = first
+        evidence.providerHome = confirmedHome
         evidence.conversationID = uuid.uuidString.lowercased()
         let settingsReader = profileExecutionSettingsReader
         let settings = await Task.detached(priority: .userInitiated) { [evidence] in settingsReader(evidence) }.value
         let last = try await observe()
-        guard last.providerHome == first.providerHome,
-              last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil),
-              last.session.terminalTitle.map(TerminalProfileTabTitles.stable) == original.terminalTitle.map(TerminalProfileTabTitles.stable) || (name != nil && CodexProfileConversationBinding.terminalName(last.session.terminalTitle, cwd: original.cwd) == name)
+        guard last.providerHome == first.providerHome || last.providerHome == confirmedHome,
+              last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil)
         else { throw changed }
+        // /status and a process-bound UUID identify the live tab independently
+        // of its decorative title. Only name-based evidence depends on the title.
+        if let name, last.conversationID == nil,
+           last.session.terminalTitle.map(TerminalProfileTabTitles.stable) != original.terminalTitle.map(TerminalProfileTabTitles.stable),
+           CodexProfileConversationBinding.terminalName(last.session.terminalTitle, cwd: original.cwd) != name {
+            throw changed
+        }
+        if name == nil, last.conversationID == nil,
+           let before = CodexProfileConversationBinding.terminalName(original.terminalTitle, cwd: original.cwd),
+           let after = CodexProfileConversationBinding.terminalName(last.session.terminalTitle, cwd: original.cwd),
+           before != after { throw changed }
         if remember, last.conversationID == nil {
-            profileConversations[runtime] = ProfileConversation(session: last.session, id: uuid, home: last.providerHome, name: name)
+            profileConversations[runtime] = ProfileConversation(session: last.session, id: uuid, home: confirmedHome, name: name)
         }
         var result = candidate
         result.entry.conversationID = uuid.uuidString.lowercased()
-        result.entry.providerHome = last.providerHome
+        result.entry.providerHome = confirmedHome
         result.entry.executionSettings = settings
         result.captureIssue = nil
         result.detail = nil
         return result
+    }
+
+    /// The terminal tab header can remain readable while its screen is clipped.
+    /// Only a unique, loaded server name confirmed on the same TTY can bind it.
+    private func profileNamedConversation(_ session: AgentSession, home: String?) async -> (id: String, home: String, name: String)? {
+        if let named = await groupNamedConversation(session), home == nil || named.home == home { return named }
+        guard let title = await profileTabTitles([session])[session.id],
+              let name = CodexProfileConversationBinding.terminalName(title, cwd: session.cwd),
+              let target = try? await questionTransport.queueHome(session), home == nil || target.home == home,
+              let items = try? await codexQueue.conversations(target, session.cwd),
+              let match = CodexProfileConversationBinding.match(title: title, cwd: session.cwd, conversations: items),
+              !Task.isCancelled,
+              let current = await profileTabTitles([session])[session.id],
+              CodexProfileConversationBinding.terminalName(current, cwd: session.cwd) == name else { return nil }
+        return (match.id, target.home, name)
     }
 
     private func profileTabTitles(_ targets: [AgentSession]) async -> [String: String] {
@@ -1542,6 +1570,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let tabTitles = await profileTabTitles(needsTitle)
         var result:[TerminalProfileCandidate]=[]
         var conversationLists:[String:[String:[CodexQueueConversation]]]=[:]
+        var listErrors: [String: [String: Error]] = [:]
+        func liveConversations(_ target: CodexReplyTarget, cwd: String) async throws -> [CodexQueueConversation] {
+            if let cached = conversationLists[target.home]?[cwd] { return cached }
+            if let error = listErrors[target.home]?[cwd] { throw error }
+            do {
+                let values = try await codexQueue.conversations(target, cwd)
+                conversationLists[target.home, default: [:]][cwd] = values
+                return values
+            } catch {
+                listErrors[target.home, default: [:]][cwd] = error
+                throw error
+            }
+        }
+        var savedChoices: [String: [String: [CodexProfileConversation]]] = [:]
         var namedCodexBindings:[String:String]=[:]
         var layoutNamedBindings=Set<String>()
         var explicitCodexBindings:[String:String]=[:]
@@ -1580,12 +1622,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         }
                         let title = allowObservedTitle ? session.terminalTitle : tabTitles[session.id]
                         if collectChoices || (entry.conversationID.isEmpty && (allowObservedTitle || mode == .restore || title != nil || !savedSlots.isEmpty)) {
-                            let conversations:[CodexQueueConversation]
-                            if let cached=conversationLists[target.home]?[session.cwd] {conversations=cached}
-                            else {
-                                conversations=try await codexQueue.conversations(target,session.cwd)
-                                conversationLists[target.home,default:[:]][session.cwd]=conversations
-                            }
+                            let conversations = try await liveConversations(target, cwd: session.cwd)
                             if collectChoices {choices=conversations.map {CodexProfileConversation(id:$0.id,title:$0.title)}}
                             let approvalThread = session.codexApprovalBinding?.threadID.lowercased()
                             let listedApproval = approvalThread.flatMap { id in conversations.first { $0.id.lowercased() == id } }
@@ -1605,6 +1642,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     } catch {
                         if entry.conversationID.isEmpty && detail == nil { detail = "현재 대화를 확인하지 못했습니다: "+error.localizedDescription }
                     }
+                }
+                if collectChoices, entry.conversationID.isEmpty, let home = entry.providerHome {
+                    let cwd = entry.cwd
+                    let historical: [CodexProfileConversation]
+                    if let cached = savedChoices[home]?[cwd] { historical = cached }
+                    else {
+                        historical = await Task.detached(priority: .userInitiated) {
+                            CodexGroupNamedConversation.profileChoices(home: home, cwd: cwd)
+                        }.value
+                        savedChoices[home, default: [:]][cwd] = historical
+                    }
+                    let liveIDs = Set(choices.map { $0.id.lowercased() })
+                    choices += historical.filter { !liveIDs.contains($0.id) }
                 }
                 if session.codexApprovalBinding == nil, !identity.providerIdentityAmbiguous, identity.conversationID == nil,
                    let proof = profileConversations[session.id], proof.matches(session, home: entry.providerHome),
@@ -1682,11 +1732,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
                        CodexProfileConversationBinding.terminalName(title,cwd:entry.cwd) != nil,
                        let session = targetsByID[candidate.id], let target = try? await questionTransport.queueHome(session),
                        target.home == home {
-                        conversationLists[home,default:[:]][entry.cwd] = try? await codexQueue.conversations(target,entry.cwd)
+                        _ = try? await liveConversations(target, cwd: entry.cwd)
                     }
-                    let bound: CodexQueueConversation? = entry.agent == "codex" ? entry.providerHome.flatMap { home in
+                    var bound: CodexQueueConversation? = entry.agent == "codex" ? entry.providerHome.flatMap { home in
                         conversationLists[home]?[entry.cwd].flatMap { CodexProfileConversationBinding.match(title:title,cwd:entry.cwd,conversations:$0) }
                     } : nil
+                    if bound == nil, entry.agent == "codex", entry.conversationID.isEmpty,
+                       identities[candidate.id]?.providerIdentityAmbiguous == false,
+                       let title, let home = entry.providerHome, let session = targetsByID[candidate.id],
+                       let name = CodexProfileConversationBinding.terminalName(title, cwd: entry.cwd),
+                       let id = await Task.detached(priority: .userInitiated, operation: {
+                           CodexGroupNamedConversation.lookup(title: title, cwd: entry.cwd, home: home)
+                       }).value,
+                       var target = try? await questionTransport.queueHome(session), target.home == home {
+                        target.threadID = id
+                        if (try? await codexQueue.validate(target, entry.cwd)) != nil {
+                            bound = .init(id: id, title: name, name: name)
+                        }
+                    }
                     let saved = savedSlots.filter { prior in
                         guard let slot = prior.terminalTab, prior.agent == entry.agent, prior.cwd == entry.cwd,
                               (prior.providerHome == nil || prior.providerHome == entry.providerHome), slot.windowOrder == position.windowOrder,
@@ -1702,7 +1765,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         // Approval routing can still point to an earlier conversation on this same TTY.
                         // Keep independent process/turn evidence authoritative.
                         let approvalOnly = explicitCodexBindings.removeValue(forKey:candidate.id) != nil
-                        if !approvalOnly, !entry.conversationID.isEmpty, UUID(uuidString:entry.conversationID) != UUID(uuidString:bound.id) {
+                        if !approvalOnly, namedCodexBindings[candidate.id] == nil, !entry.conversationID.isEmpty, UUID(uuidString:entry.conversationID) != UUID(uuidString:bound.id) {
                             result[index] = try unresolved(candidate, "\(tty)의 현재 대화 ID와 탭 제목이 가리키는 대화가 다릅니다. 해당 탭의 대화를 다시 확인해주세요.")
                             continue
                         }
@@ -1717,6 +1780,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                               let session = targetsByID[candidate.id], remoteCanRead(session) {
                         // The old UUID is only historical. Query the live process on the located TTY.
                         profileRevisions.removeValue(forKey:candidate.id)
+                        if collectChoices {
+                            result[index].entry.conversationID = ""
+                            result[index].entry.executionSettings = nil
+                            result[index].pendingConversationLookup = true
+                            if !exactLayout { result[index].entry.terminalTab = prior?.terminalTab }
+                            continue
+                        }
                         do { result[index] = try await resolveProfileConversation(candidate, remember:false) }
                         catch is CancellationError { throw CancellationError() }
                         catch {

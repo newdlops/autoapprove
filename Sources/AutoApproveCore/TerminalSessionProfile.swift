@@ -318,6 +318,7 @@ public struct TerminalProfileCandidate: Identifiable, Sendable {
     public var conversations: [CodexProfileConversation]
     public var detail: String?
     public var canQueryConversation: Bool
+    public var pendingConversationLookup = false
     public var captureIssue: String?
     public var tty:String?
     public init(id: String,entry: TerminalProfileEntry,conversations: [CodexProfileConversation] = [],detail: String? = nil,tty:String?=nil, canQueryConversation: Bool = false) {

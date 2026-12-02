@@ -790,6 +790,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Background Codex: confirmed hidden terminals keep working without keyboard timing", tests.testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming),
             ("Background Codex: a reserved answer resumes after focus leaves the original tab", tests.testReservedQuestionResumesWhenUserLeavesTerminal),
             ("Automation IPC: blocked target isolation and late replies",tests.testBlockedAutomationIsolation),
+            ("Session profiles: offline history choices and shared list failure",tests.testProfilePickerRecoversSavedRootsAfterListFailure),
             ("Session profiles: save and revalidate original named tabs without window layout",tests.testProfileSaveResolvesOriginalTabsWithoutWindowLayout),
             ("Session profiles: save completes during an occupied Terminal transaction",tests.testProfileSaveCompletesWhileTerminalIsOccupied),
             ("Goal resume: revalidate the owned draft after status footer changes", tests.testBlockedGoalScriptsVerifyTheLifecycleFooter),

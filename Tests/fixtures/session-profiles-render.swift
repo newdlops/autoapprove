@@ -80,11 +80,37 @@ import AutoApproveCore
         for scheme in [ColorScheme.light,.dark] {
             try await render(SessionProfileEditor(draft:draft,resolve:{_ in draft.candidates[0]},save:{_ in},cancel:{}),name:scheme == .dark ? "editor-dark":"editor-light",width:700,height:620,scheme:scheme,root:root)
         }
+        var pendingDraft = draft
+        for i in pendingDraft.candidates.indices {
+            pendingDraft.candidates[i].entry.agent = "codex"
+            pendingDraft.candidates[i].pendingConversationLookup = true
+            pendingDraft.candidates[i].canQueryConversation = true
+        }
+        let pendingCandidates = pendingDraft.candidates
+        var queried: [String] = []
+        try await render(SessionProfileEditor(draft:pendingDraft, resolve:{ id in
+            queried.append(id)
+            guard id == pendingCandidates[1].id else { throw AppError.message("Fixture tab unavailable") }
+            var resolved = pendingCandidates[1]
+            resolved.entry.conversationID = "00000000-0000-4000-8000-000000000002"
+            return resolved
+        },save:{_ in},cancel:{}), name:"editor-pending-lookup", width:700, height:620, scheme:.light,root:root)
+        guard queried == pendingCandidates.map(\.id) else { throw AppError.message("Unresolved tab blocked the next profile lookup") }
+        print("PASS deferred tab lookup continues after an unavailable tab")
         let dense = SessionProfileDraft(profileID: UUID(), name: "24개 세션", candidates: entries.enumerated().map {
             TerminalProfileCandidate(id: String($0.offset), entry: $0.element)
         }, capturesLiveSessions: true)
         for scheme in [ColorScheme.light, .dark] {
             try await render(SessionProfileEditor(draft:dense,save:{_ in},cancel:{}),name:scheme == .dark ? "editor-dense-dark":"editor-dense-light",width:700,height:620,scheme:scheme,root:root)
+        }
+        let choices = draft.candidates[1].conversations
+        for (state, term) in [("title", "기존"), ("partial-id", "4000-8000"), ("empty", "일치하지 않음")] {
+            for scheme in [ColorScheme.light, .dark] {
+                try await render(VStack(alignment: .leading) {
+                    SessionProfileConversationPicker(choices: choices, selection: .constant(""), query: .constant(term))
+                }.padding(), name: "conversation-search-" + state + (scheme == .dark ? "-dark" : "-light"),
+                width: 450, height: 150, scheme: scheme, root: root)
+            }
         }
         var partial=draft
         partial.candidates[0].captureIssue = "배치를 읽는 동안 세션이 종료되었습니다."

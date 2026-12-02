@@ -236,6 +236,7 @@ private struct ProfileDraftRow:Identifiable {
     var captureIssue:String?
     var canQueryConversation = false
     var startsNewCLI=false
+    var conversationFilter = ""
 }
 
 private extension CodexProfileConversation {
@@ -244,6 +245,39 @@ private extension CodexProfileConversation {
         guard !name.isEmpty, name.caseInsensitiveCompare(id) != .orderedSame else { return id }
         let preview = name.count > 24 ? String(name.prefix(24)) + "…" : name
         return id + "  ·  " + preview
+    }
+}
+
+struct SessionProfileConversationPicker: View {
+    let choices: [CodexProfileConversation]
+    @Binding var selection: String
+    @Binding var query: String
+
+    var body: some View {
+        TextField("대화 제목 또는 ID로 검색", text: $query)
+            .textFieldStyle(.roundedBorder).accessibilityLabel("복원할 대화 검색")
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = choices.filter { term.isEmpty || $0.id.localizedStandardContains(term) || $0.title.localizedStandardContains(term) }
+        let displayed = matches.prefix(100)
+        if matches.count > displayed.count {
+            Text("검색 결과 \(matches.count)개 중 \(displayed.count)개 표시").font(.caption).foregroundStyle(.secondary)
+        }
+        if matches.isEmpty {
+            Text("일치하는 대화가 없습니다.").font(.caption).foregroundStyle(.secondary)
+        } else {
+            Picker("복원할 대화",selection:$selection) {
+                Text("이어갈 대화 선택").tag("")
+                if !selection.isEmpty, !displayed.contains(where: { $0.id == selection }) {
+                    Text(verbatim: selection).tag(selection)
+                }
+                ForEach(displayed) { choice in
+                    Text(verbatim: choice.pickerLabel)
+                        .accessibilityLabel(Text(verbatim: choice.id + " " + choice.title))
+                        .help(Text(verbatim: choice.title))
+                        .tag(choice.id)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
+        }
     }
 }
 
@@ -274,15 +308,26 @@ struct SessionProfileEditor:View {
         _name=State(initialValue:draft.name)
         _rows=State(initialValue:draft.candidates.map {.init(id:$0.id,included:$0.captureIssue == nil,entry:$0.entry,choices:$0.conversations,detail:$0.detail,captureIssue:$0.captureIssue,canQueryConversation:$0.canQueryConversation)})
     }
+    @State private var queryGeneration = UUID()
+    private func cancelQuery() {
+        queryGeneration = UUID()
+        lookupTask?.cancel()
+        lookupTask = nil
+        resolving = nil
+    }
     private func query(_ id: String) {
-        guard resolving == nil, let resolve, let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        guard let resolve, let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        cancelQuery()
         let initialSettings = rows[index].entry.executionSettings
+        let generation = UUID()
+        queryGeneration = generation
         resolving = id
         lookupTask = Task { @MainActor in
-            defer { resolving = nil; lookupTask = nil }
+            defer { if queryGeneration == generation { resolving = nil; lookupTask = nil } }
             do {
                 let candidate = try await resolve(id)
                 try Task.checkCancellation()
+                guard generation == queryGeneration else { return }
                 rows[index].entry.conversationID = candidate.entry.conversationID
                 rows[index].entry.providerHome = candidate.entry.providerHome
                 if rows[index].entry.executionSettings == initialSettings {
@@ -298,6 +343,21 @@ struct SessionProfileEditor:View {
             }
         }
     }
+    private func finishPendingLookups() async {
+        for candidate in draft.candidates where candidate.pendingConversationLookup {
+            while let running = lookupTask {
+                await running.value
+                if Task.isCancelled { return }
+            }
+            guard !Task.isCancelled, !saving else { return }
+            guard let row = rows.first(where: { $0.id == candidate.id }), row.included, !row.startsNewCLI,
+                  row.entry.conversationID.isEmpty, row.entry.cwd == candidate.entry.cwd,
+                  row.entry.host == candidate.entry.host, row.conversationFilter.isEmpty else { continue }
+            query(row.id)
+            await lookupTask?.value
+        }
+    }
+
     private var profile:TerminalSessionProfile {get throws {
         let included=rows.filter(\.included)
         return try TerminalSessionProfile(id:draft.profileID,name:name,entries:included.map(\.entry))
@@ -400,29 +460,24 @@ struct SessionProfileEditor:View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 } else {
                     if !row.choices.isEmpty {
-                        Picker("복원할 대화",selection:binding.entry.conversationID) {
-                            Text("이어갈 대화 선택").tag("")
-                            ForEach(row.choices) { choice in
-                                Text(verbatim: choice.pickerLabel)
-                                    .accessibilityLabel(Text(verbatim: choice.id + " " + choice.title))
-                                    .help(Text(verbatim: choice.title))
-                                    .tag(choice.id)
-                            }
-                        }.frame(maxWidth:.infinity,alignment:.leading)
+                        SessionProfileConversationPicker(choices: row.choices, selection: binding.entry.conversationID,
+                                                         query: binding.conversationFilter)
                     }
                     TextField("대화 ID",text:binding.entry.conversationID).textFieldStyle(.roundedBorder)
                         .font(.system(.callout,design:.monospaced)).accessibilityLabel("\(row.entry.title) 대화 ID")
                         .help("자동 확인한 대화를 저장하거나 이어갈 대화의 UUID를 입력하세요.")
-                    if !row.entry.resumesConversation {
+                    if UUID(uuidString: row.entry.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
                         HStack {
                             Label {Text("이어갈 대화를 확인해주세요").foregroundStyle(.primary)}
                                 icon: {Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)}
                                 .font(.caption)
                             if draft.capturesLiveSessions, row.canQueryConversation, resolve != nil {
-                                if resolving == row.id { ProgressView().controlSize(.small); Text("조회 중…").font(.caption) }
+                                if resolving == row.id {
+                                    ProgressView().controlSize(.small); Text("조회 중…").font(.caption)
+                                }
                                 else {
                                     Button("이 탭의 대화 ID 조회") { query(row.id) }
-                                        .controlSize(.small).disabled(resolving != nil || saving)
+                                        .controlSize(.small).disabled(saving)
                                         .help("이 탭의 대화를 확인합니다. 필요하면 빈 Codex 입력창에 /status를 보냅니다.")
                                 }
                             }
@@ -431,6 +486,7 @@ struct SessionProfileEditor:View {
                     if let detail=row.detail {Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
                 }
             }.padding(.leading,20).disabled(!row.included || resolving == row.id)
+            if resolving == row.id { Button("조회 중단", action: cancelQuery).controlSize(.small).padding(.leading,20) }
         }
     }
     var body:some View {
@@ -468,10 +524,10 @@ struct SessionProfileEditor:View {
                 Spacer()
                 Button("취소",action:cancel).keyboardShortcut(.cancelAction).disabled(saving)
                 Button("프로필 저장") {
-                    saving=true;error=nil
+                    cancelQuery();saving=true;error=nil
                     Task {do {try await save(profile)} catch {self.error=error.localizedDescription};saving=false}
-                }.keyboardShortcut(.defaultAction).disabled(saving || resolving != nil || validationError != nil)
+                }.keyboardShortcut(.defaultAction).disabled(saving || validationError != nil)
             }
-        }.padding(24).frame(width:700,height:620).onAppear {nameFocused=true}.onDisappear {lookupTask?.cancel()}
+        }.padding(24).frame(width:700,height:620).onAppear {nameFocused=true}.task(id: draft.id) { await finishPendingLookups() }.onDisappear {cancelQuery()}
     }
 }

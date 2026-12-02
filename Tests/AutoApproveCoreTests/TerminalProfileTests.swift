@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CSQLite
 import os
 import JavaScriptCore
 import AutoApproveCore
@@ -677,9 +678,9 @@ extension ApprovalTests {
         """)
         let ids=["00000000-0000-4000-8000-000000000011","00000000-0000-4000-8000-000000000012"]
         let titles=["[ . ] Action Required | 첫 작업 | project","⠏ 둘째 작업 | project"]
-        var sessions=records.map {record in
+        var sessions=records.enumerated().map {index, record in
             var session=AgentSession(id:record.key,agent:.codex,pid:record.pid,started:record.started,tty:"/dev/"+record.tty,cwd:"/tmp/project",terminal:.terminal)
-            session.terminalTitle="⠦ 초기 제목";return session
+            session.terminalTitle=titles[(index + 1) % titles.count];return session
         }
         let transport=CodexReplyTransport(prepare:{_,_ in throw AppError.message("unused")},send:{_,_ in throw AppError.message("No input during profile capture")},queueHome:{_ in .init(executable:"",home:"/tmp/profile-home",threadID:"")})
         let queue=CodexQueueTransport(list:{_ in []},delete:{_,_ in .init(removed:[])},conversations:{_,_ in [
@@ -822,6 +823,57 @@ extension ApprovalTests {
         }
     }
 
+    func testProfilePickerRecoversSavedRootsAfterListFailure() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        var db: OpaquePointer?
+        try expectEqual(sqlite3_open(dir.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try expectEqual(sqlite3_exec(db, "CREATE TABLE threads(id TEXT,cwd TEXT,source TEXT,name TEXT,title TEXT,updated_at INTEGER,archived INTEGER,attached_thread_parent_id TEXT)",nil,nil,nil), SQLITE_OK)
+        let wanted = UUID().uuidString.lowercased()
+        let rows = [(wanted,"/project","cli",0,"NULL"), (UUID().uuidString,"/project","cli",1,"NULL"),
+                    (UUID().uuidString,"/other","cli",0,"NULL"), (UUID().uuidString,"/project","exec",0,"NULL"),
+                    (UUID().uuidString,"/project","cli",0,"'parent'")]
+        for (id,cwd,source,archived,parent) in rows {
+            try expectEqual(sqlite3_exec(db,"INSERT INTO threads VALUES('\(id)','\(cwd)','\(source)',NULL,'Saved thread',1,\(archived),\(parent))",nil,nil,nil),SQLITE_OK)
+        }
+        let records = ProcessDiscovery.parse("""
+        970101 1 test1 1 1 Wed Oct 28 12:00:00 2026 /fixture/codex
+        970102 1 test2 1 1 Wed Oct 28 12:00:00 2026 /fixture/codex
+        """)
+        let counter = ProfileConversationReads()
+        let queue = CodexQueueTransport(list:{_ in []},delete:{_,_ in .init(removed:[])},conversations:{_,_ in
+            _ = await counter.read()
+            throw AppError.message("fixture server unavailable")
+        })
+        let reply = CodexReplyTransport(prepare:{_,_ in throw CancellationError()},send:{_,_ in throw CancellationError()},
+                                       queueHome:{_ in .init(executable:"",home:dir.path,threadID:"")})
+        let paths = AppPaths(directory:dir)
+        try paths.prepare()
+        try AuditStore(path: paths.database).set("terminalEnabled", "true")
+        let adapter = ScreenHostAdapter(screens:{ _ in throw AppError.message("No screen needed while opening editor") },
+            approve:{_,_,_ in .missingTarget}, reveal:{_ in nil})
+        let engine = try ApprovalEngine(paths:paths,questionTransport:reply,processReader:{records},
+            screenAdapters:[.terminal:adapter],codexQueue:queue,codexGroupReader:{_ in nil},
+            codexGroupEnvironment:{_ in ["CODEX_HOME":dir.path]},terminalProfileLayoutReader:{ ttys in
+                ttys.sorted().enumerated().map { n, tty in .init(tty:tty,windowID:42,windowOrder:0,tabOrder:n,customTitle:"Fixture") }
+            })
+        defer { engine.stop() }
+        engine.updateDiscovery(records.map { AgentSession(id:$0.key,agent:.codex,pid:$0.pid,started:$0.started,tty:"/dev/"+$0.tty,cwd:"/project",terminal:.terminal) },records:records)
+        let saved = TerminalProfileEntry(title:"Fixture",agent:"codex",cwd:"/project",conversationID:UUID().uuidString,
+            providerHome:dir.path,host:.terminal,terminalTab:.init(window:UUID(),windowOrder:0,tabOrder:0,customTitle:"Fixture"))
+        let candidates = try await engine.terminalProfileSaveCandidates(readWindowLayout:false,savedEntries:[saved])
+        try expectEqual(candidates.count,2)
+        try expectEqual(candidates.filter(\.pendingConversationLookup).map(\.tty), ["/dev/test1"])
+        try expectEqual(await counter.lists,1)
+        for candidate in candidates {
+            try expectEqual(candidate.conversations.map(\.id),[wanted])
+            try expectEqual(candidate.conversations.first?.title,"Saved thread")
+            try expectEqual(candidate.entry.conversationID,"", "History alone must not bind the tab")
+        }
+    }
+
     func testProfileSaveResolvesOriginalTabsWithoutWindowLayout() async throws {
         final class Titles: @unchecked Sendable {
             let lock = NSLock()
@@ -881,6 +933,10 @@ extension ApprovalTests {
         let switched = try await engine.terminalProfileSaveCandidates(readWindowLayout: false, sessionIDs: selected)
         try expectEqual(switched.first?.entry.conversationID, choices[1].id)
         try expectEqual(saved.entries.first?.conversationID, choices[0].id)
+        var manual = try unwrap(draft.first { $0.id == records[0].key })
+        manual.entry.conversationID = ""
+        let resolved = try await engine.resolveProfileConversation(manual)
+        try expectEqual(resolved.entry.conversationID, choices[1].id, "Manual lookup uses the current TTY title even if the screen cannot be read")
     }
 
     func testTerminalProfileSavingRequiresExplicitNewCLISelection() throws {
