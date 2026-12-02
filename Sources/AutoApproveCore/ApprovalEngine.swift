@@ -637,7 +637,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var codexAttachmentToolHostGrants:[String:[String:[ProcessRecord]]]=[:]
     private var codexAttachmentHomes:Set<String>=[]
     private var codexNativeAttachmentTask:Task<Void,Never>?
-    private var codexNativeAttachmentPending:Set<String>=[]
+    private var codexNativeAttachmentPending: [String: String] = [:]
+    private var pendingBrowserLogin: UUID?
     private var codexNativeAttachmentFailures:Set<String>=[]
     private var codexAttachmentActiveIDs:Set<String>=[]
     private var codexManagedServerAutomaticTask:Task<Void,Never>?
@@ -663,7 +664,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private static let codexAccountJournalKey = "codexAccountTransitions.v1"
     private static let codexAccountLoginRequestsKey = "codexAccountLoginRequests.v1"
     private var codexAccountLoginRequests: [String:String] = [:]
-    private var recordedNativeCodexLoginIDs:Set<String>=[]
+    private var lastRecordedNativeCodexLoginID: String?
     private func codexAccountInputHeld(_ id: String) -> Bool {
         if cohortHeldSessionIDs.contains(id){return true}
         guard let session=sessions[id],session.agent == .codex else{return false}
@@ -959,14 +960,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
     public func startCodexBrowserLogin(_ target: CodexAccountTransitionTarget) async throws {
         let home = try CodexAccountTransitionTarget.canonicalHome(target.home)
         try validateCodexLoginHome(home)
+        let request = UUID()
+        pendingBrowserLogin = request
+        defer { if pendingBrowserLogin == request { pendingBrowserLogin = nil } }
         if let inspection = codexAccountCheckTask { await inspection.value }
+        guard pendingBrowserLogin == request else { throw CancellationError() }
         try Task.checkCancellation()
         guard !remoteInputStopped, !agentAccounts.codexLoginActive, !codexAccountTransitionBusy else {
             throw AppError.message(codexAccountControlBlockReason() ?? "현재 로그인 상태를 확인해주세요.")
-        }
-        // A fresh explicit login supersedes only a preparation that has issued no commands.
-        if codexAccountTransitionStates[home]?.canRefreshPreparation == true {
-            try cancelCodexAccountTransition(home: home)
         }
         try agentAccounts.beginNativeCodexLogin(target)
     }
@@ -975,7 +976,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         codexNativeAttachmentTask?.cancel();codexNativeAttachmentTask=nil;codexNativeAttachmentPending.removeAll()
         let accounts=agentAccounts
         accounts.nativeCodexLoginWillStart={ [weak self,weak accounts] target in
-            guard let self,let accounts,self.agentAccounts===accounts,!self.remoteInputStopped,!self.codexAccountTransitionBusy,!self.codexAccountTransitionHeld else {throw AppError.message("진행 중인 계정 확인·전환이 끝난 뒤 로그인해주세요.")}
+            guard let self,let accounts,self.agentAccounts===accounts,!self.remoteInputStopped,!self.codexAccountTransitionBusy else {throw AppError.message("진행 중인 계정 확인·전환이 끝난 뒤 로그인해주세요.")}
+            let home = try CodexAccountTransitionTarget.canonicalHome(target.home)
+            if let state = self.codexAccountTransitionStates[home], state.held && !state.waitingBeforeRestart {
+                throw AppError.message(state.detail)
+            }
             try self.validateCodexLoginHome(target.home)
         }
         accounts.nativeCodexLoginDidStart={ [weak self,weak accounts] home in
@@ -990,18 +995,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
             guard let self,let accounts,self.agentAccounts === accounts,!self.remoteInputStopped else{return}
             let epoch=self.codexAccountTransitionEpoch
             let loginID=accounts.nativeCodexLogin?.id ?? UUID().uuidString
-            self.codexNativeAttachmentPending.insert(home)
+            self.codexNativeAttachmentPending = [home: loginID]
             self.codexNativeAttachmentTask?.cancel()
             self.codexNativeAttachmentTask=Task { [weak self,weak accounts] in
-                guard let self,let accounts,self.agentAccounts === accounts,!self.remoteInputStopped,self.codexAccountTransitionEpoch==epoch else{return}
+                guard !Task.isCancelled,let self,let accounts,self.agentAccounts === accounts,!self.remoteInputStopped,self.codexAccountTransitionEpoch==epoch else{return}
                 do {
                     self.codexAccountNativeWakePending=true
-                    defer {if self.agentAccounts===accounts,self.codexAccountTransitionEpoch==epoch {self.codexNativeAttachmentPending.remove(home);self.codexAccountTransitionSignal.notify()}}
+                    defer {if self.agentAccounts===accounts,self.codexAccountTransitionEpoch==epoch, self.codexNativeAttachmentPending[home] == loginID {self.codexNativeAttachmentPending.removeValue(forKey: home);self.codexAccountTransitionSignal.notify()}}
                     try await self.reconnectCodexLogin(home:home,loginRequestID:loginID)
                     self.codexAccountTransitionSignal.notify()
                 } catch {
                     guard self.agentAccounts===accounts,!self.remoteInputStopped,self.codexAccountTransitionEpoch==epoch else{return}
-                    self.codexNativeAttachmentFailures.insert(home);self.recordedNativeCodexLoginIDs.insert(loginID)
+                    guard !Task.isCancelled, accounts.nativeCodexLogin?.id == loginID else { return }
+                    self.codexNativeAttachmentFailures.insert(home);self.lastRecordedNativeCodexLoginID = loginID
                     try? self.store.set("codexNativeAttachmentFailures.v1",String(decoding:JSONEncoder().encode(Array(self.codexNativeAttachmentFailures).sorted()),as:UTF8.self))
                     self.codexAccountNativeWakePending=false;self.codexAccountTransitionNotice="로그인은 완료됐지만 기존 세션 연결이 보류됐습니다. \(error.localizedDescription)"
                 }
@@ -15628,9 +15634,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         codexAccountLoginRequests=requests
     }
     private func recordNativeCodexLoginRefresh(home:String,id:String) throws {
-        guard !recordedNativeCodexLoginIDs.contains(id) else{return}
+        guard lastRecordedNativeCodexLoginID != id else{return}
         try recordCodexLoginRefresh(home:home,id:id)
-        recordedNativeCodexLoginIDs.insert(id)
+        lastRecordedNativeCodexLoginID = id
     }
     private func codexAccountControlBlockReason()->String? {
         if remoteInputStopped {return "앱이 종료 중이어서 새 로그인·전환 요청을 받지 않습니다."}
@@ -15656,8 +15662,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         guard epoch==codexAccountTransitionEpoch,!Task.isCancelled else{throw CancellationError()}
         if remoteInputStopped || agentAccounts.codexLoginActive {throw AppError.message(codexAccountControlBlockReason()!)}
-        if joinedExisting || codexAccountTransitionHeld {
-            guard joinedExisting || codexAccountTransitionStates[home]?.held == true else{throw AppError.message(codexAccountControlBlockReason()!)}
+        if joinedExisting || codexAccountTransitionStates[home]?.held == true {
             if codexAccountTransitionStates[home]?.held == true {
                 try codexAccountCoordinators[home]?.prioritizeExistingTransition()
                 await checkCodexAccountTransitions()
@@ -15686,6 +15691,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // Explicit reconnect first advances standalone-session attachment.
         // Account refresh must wait until an exit/launch has been verified.
         let attachmentHome=try CodexAccountTransitionTarget.canonicalHome(home)
+        if let loginRequestID, codexAccountTransitionStates[attachmentHome]?.waitingBeforeRestart == true {
+            // Persist one latest receipt per home before joining the existing transition.
+            try recordNativeCodexLoginRefresh(home: attachmentHome, id: loginRequestID)
+            var failures = codexNativeAttachmentFailures
+            if failures.remove(attachmentHome) != nil {
+                try store.set("codexNativeAttachmentFailures.v1", String(decoding: JSONEncoder().encode(Array(failures).sorted()), as: UTF8.self))
+                codexNativeAttachmentFailures = failures
+            }
+        }
         if try await joinCodexAccountControl(home:attachmentHome) {return}
         if CodexFeatureSupport.canAttachOpenStandaloneSessions && !CodexFeatureSupport.canUsePrivateSessionAttachment {
             await attachOfficialStandaloneCodexSessions(home:attachmentHome,allowActive:true)
@@ -15808,7 +15822,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let targets=try await codexLoginTargets()
         try Task.checkCancellation()
         guard epoch==codexAccountTransitionEpoch,!remoteInputStopped else {throw CancellationError()}
-        guard !codexAccountTransitionHeld,!agentAccounts.codexLoginActive else {throw AppError.message(codexAccountControlBlockReason() ?? "현재 연결 상태를 확인해주세요.")}
+        guard codexAccountTransitionStates[home]?.held != true,!agentAccounts.codexLoginActive else {throw AppError.message(codexAccountControlBlockReason() ?? "현재 연결 상태를 확인해주세요.")}
         guard targets.contains(where:{$0.home==home}) else {
             if let issue=codexSessionAttachments.values.filter({$0.home==home && $0.phase == .review}).sorted(by:{$0.context.session.pid<$1.context.session.pid}).first {
                 throw AppError.message("기존 세션 연결을 완료하지 못했습니다. "+issue.detail)
@@ -15818,11 +15832,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try persistCodexAccountTransitionEnabled(true)
         let requestID=loginRequestID ?? UUID().uuidString
         try recordCodexLoginRefresh(home:home,id:requestID)
-        if loginRequestID != nil {recordedNativeCodexLoginIDs.insert(requestID)}
+        if loginRequestID != nil {lastRecordedNativeCodexLoginID = requestID}
         for var state in codexSessionAttachments.values.filter({$0.home==home && $0.phase == .connected && $0.stoppedThread != nil && $0.continuationLoginRequestID==nil}) {state.continuationLoginRequestID=requestID;try saveCodexSessionAttachment(state)}
         var failures=codexNativeAttachmentFailures;failures.remove(home)
         try store.set("codexNativeAttachmentFailures.v1",String(decoding:JSONEncoder().encode(Array(failures).sorted()),as:UTF8.self));codexNativeAttachmentFailures=failures
-        codexNativeAttachmentPending.remove(home)
+        if let loginRequestID, codexNativeAttachmentPending[home] == loginRequestID { codexNativeAttachmentPending.removeValue(forKey: home) }
         codexAccountTransitionBusy=false;ownsBusy=false
         if codexAccountCheckTask != nil {codexAccountNativeWakePending=true}
         await checkCodexAccountTransitions()
@@ -15857,7 +15871,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for target in targets.sorted(by: { $0.home < $1.home }) {
                 if codexNativeAttachmentFailures.contains(target.home) || codexSessionAttachments.values.contains(where:{plan in plan.home==target.home && plan.goalBeforePause != nil && (plan.phase == .review && records.contains(where:{$0.key==plan.context.session.id}) || plan.phase == .connected && plan.stoppedThread==nil)}) {codexAccountTransitionNotice="기존 Goal의 서버 연결을 먼저 확인해주세요. 계정 전환은 보류했습니다.";continue}
                 guard !Task.isCancelled, epoch == codexAccountTransitionEpoch else { return }
-                if codexAccountCoordinators[target.home] == nil || (codexAccountCoordinators[target.home]?.target != target && (codexAccountTransitionStates[target.home]?.held != true || codexAccountTransitionStates[target.home]?.canRefreshPreparation == true)) {
+                let prior = codexAccountTransitionStates[target.home]
+                let latest = codexAccountLoginRequests[target.home]
+                let replacing = prior?.waitingBeforeRestart == true && latest != nil && latest != prior?.loginRequestID
+                if codexAccountCoordinators[target.home] == nil || (codexAccountCoordinators[target.home]?.target != target && (prior?.held != true || prior?.canRefreshPreparation == true || replacing)) {
                     let home = target.home
                     let coordinator = CodexAccountTransitionCoordinator(target: target, state: codexAccountTransitionStates[home],
                         services: codexAccountTransitionServices, save: { [weak self] state in

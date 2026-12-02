@@ -37,6 +37,32 @@ package enum TerminalProfileLaunchObservation {
 
     enum AddressChanged: Error { case directory }
 
+    // Keep the restore pending while another automation owns the host. Only retry inputs
+    // rejected before admission. An admitted mutation with a lost reply is never replayed.
+    static func input<Value>(host: String, budget: TimeInterval, body: @escaping () throws -> Value) throws -> Value {
+        try awaitAvailability {
+            do { return try AutomationIPC.shared.runInput(host: host, budget: budget, admissionWait: 5, body: body) }
+            catch let error as AutomationIPC.InputNotStarted where error.reason == .busy || error.reason == .open { return nil }
+        }
+    }
+
+    static func read<Value>(_ body: () throws -> Value) throws -> Value {
+        try awaitAvailability {
+            do { return try body() }
+            catch let error as AutomationIPC.Failure where error == .busy || error == .open { return nil }
+        }
+    }
+
+    private static func awaitAvailability<Value>(_ attempt: () throws -> Value?) throws -> Value {
+        var delay = 0.25
+        while true {
+            try Task.checkCancellation()
+            if let value = try attempt() { return value }
+            Thread.sleep(forTimeInterval: delay)
+            delay = min(1, 2 * delay)
+        }
+    }
+
     static func shellReady(_ tty: String, requiredDirectory: String?) throws -> Bool {
         let records = try NativeProcessReader.terminalRecords(tty: tty, including: 0)
         guard let shell = SessionExitRecovery.foregroundShell(in: records, tty: String(tty.dropFirst(5))) else { return false }

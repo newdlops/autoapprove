@@ -301,7 +301,9 @@ package struct TerminalProfileSlots: Decodable, Sendable {
         })();
         """
         func readWindows() throws -> Self {
-            let text = try AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
+            let text = try TerminalProfileLaunchObservation.read {
+                try AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
+            }
             return try JSONDecoder().decode(Self.self, from: Data(text.utf8))
         }
         let owner = try? TerminalProcessLookup.running()
@@ -464,7 +466,9 @@ public enum TerminalProfileTabOpener {
             let owner = try TerminalProcessLookup.running()
             let reader = try TerminalNativeTabReader.terminal(owner: owner)
             func run(_ body: String) throws -> String {
-                try AutomationScript.run(body, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
+                try TerminalProfileLaunchObservation.read {
+                    try AutomationScript.run(body, app: "Terminal", denied: .permissionDenied, timeout: 6, readOnly: true)
+                }
             }
             let initial: Prepared
             var before: Set<UInt32>
@@ -492,7 +496,7 @@ public enum TerminalProfileTabOpener {
                             if postedAction.withLock({ $0 }) { remember(state); posted = true }
                         }
                         do {
-                            try AutomationIPC.shared.runInput(host: "Terminal", budget: 6, admissionWait: 5) {
+                            try TerminalProfileLaunchObservation.input(host: "Terminal", budget: 6) {
                                 try reader.newTab(in: initial.windowID, windows: windows) {
                                     postedAction.withLock { $0 = true }
                                 }

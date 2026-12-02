@@ -148,9 +148,9 @@ extension ApprovalTests {
             try expectEqual(calls.filter {($0 as? String)==command}.count,1)
             try expect(!calls.contains("activate"))
             context.evaluateScript("fixtureApp.frontmost=()=>true;fixtureApp.windows=()=>[{}];")
-            let paused=try JSONSerialization.jsonObject(with:Data(context.evaluateScript(try TerminalProfileLauncher.script(entry))!.toString()!.utf8)) as! [String:Any]
-            try expectEqual(paused["commandAttempted"] as? Bool,false)
-            try expectEqual(calls.filter {($0 as? String)==command}.count,1)
+            let foreground=try JSONSerialization.jsonObject(with:Data(context.evaluateScript(try TerminalProfileLauncher.script(entry))!.toString()!.utf8)) as! [String:Any]
+            try expectEqual(foreground["tty"] as? String,"/dev/ttys099")
+            try expectEqual(calls.filter {($0 as? String)==command}.count,2)
             try expect(calls.contains(host == .terminal ? "com.apple.Terminal":"com.googlecode.iterm2"))
         }
         entry.host = .terminal

@@ -602,8 +602,6 @@ public enum TerminalProfileLauncher {
             return """
             (()=>{
               const app=Application('com.googlecode.iterm2');
-              if(app.running() && app.frontmost() && app.windows().length)
-                return JSON.stringify({error:'iTerm2에서 작업 중입니다. 다른 앱으로 이동한 뒤 새 창 복원을 다시 시도해주세요.',commandAttempted:false});
               const window=app.createWindowWithDefaultProfile({command:\(command)});
               return JSON.stringify({tty:window.currentSession().tty()});
             })();
@@ -619,7 +617,7 @@ public enum TerminalProfileLauncher {
             return """
             (()=>{
               const app=Application('com.apple.Terminal'),target=\(target),settings=\(settings),title=\(title);
-              \(AutomationScript.terminalSelectionGuard)
+              \(AutomationScript.terminalTypingGuard)
               \(TerminalProfileScriptQueries.inventory)
               let commandAttempted=false;
               try {
@@ -633,7 +631,7 @@ public enum TerminalProfileLauncher {
                 if(line.slice(prompt.index+prompt[0].length).trim()!=='')throw Error('대상 탭에 입력 중인 내용이 있습니다.');
                 const profile=settings===null ? null:app.settingsSets.byName(settings);
                 if(profile!==null&&!profile.exists())throw Error('저장한 Terminal 설정 프로필이 없습니다.');
-                if(!preservesSelection(target))return JSON.stringify({waiting:true,commandAttempted:false,error:'다른 Terminal 탭을 사용 중이어서 원래 탭에 복원 명령을 보내지 않았습니다.'});
+                if(inputHeld(target))return JSON.stringify({waiting:true,commandAttempted:false,error:'대상 탭의 키보드 입력이 끝나기를 기다립니다.'});
                 if(profile!==null && tab.currentSettings().name()!==settings)tab.currentSettings=profile;
                 if(title!==null && tab.customTitle()!==title)tab.customTitle=title;
                 if(tab.tty()!==target || tab.busy() || String(tab.contents()).trimEnd().split(/\\r?\\n/).pop().trim()!==line)
@@ -648,7 +646,7 @@ public enum TerminalProfileLauncher {
         return """
         (()=>{
           const app=Application('com.apple.Terminal'),target=\(target),settings=\(settings),title=\(title);
-          \(AutomationScript.terminalSelectionGuard)
+          \(AutomationScript.terminalTypingGuard)
           let stage='Terminal 연결 준비',commandAttempted=false;
           try {
           const profile=settings===null ? null:app.settingsSets.byName(settings);
@@ -661,11 +659,10 @@ public enum TerminalProfileLauncher {
             if(tab.busy() || !processes.length || !processes.every(p=>/^(?:-?(?:zsh|bash|sh|fish|tcsh|csh|dash|ksh)|login)$/.test(String(p).trim().split(/\\s+/)[0].split('/').pop())))throw Error('새 탭에서 다른 작업이 실행 중이어서 대화 명령을 보내지 않았습니다.');
             if(profile!==null)tab.currentSettings=profile;
             if(title!==null)tab.customTitle=title;
-            if(!preservesSelection(target))throw Error('다른 Terminal 탭을 사용 중입니다. 대상 탭의 명령 전송을 보류했습니다.');
+            if(inputHeld(target))throw Error('대상 탭에서 입력 중입니다.');
             stage='대화 명령 전달';commandAttempted=true;
             app.doScript(\(command),{in:tab});
           }else{
-            if(app.running() && app.frontmost() && app.windows().length)throw Error('Terminal에서 작업 중입니다. 다른 앱으로 이동한 뒤 새 창 복원을 다시 시도해주세요.');
             stage='새 창에 대화 명령 전달';commandAttempted=true;
             tab=app.doScript(\(command));
             if(profile!==null)tab.currentSettings=profile;

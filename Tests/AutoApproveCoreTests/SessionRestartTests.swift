@@ -127,8 +127,14 @@ extension ApprovalTests {
         try expectEqual(restarts, 0)
         await coordinator.check(now: start.addingTimeInterval(2))
         try expectEqual(stopped.sorted(), ["a", "b"], "The same interrupt must not be sent twice")
+        threads.removeLast()
+        let latestLogin = UUID().uuidString
+        await coordinator.check(now: start.addingTimeInterval(2), loginRequestID: latestLogin)
+        try expectEqual(coordinator.state.loginRequestID, latestLogin)
+        try expectEqual(coordinator.state.reservations, ["a": "turn-a"])
+        await coordinator.check(now: start.addingTimeInterval(2), loginRequestID: latestLogin)
+        try expectEqual(stopped.sorted(), ["a", "b"])
         threads[0].active = false
-        threads[1].active = false
         await coordinator.check(now: start.addingTimeInterval(3))
         try expectEqual(restarts, 1)
         try expectEqual(idleChecks, 1)

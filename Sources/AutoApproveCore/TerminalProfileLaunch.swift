@@ -19,7 +19,6 @@ extension TerminalProfileLauncher {
           try {
             if(settings!==null&&!app.settingsSets.byName(settings).exists())throw Error('저장한 Terminal 설정 프로필이 없습니다.');
             const before=app.running()?inventory():[];
-            if(before.length && app.frontmost())throw Error('Terminal에서 작업 중입니다. 다른 앱으로 이동한 뒤 새 창 복원을 다시 시도해주세요.');
             commandAttempted=true;
             const tty=app.doScript('').tty();
             const row=uniqueRow(inventory(),tty);
@@ -139,7 +138,7 @@ extension TerminalProfileLauncher {
                                    execute: (@Sendable (String,TerminalProfileEntry.Host) throws -> String)? = nil) throws -> Reply {
         try Task.checkCancellation()
         let host = entry.host == .iterm ? "iTerm2" : "Terminal"
-        let data = try AutomationIPC.shared.runInput(host:host, budget:8, admissionWait:5) {
+        let data = try TerminalProfileLaunchObservation.input(host:host, budget:8) {
             if let target {
                 guard let owner = target.owner, TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
                 if target.requiredDirectory != nil,

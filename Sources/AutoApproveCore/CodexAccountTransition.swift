@@ -100,10 +100,11 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
     public var resumeReservations:[String:String]?
     public var resumeResults:[String:CodexAccountContinuationResult]?
     public var held: Bool { [.stopping, .waiting, .restarting, .reconnecting, .resuming, .review].contains(phase) }
-    var canRefreshPreparation: Bool {
-        [.review, .stopping, .waiting].contains(phase) && !restartReserved && reservations.isEmpty &&
+    var waitingBeforeRestart: Bool {
+        [.review, .stopping, .waiting].contains(phase) && !restartReserved &&
             resumeServerID == nil && (resumeReservations ?? [:]).isEmpty
     }
+    var canRefreshPreparation: Bool { waitingBeforeRestart && reservations.isEmpty }
     public var canCancel: Bool { held && ![.restarting, .reconnecting].contains(phase) }
     var prioritizesInterruption: Bool { loginRequestID != nil || priorityRequested == true }
     public init() {}
@@ -135,6 +136,50 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             let observe = idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
             let observed = try await observe(target)
             try Task.checkCancellation()
+            let replacesWaitingLogin = explicitLogin && state.waitingBeforeRestart
+            if !state.held || replacesWaitingLogin {
+                if state.phase == .cancelled, !explicitLogin, observed.savedAccount == nil || observed.savedAccount == state.account { return }
+                guard let account = observed.savedAccount, account != observed.serverAccount || explicitLogin else {
+                    // Preserve the completion summary until a later account
+                    // change. Token refresh/session-id rotation is not a change.
+                    if !state.held, state.phase != .complete {
+                        state = .init()
+                        state.detail = observed.savedAccount == nil ? "로그인 완료를 기다립니다. 실행 중인 작업은 유지합니다." : "현재 로그인과 서버 계정이 같습니다."
+                        changed(state)
+                    }
+                    return
+                }
+                var next = CodexAccountTransitionState()
+                next.phase = .stopping; next.account = account; next.serverID = observed.serverID
+                next.originalAccount = observed.serverAccount; next.loginRequestID = loginRequestID
+                next.resumeEnabled=services.resume != nil
+                next.threads = observed.threads.sorted { $0.id < $1.id }
+                if replacesWaitingLogin, state.serverID == observed.serverID {
+                    // Preserve receipts for the same turn only. Old, unloaded threads cannot block the new login.
+                    for index in next.threads.indices {
+                        let current = next.threads[index]
+                        guard state.reservations[current.id] == current.stopToken else { continue }
+                        next.reservations[current.id] = current.stopToken
+                        if let original = state.threads.first(where: { $0.id == current.id && $0.stopToken == current.stopToken }) {
+                            next.threads[index] = original
+                        }
+                    }
+                }
+                for original in preStoppedGoals {
+                    guard let i=next.threads.firstIndex(where:{$0.id==original.id}),let prior=original.goal,prior.status == .active,
+                          !next.threads[i].active,next.threads[i].blocker==nil,next.threads[i].turnID==original.turnID,
+                          let goal=next.threads[i].goal,goal.status == .paused,goal.threadId==prior.threadId,goal.createdAt==prior.createdAt,goal.objective==prior.objective,goal.tokenBudget==prior.tokenBudget,
+                          prior.instanceID==nil || goal.instanceID==prior.instanceID else{continue}
+                    next.threads[i]=original;next.reservations[original.id]=original.stopToken
+                }
+                next.witnesses = target.witnesses; next.since = now
+                next.continuationHolds=observed.threads.filter{!$0.active}.reduce(into:[:]){$0[$1.id]=$1.stopToken}
+                next.detail = "계정 변경 감지 · \(next.threads.count)개 대화의 중단을 준비 중"
+                state = next
+                // Publishing the hold comes before any side effect. The next
+                // check gives the engine time to drain its pending input jobs.
+                changed(state); try persist(); return
+            }
             // Before any interrupt or restart, a changed list can be sampled again.
             // Newly active turns wait for idle rather than inheriting an old interrupt request.
             if state.canRefreshPreparation, observed.savedAccount == state.account,
@@ -216,38 +261,6 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 }
                 state.detail = "새 계정과 기존 대화 재연결 확인 중 · \(state.verified)/\(state.witnesses.count)개"
                 changed(state); return
-            }
-            if !state.held {
-                if state.phase == .cancelled, !explicitLogin, observed.savedAccount == nil || observed.savedAccount == state.account { return }
-                guard let account = observed.savedAccount, account != observed.serverAccount || explicitLogin else {
-                    // Preserve the completion summary until a later account
-                    // change. Token refresh/session-id rotation is not a change.
-                    if state.phase != .complete {
-                        state = .init()
-                        state.detail = observed.savedAccount == nil ? "로그인 완료를 기다립니다. 실행 중인 작업은 유지합니다." : "현재 로그인과 서버 계정이 같습니다."
-                        changed(state)
-                    }
-                    return
-                }
-                var next = CodexAccountTransitionState()
-                next.phase = .stopping; next.account = account; next.serverID = observed.serverID
-                next.originalAccount = observed.serverAccount; next.loginRequestID = loginRequestID
-                next.resumeEnabled=services.resume != nil
-                next.threads = observed.threads.sorted { $0.id < $1.id }
-                for original in preStoppedGoals {
-                    guard let i=next.threads.firstIndex(where:{$0.id==original.id}),let prior=original.goal,prior.status == .active,
-                          !next.threads[i].active,next.threads[i].blocker==nil,next.threads[i].turnID==original.turnID,
-                          let goal=next.threads[i].goal,goal.status == .paused,goal.threadId==prior.threadId,goal.createdAt==prior.createdAt,goal.objective==prior.objective,goal.tokenBudget==prior.tokenBudget,
-                          prior.instanceID==nil || goal.instanceID==prior.instanceID else{continue}
-                    next.threads[i]=original;next.reservations[original.id]=original.stopToken
-                }
-                next.witnesses = target.witnesses; next.since = now
-                next.continuationHolds=observed.threads.filter{!$0.active}.reduce(into:[:]){$0[$1.id]=$1.stopToken}
-                next.detail = "계정 변경 감지 · \(next.threads.count)개 대화의 중단을 준비 중"
-                state = next
-                // Publishing the hold comes before any side effect. The next
-                // check gives the engine time to drain its pending input jobs.
-                changed(state); try persist(); return
             }
             try validate(observed)
             var continuationHolds=state.continuationHolds ?? [:]

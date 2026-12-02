@@ -263,7 +263,7 @@ public final class TerminalNativeTabReader:@unchecked Sendable {
                 if action != nil { break }
             }
         }
-        guard let action, try (services.foreground(ownerPID) ? isMainWindow() : !usesMenu) else {
+        guard let action, try (!usesMenu || (services.foreground(ownerPID) && isMainWindow())) else {
             throw AppError.message("원래 Terminal 창에서 새 탭을 열 수 있을 때 다시 시도합니다.")
         }
         try check()
