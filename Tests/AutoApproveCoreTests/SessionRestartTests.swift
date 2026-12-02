@@ -121,7 +121,7 @@ extension ApprovalTests {
         try expectEqual(coordinator.state.phase, .ready)
         try expectEqual(idleChecks, 1)
         await coordinator.check(now: start, loginRequestID: UUID().uuidString)
-        try expect(stopped.isEmpty, "The first check must publish the input hold")
+        try expectEqual(stopped.sorted(), ["a", "b"], "Dispatch every active turn in the login check")
         await coordinator.check(now: start.addingTimeInterval(1))
         try expectEqual(stopped.sorted(), ["a", "b"])
         try expectEqual(restarts, 0)

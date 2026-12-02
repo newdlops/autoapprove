@@ -127,7 +127,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             self.state.detail = "이전 전환 결과를 확인해주세요. 중단·서버 전환 명령을 다시 보내지 않았습니다."
         }
     }
-    public func check(now: Date = Date(), loginRequestID: String? = nil,preStoppedGoals:[CodexAccountTransitionThread]=[]) async {
+    public func check(now: Date = Date(), loginRequestID: String? = nil,preStoppedGoals:[CodexAccountTransitionThread]=[], inputsDrained: () -> Bool = { true }) async {
         guard !checking else { return }
         checking = true; defer { checking = false }
         do {
@@ -139,6 +139,9 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             let replacesWaitingLogin = explicitLogin && state.waitingBeforeRestart
             if !state.held || replacesWaitingLogin {
                 if state.phase == .cancelled, !explicitLogin, observed.savedAccount == nil || observed.savedAccount == state.account { return }
+                if explicitLogin && observed.savedAccount == nil {
+                    throw AppError.message("선택한 Codex 홈에서 새 로그인 계정을 아직 확인하지 못했습니다. 확인되는 즉시 전환을 계속합니다.")
+                }
                 guard let account = observed.savedAccount, account != observed.serverAccount || explicitLogin else {
                     // Preserve the completion summary until a later account
                     // change. Token refresh/session-id rotation is not a change.
@@ -152,6 +155,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 var next = CodexAccountTransitionState()
                 next.phase = .stopping; next.account = account; next.serverID = observed.serverID
                 next.originalAccount = observed.serverAccount; next.loginRequestID = loginRequestID
+                next.priorityRequested = true
                 next.resumeEnabled=services.resume != nil
                 next.threads = observed.threads.sorted { $0.id < $1.id }
                 if replacesWaitingLogin, state.serverID == observed.serverID {
@@ -176,9 +180,9 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 next.continuationHolds=observed.threads.filter{!$0.active}.reduce(into:[:]){$0[$1.id]=$1.stopToken}
                 next.detail = "계정 변경 감지 · \(next.threads.count)개 대화의 중단을 준비 중"
                 state = next
-                // Publishing the hold comes before any side effect. The next
-                // check gives the engine time to drain its pending input jobs.
-                changed(state); try persist(); return
+                // Publish the hold before dispatch. Reuse this observation when input has drained.
+                try persist()
+                guard observed.threads.contains(where: \.needsQuiescence), inputsDrained() else { return }
             }
             // Before any interrupt or restart, a changed list can be sampled again.
             // Newly active turns wait for idle rather than inheriting an old interrupt request.

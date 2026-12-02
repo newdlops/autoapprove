@@ -42,7 +42,7 @@ private struct AccountTransitionPreview: View {
         case .complete: state.detail = "새 로그인으로 기존 창 24개 연결 · 중단 작업 12개 이어가기 완료. 원래 대기 중이던 대화는 유지합니다."
         case .review: state.detail = "서버 전환 뒤 기존 창 12/24개의 연결만 확인했습니다. 같은 요청을 반복하지 말고 Mac에서 나머지 대화를 확인해주세요."
         case .unsupported: state.detail = "공식 관리형 Codex 0.166.0 이상과 같은 버전의 CLI가 필요합니다. 현재 실행 방식은 자동 전환을 지원하지 않습니다."
-        default: state.detail = "작업을 순차 중단하고 실제 대기 상태를 확인합니다. 작성 중인 입력과 원래 창은 유지합니다."
+        default: state.detail = "실행 중인 작업에 중단을 요청하고 중단 결과를 확인합니다. 작성 중인 입력과 원래 창은 유지합니다."
         }
         return state
     }
@@ -58,8 +58,8 @@ private struct AccountTransitionPreview: View {
                 let view = ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Codex 계정 전환", systemImage: "command").font(.headline).foregroundStyle(.primary)
-                        CodexAccountTransitionSettings(enabled: phase != .ready, busy: false,
-                            states: phase == .ready ? [:] : ["/fixture/긴 프로젝트 이름/" + String(repeating: "nested-folder/", count: 12): AccountTransitionPreview.state(phase)],
+                        CodexAccountTransitionSettings(enabled: true, busy: false,
+                            states: phase == .ready ? Dictionary(uniqueKeysWithValues: (1...5).map { ("/fixture/idle-\($0)", CodexAccountTransitionState()) }) : ["/fixture/긴 프로젝트 이름/" + String(repeating: "nested-folder/", count: 12): AccountTransitionPreview.state(phase)],
                             notice: nil, error: nil, setEnabled: { _ in }, check: {}, cancel: { _ in })
                     }.font(.callout).foregroundStyle(.secondary).padding(24)
                 }.frame(width: 600, height: 660).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, scheme)

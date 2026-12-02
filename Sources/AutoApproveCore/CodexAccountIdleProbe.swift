@@ -42,6 +42,20 @@ final class CodexAccountIdleProbe: @unchecked Sendable {
         }
     }
 
+    struct CredentialStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let seconds: Int
+        let nanoseconds: Int
+    }
+
+    static func credentialStamp(_ home: String) -> CredentialStamp? {
+        var info = stat()
+        guard lstat(home + "/auth.json", &info) == 0 else { return nil }
+        return CredentialStamp(device: info.st_dev, inode: info.st_ino,
+                               seconds: info.st_ctimespec.tv_sec, nanoseconds: info.st_ctimespec.tv_nsec)
+    }
+
     private struct Entry {
         let environment: Environment
         let serverID: String

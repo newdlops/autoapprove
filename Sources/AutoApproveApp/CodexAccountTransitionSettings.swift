@@ -11,17 +11,21 @@ struct CodexAccountTransitionSettings: View {
     let check: () -> Void
     let cancel: (String) -> Void
     var body: some View {
+        let transitionHomes = states.keys.filter { states[$0]?.phase != .ready }.sorted()
         VStack(alignment: .leading, spacing: 12) {
             Toggle("계정 변경 시 같은 대화로 자동 전환", isOn: Binding(get: { enabled }, set: setEnabled))
                 .toggleStyle(.switch).disabled(busy)
-                .help("다른 터미널에서 codex login으로 바꾼 계정을 확인합니다. 작업을 순차 중단하고 공통 서버를 전환하며, 창·탭은 유지합니다. 기본은 꺼짐입니다.")
-            Text("로그인 변경을 감지하면 작업을 하나씩 중단합니다. 새 로그인으로 서버를 전환하고 기존 창·대화를 확인한 뒤, 전환으로 중단한 작업만 이어갑니다.")
+                .help("다른 터미널에서 codex login으로 바꾼 계정을 확인합니다. 실행 중인 작업에 중단을 요청하고 공통 서버를 전환하며, 창·탭은 유지합니다. 기본은 꺼짐입니다.")
+            Text("로그인 변경을 감지하면 대상 서버에서 실행 중인 작업에 함께 중단을 요청합니다. 새 로그인으로 서버를 전환하고 기존 창·대화를 확인한 뒤, 전환으로 중단한 작업만 이어갑니다.")
                 .fixedSize(horizontal: false, vertical: true)
-            if !enabled, states.isEmpty {
+            if transitionHomes.isEmpty, enabled {
+                Label("계정 변경 감지 중 · 진행 중인 전환 없음", systemImage: "checkmark.circle")
+                    .font(.caption)
+            } else if transitionHomes.isEmpty {
                 Label("꺼짐 · 자동으로 계정을 바꾸거나 작업을 중단하지 않습니다.", systemImage: "pause.circle")
                     .font(.caption)
             }
-            ForEach(states.keys.sorted(), id: \.self) { home in
+            ForEach(transitionHomes, id: \.self) { home in
                 if let state = states[home] {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {

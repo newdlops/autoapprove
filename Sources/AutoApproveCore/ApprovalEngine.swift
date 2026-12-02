@@ -658,6 +658,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var codexAccountMembershipRefreshTask:Task<Void,Never>?
     private var codexAccountTransitionTask: Task<Void, Never>?
     private var codexAccountCheckTask:Task<Void,Never>?
+    private var recentlyChangedCodexHomes: Set<String> = []
     private var codexAccountNativeWakePending=false
     private let codexAccountTransitionSignal=RemoteTerminalChangeSignal()
     private var codexAccountTransitionEpoch = UUID()
@@ -15702,18 +15703,25 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         if try await joinCodexAccountControl(home:attachmentHome) {return}
         if CodexFeatureSupport.canAttachOpenStandaloneSessions && !CodexFeatureSupport.canUsePrivateSessionAttachment {
-            await attachOfficialStandaloneCodexSessions(home:attachmentHome,allowActive:true)
+            let reader = processReader
+            func hasStandaloneClients() async throws -> Bool {
+                try await Task.detached(priority: .utility) {
+                    try reader().contains { record in
+                        guard record.agent == .codex, record.tty != "??" else { return false }
+                        let environment = ProcessEnvironment.read(record, names: ["HOME", "CODEX_HOME"])
+                        let home = environment?["CODEX_HOME"] ?? environment?["HOME"].map { $0 + "/.codex" }
+                        return home.flatMap { try? CodexAccountTransitionTarget.canonicalHome($0) } == attachmentHome &&
+                            CodexServerLocation.connectedHome(pid: record.pid, hints: [attachmentHome]) == nil
+                    }
+                }.value
+            }
+            let hasStandalone = try await hasStandaloneClients()
+            if hasStandalone {
+                await attachOfficialStandaloneCodexSessions(home:attachmentHome,allowActive:true)
+            }
             let pending=try cohortRestartDriver().active().filter{($0.plan.sourceHome==attachmentHome || $0.plan.destinationHome==attachmentHome) && $0.phase != .captured}
             guard pending.isEmpty else{throw AppError.message("현재 세션의 재연결을 먼저 마쳐주세요. 저장된 복원 단계에서 계속할 수 있습니다.")}
-            let reader=processReader
-            let remaining=try await Task.detached(priority:.utility){try reader().filter{record in
-                guard record.agent == .codex,record.tty != "??" else{return false}
-                let environment=ProcessEnvironment.read(record,names:["HOME","CODEX_HOME"])
-                let home=environment?["CODEX_HOME"] ?? environment?["HOME"].map({$0+"/.codex"})
-                return home.flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}==attachmentHome &&
-                    CodexServerLocation.connectedHome(pid:record.pid,hints:[attachmentHome])==nil
-            }}.value
-            guard remaining.isEmpty else{throw AppError.message("원래 독립 세션의 입력·질문 상태를 확인한 뒤 재연결해주세요. "+(codexSessionAttachmentNotice ?? "기존 실행을 유지했습니다."))}
+            if hasStandalone, try await hasStandaloneClients() {throw AppError.message("원래 독립 세션의 입력·질문 상태를 확인한 뒤 재연결해주세요. "+(codexSessionAttachmentNotice ?? "기존 실행을 유지했습니다."))}
             try await reconnectCodexManagedLogin(home:attachmentHome,loginRequestID:loginRequestID)
             return
         }
@@ -15844,8 +15852,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     private func performCodexAccountTransitionCheck(epoch:UUID) async {
         guard epoch==codexAccountTransitionEpoch else{return}
-        guard !remoteInputStopped, !codexAccountTransitionBusy,codexNativeAttachmentPending.isEmpty,
-              !codexSessionAttachments.values.contains(where:{[.needsPause,.pauseReserved,.waitingPause,.needsTab,.tabReserved,.exitReserved,.waitingShell,.launchReserved,.verifying].contains($0.phase)}),
+        guard !remoteInputStopped, !codexAccountTransitionBusy,
               codexAccountTransitionEnabled || codexAccountTransitionHeld else { return }
         codexAccountTransitionBusy = true; defer {if epoch==codexAccountTransitionEpoch {codexAccountTransitionBusy = false}}
         do {
@@ -15859,16 +15866,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let covered = targets.reduce(0) { $0 + $1.witnesses.count }
             let homes=Set(targets.map(\.home))
             let journal=codexAccountTransitionStates.filter {home,state in
-                homes.contains(home) || state.phase != .unsupported || state.restartReserved || !state.reservations.isEmpty || !(state.resumeReservations ?? [:]).isEmpty || !state.threads.isEmpty || !state.witnesses.isEmpty
+                guard state.phase != .ready else { return false }
+                return homes.contains(home) || state.phase != .unsupported || state.restartReserved || !state.reservations.isEmpty || !(state.resumeReservations ?? [:]).isEmpty || !state.threads.isEmpty || !state.witnesses.isEmpty
             }
             if journal.count != codexAccountTransitionStates.count {
                 try store.set(Self.codexAccountJournalKey,String(decoding:JSONEncoder().encode(journal),as:UTF8.self))
                 codexAccountTransitionStates=journal
-                codexAccountCoordinators=codexAccountCoordinators.filter{journal[$0.key] != nil}
             }
+            codexAccountCoordinators = codexAccountCoordinators.filter { homes.contains($0.key) || journal[$0.key] != nil }
             codexAccountTransitionNotice = targets.isEmpty ? "관리형 Codex 서버 연결을 아직 확인하지 못했습니다. 실행 중인 Codex를 유지하고 연결을 다시 확인해주세요."
                 : visible > covered ? "Codex \(visible - covered)개는 관리형 서버 연결을 확인하지 못해 자동 전환에서 제외했습니다." : nil
-            for target in targets.sorted(by: { $0.home < $1.home }) {
+            func priority(_ target: CodexAccountTransitionTarget) -> Int {
+                let state = codexAccountTransitionStates[target.home]
+                if let receipt = codexAccountLoginRequests[target.home], receipt != state?.loginRequestID { return 0 }
+                if recentlyChangedCodexHomes.contains(target.home) { return 1 }
+                return state?.held == true ? 2 : 3
+            }
+            for target in targets.sorted(by: { (priority($0), $0.home) < (priority($1), $1.home) }) {
+                if codexNativeAttachmentPending[target.home] != nil || codexSessionAttachments.values.contains(where: {
+                    $0.home == target.home && [.needsPause,.pauseReserved,.waitingPause,.needsTab,.tabReserved,.exitReserved,.waitingShell,.launchReserved,.verifying].contains($0.phase)
+                }) { continue }
                 if codexNativeAttachmentFailures.contains(target.home) || codexSessionAttachments.values.contains(where:{plan in plan.home==target.home && plan.goalBeforePause != nil && (plan.phase == .review && records.contains(where:{$0.key==plan.context.session.id}) || plan.phase == .connected && plan.stoppedThread==nil)}) {codexAccountTransitionNotice="기존 Goal의 서버 연결을 먼저 확인해주세요. 계정 전환은 보류했습니다.";continue}
                 guard !Task.isCancelled, epoch == codexAccountTransitionEpoch else { return }
                 let prior = codexAccountTransitionStates[target.home]
@@ -15879,12 +15896,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     let coordinator = CodexAccountTransitionCoordinator(target: target, state: codexAccountTransitionStates[home],
                         services: codexAccountTransitionServices, save: { [weak self] state in
                             guard let self, epoch == self.codexAccountTransitionEpoch else { throw CancellationError() }
-                            var journal = self.codexAccountTransitionStates; journal[home] = state
+                            var journal = self.codexAccountTransitionStates; journal[home] = state.phase == .ready ? nil : state
                             try self.store.set(Self.codexAccountJournalKey, String(decoding: JSONEncoder().encode(journal), as: UTF8.self))
                         }, changed: { [weak self] state in
                             guard let self, epoch == self.codexAccountTransitionEpoch else { return }
                             let previous=self.codexAccountTransitionStates[home]
-                            self.codexAccountTransitionStates[home] = state
+                            if state.phase == .ready, previous == nil { return }
+                            self.codexAccountTransitionStates[home] = state.phase == .ready ? nil : state
                             if previous?.phase != state.phase {self.invalidateCodexAccountInspection(home:home)}
                             if previous?.held != true, state.held {
                                 self.holdCodexAccountInputs(home:home)
@@ -15892,7 +15910,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             }
                         })
                     codexAccountCoordinators[home] = coordinator
-                    codexAccountTransitionStates[home] = coordinator.state
+                    if coordinator.state.phase != .ready { codexAccountTransitionStates[home] = coordinator.state }
                 }
                 // A cancelled task cannot retract bytes already dispatched.
                 // Drain all owned input transports before interrupting a turn.
@@ -15907,7 +15925,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     try recordNativeCodexLoginRefresh(home:target.home,id:id)
                 }
                 let stopped=codexSessionAttachments.values.filter{$0.home==target.home && $0.phase == .connected && $0.continuationLoginRequestID != nil && $0.continuationLoginRequestID==codexAccountLoginRequests[target.home]}.compactMap(\.stoppedThread)
-                await codexAccountCoordinators[target.home]?.check(loginRequestID:codexAccountLoginRequests[target.home],preStoppedGoals:stopped)
+                await codexAccountCoordinators[target.home]?.check(loginRequestID:codexAccountLoginRequests[target.home],preStoppedGoals:stopped, inputsDrained:{ self.codexAccountInputsDrained(home:target.home) })
             }
             for home in codexAccountTransitionStates.keys where codexAccountTransitionStates[home]?.held == true && !targets.contains(where: { $0.home == home }) {
                 let detail = "원래 Codex 서버·창을 찾지 못했습니다. 자동 명령을 반복하지 않고 대기합니다."
@@ -15968,9 +15986,28 @@ private struct ScreenAnalysisStorageKey: Hashable {
         codexAccountTransitionTask = Task { [weak self] in
             await observation.waitForChange(timeout:0)
             while !Task.isCancelled, let self {
+                let revision = self.codexAccountTransitionSignal.revision
                 await self.checkCodexAccountTransitions()
-                let delay: Double = self.codexAccountTransitionHeld && !self.codexAccountTransitionStates.values.allSatisfy({ !$0.held || $0.phase == .review }) ? 2 : 30
-                await observation.waitForChange(timeout:delay)
+                if self.codexAccountTransitionSignal.revision != revision { continue }
+                if self.codexAccountTransitionHeld || !self.codexAccountTransitionEnabled {
+                    let needsFollowup = self.codexAccountTransitionStates.values.contains { $0.held && $0.phase != .review }
+                    await observation.waitForChange(timeout: needsFollowup ? 2 : 30)
+                    continue
+                }
+                // Only compare credential-file metadata between full checks. A native login
+                // wakes the same observer directly. Keychain-only changes use the full check.
+                let homes = self.codexAccountObservedTargets.map(\.home)
+                let baseline = homes.map(CodexAccountIdleProbe.credentialStamp)
+                let clock = ProcessInfo.processInfo
+                let deadline = clock.systemUptime + 30
+                self.recentlyChangedCodexHomes.removeAll()
+                repeat {
+                    await observation.waitForChange(timeout: min(2, max(0, deadline - clock.systemUptime)))
+                    if Task.isCancelled || self.codexAccountTransitionSignal.revision != revision || !self.codexAccountTransitionEnabled { break }
+                    self.recentlyChangedCodexHomes = Set(homes.indices.compactMap { index in
+                        CodexAccountIdleProbe.credentialStamp(homes[index]) == baseline[index] ? nil : homes[index]
+                    })
+                } while self.recentlyChangedCodexHomes.isEmpty && clock.systemUptime < deadline
             }
         }
     }
