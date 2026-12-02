@@ -8,6 +8,51 @@ import AppKit
 import Combine
 import AutoApproveCore
 
+private enum SessionListSort: String, CaseIterable {
+    case manual, project, client, model, effort, speed
+
+    var title: String {
+        switch self {
+        case .manual: "사용자 순서"
+        case .project: "프로젝트명"
+        case .client: "클라이언트"
+        case .model: "모델"
+        case .effort: "추론 수준"
+        case .speed: "속도"
+        }
+    }
+
+    func arrange(_ sessions: [AgentSession], ascending: Bool,
+                 settings: (String) -> SessionGroupModelSettings?) -> [AgentSession] {
+        func sorted<Key>(by key: (AgentSession) -> Key?, less: (Key, Key) -> Bool) -> [AgentSession] {
+            sessions.map { (session: $0, value: key($0)) }.sorted { a, b in
+                guard let left = a.value else { return false }
+                guard let right = b.value else { return true }
+                return ascending ? less(left, right) : less(right, left)
+            }.map(\.session)
+        }
+        func precedes(_ lhs: String, _ rhs: String) -> Bool {
+            lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
+        switch self {
+        case .manual: return sessions
+        case .project: return sorted(by: { $0.project }, less: precedes)
+        case .client: return sorted(by: { $0.agent.title }, less: precedes)
+        case .model: return sorted(by: { settings($0.id)?.model }, less: precedes)
+        case .effort:
+            let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+            return sorted(by: { session in
+                settings(session.id)?.reasoningEffort.flatMap { levels.firstIndex(of: $0.lowercased()) }
+            }, less: <)
+        case .speed:
+            let tiers = ["default": 0, "standard": 0, "priority": 1, "fast": 1, "ultrafast": 2]
+            return sorted(by: { session in
+                settings(session.id)?.serviceTier.flatMap { tiers[$0.lowercased()] }
+            }, less: <)
+        }
+    }
+}
+
 @MainActor struct SessionWindow: View {
     let engine: ApprovalEngine
     let notifications: QuestionNotifications
@@ -27,6 +72,10 @@ import AutoApproveCore
     /// Collapsed group and member rows, kept across launches. Everything starts expanded.
     @AppStorage("sessionListCollapsed") private var collapsedRows = ""
     @AppStorage("sessionListGroupOrder") private var savedGroupOrder = ""
+    @AppStorage("sessionListSort") private var sort: SessionListSort = .manual
+    @AppStorage("sessionListSortAscending") private var ascending = true
+    @AppStorage("sessionListGroupByClient") private var groupByClient = false
+    private var manualLayout: Bool { sort == .manual && !groupByClient }
     @State private var confirmingRestart: [String]?
     @State private var confirmingMCP: [String]?
     @State private var restartForMCP = false
@@ -143,6 +192,7 @@ import AutoApproveCore
                         Text("\(visible.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             .help("현재 검색·필터에 맞는 Claude Code·Codex 세션 수입니다. ⌘ 키를 누르고 클릭하면 여러 세션을 선택할 수 있습니다.")
                         Spacer()
+                        sortMenu
                         Picker("세션 필터", selection: $filter) {
                             ForEach(["전체", "대기 중", "자동 승인", "확인 필요", "연결 필요"], id: \.self) { Text($0) }
                         }.labelsHidden().frame(width: 110)
@@ -172,13 +222,25 @@ import AutoApproveCore
                                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        let tree = SessionListTree.build(visible)
+                        let rows = sort.arrange(visible, ascending: ascending, settings: viewUpdates.displayValue)
+                        let byClient = groupByClient ? Dictionary(grouping: rows, by: \.agent) : [:]
+                        let clients = byClient.keys.sorted {
+                            let order = $0.title.localizedStandardCompare($1.title)
+                            return sort == .client && !ascending ? order == .orderedDescending : order == .orderedAscending
+                        }
+                        let tree = SessionListTree.build(manualLayout ? rows : [])
                         let displayed = tree.ungrouped
                         let groupIDs = orderedGroupIDs()
                         let groupsByID = Dictionary(uniqueKeysWithValues: tree.groups.map { ($0.id, $0) })
                         let groups = groupIDs.compactMap { groupsByID[$0] }
                         List(selection: $selection) {
-                            if tree.groups.isEmpty {
+                            if groupByClient {
+                                ForEach(clients, id: \.self) { client in
+                                    Section(client.title) { sortedRows(byClient[client] ?? []) }
+                                }
+                            } else if !manualLayout {
+                                sortedRows(rows)
+                            } else if tree.groups.isEmpty {
                                 ungroupedRows(displayed)
                             } else {
                                 Section("세션 그룹") {
@@ -224,7 +286,13 @@ import AutoApproveCore
                                 }
                             }
                         } primaryAction: { ids in
-                            if let session = primaryActionSession(ids) { reveal(session) }
+                            let flatIDs: [String?]
+                            if groupByClient {
+                                flatIDs = clients.flatMap { [nil] + (byClient[$0] ?? []).map { Optional($0.id) } }
+                            } else {
+                                flatIDs = tree.groups.isEmpty ? rows.map { $0.id } : []
+                            }
+                            if let session = primaryActionSession(ids, rowIDs: flatIDs) { reveal(session) }
                         }
                     }
                     Divider()
@@ -233,8 +301,8 @@ import AutoApproveCore
                             .help("이 Mac의 Terminal·VS Code에서 실행 중인 Claude Code·Codex만 표시합니다.")
                         Text("이 Mac의 터미널").foregroundStyle(.secondary)
                         Spacer()
-                        Text("드래그로 순서 변경").foregroundStyle(.secondary)
-                            .help("행을 위아래로 드래그하면 순서를 저장합니다. 앱을 다시 열어도 유지됩니다. 검색·필터에서는 보이는 항목끼리만 이동합니다. 우클릭으로 위·아래 이동도 할 수 있습니다.")
+                        Text(manualLayout ? "드래그로 순서 변경" : sortDescription).foregroundStyle(.secondary)
+                            .help(manualLayout ? "행을 위아래로 드래그하면 순서를 저장합니다. 앱을 다시 열어도 유지됩니다. 검색·필터에서는 보이는 항목끼리만 이동합니다. 우클릭으로 위·아래 이동도 할 수 있습니다." : "상단 정렬 메뉴에서 기준과 방향을 변경합니다.")
                     }.font(.caption).padding(12)
                 }.frame(minWidth: 300, idealWidth: 380, maxWidth: 500)
                 detail.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
@@ -328,9 +396,38 @@ import AutoApproveCore
             reveal: { reveal(session) })
             .tag(session.id)
             .padding(.vertical, 2)
-            .help((grouped ? (session.sessionGroup?.role == .leader ? "그룹장은 그룹의 첫 행에 표시됩니다.\n" : "같은 단계의 세션 사이로 드래그해 순서를 바꿉니다.\n") : "드래그하면 목록 순서를 바꿉니다.\n")
+            .help((!manualLayout ? "" : grouped ? (session.sessionGroup?.role == .leader ? "그룹장은 그룹의 첫 행에 표시됩니다.\n" : "같은 단계의 세션 사이로 드래그해 순서를 바꿉니다.\n") : "드래그하면 목록 순서를 바꿉니다.\n")
                 + (session.canReveal ? "더블클릭하면 이 터미널을 열고 강조합니다." : AppHelp.reveal(session, opening: false)))
     }
+    private var sortDescription: String {
+        let order = sort == .manual ? sort.title : sort.title + (ascending ? " ↑" : " ↓")
+        return groupByClient ? "클라이언트별 · " + order : order
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("정렬 기준", selection: $sort) {
+                ForEach(SessionListSort.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.pickerStyle(.inline)
+            Divider()
+            Picker("정렬 방향", selection: $ascending) {
+                Text("오름차순").tag(true)
+                Text("내림차순").tag(false)
+            }.pickerStyle(.inline).disabled(sort == .manual)
+            Divider()
+            Toggle("같은 클라이언트로 묶기", isOn: $groupByClient)
+        } label: {
+            Label("정렬", systemImage: "arrow.up.arrow.down")
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .accessibilityLabel("세션 정렬").accessibilityValue(sortDescription)
+        .help("세션 정렬 기준과 방향, 클라이언트별 묶음을 선택합니다.")
+    }
+
+    private func sortedRows(_ rows: [AgentSession]) -> some View {
+        ForEach(rows) { session in sessionRow(session, grouped: false) }
+    }
+
     private func ungroupedRows(_ displayed: [AgentSession]) -> some View {
         ForEach(displayed) { session in sessionRow(session, grouped: false) }
             .onMove { offsets, destination in
@@ -551,21 +648,21 @@ import AutoApproveCore
         guard ids.count == 1, let id = ids.first else { return nil }
         return engine.snapshot.sessions.first { $0.id == id }
     }
-    private func primaryActionSession(_ ids: Set<String>) -> AgentSession? {
+    private func primaryActionSession(_ ids: Set<String>, rowIDs: [String?]) -> AgentSession? {
         // SwiftUI passes the entire selection on a double-click. Resolve the row
         // under that mouse event so a multi-selection opens only the clicked tab.
         if let event = NSApp.currentEvent, event.type == .leftMouseUp || event.type == .leftMouseDown,
            let content = event.window?.contentView {
             func clickedRow(in view: NSView) -> Int? {
-                if let table = view as? NSTableView, table.numberOfRows == visible.count {
+                if let table = view as? NSTableView, table.numberOfRows == rowIDs.count {
                     let point = table.convert(event.locationInWindow, from: nil)
                     let row = table.row(at: point)
-                    if table.visibleRect.contains(point), visible.indices.contains(row) { return row }
+                    if table.visibleRect.contains(point), rowIDs.indices.contains(row) { return row }
                 }
                 for child in view.subviews { if let row = clickedRow(in: child) { return row } }
                 return nil
             }
-            if let row = clickedRow(in: content), ids.contains(visible[row].id) { return visible[row] }
+            if let row = clickedRow(in: content), let id = rowIDs[row], ids.contains(id) { return singleSession([id]) }
         }
         return singleSession(ids)
     }

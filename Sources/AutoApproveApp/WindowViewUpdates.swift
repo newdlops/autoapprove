@@ -45,7 +45,7 @@ import AutoApproveCore
         }
     }
 
-    private func displayValue(_ id: String) -> SessionGroupModelSettings? {
+    func displayValue(_ id: String) -> SessionGroupModelSettings? {
         guard let screen = modelEngine?.recentScreenModel(id) else { return settings[id] }
         guard var stored = settings[id] else { return screen }
         let preferScreen = screen.source == "codex_terminal_footer" &&
