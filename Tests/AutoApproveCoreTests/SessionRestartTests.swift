@@ -149,6 +149,35 @@ extension ApprovalTests {
         try expectEqual(idleChecks, 2)
     }
 
+    func testRestartModelChoices() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = dir.appendingPathComponent("cache/model-catalog")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = dir.appendingPathComponent(".claude.json"), org = UUID().uuidString.lowercased()
+        func write(_ object: [String: Any], to file: URL) throws {
+            try JSONSerialization.data(withJSONObject: object).write(to: file)
+        }
+        try write(["oauthAccount": ["organizationUuid": org], "additionalModelOptionsCache": [["value": "extra", "label": "Custom provider"]]], to: config)
+        for (key, id) in [(org, "claude-test"), (UUID().uuidString.lowercased(), "other-account")] {
+            try write(["catalog": ["surface": "cc", "config": ["models": [["id": id, "name": "Test"], ["id": id, "name": "Duplicate"]]]]],
+                      to: cache.appendingPathComponent(key + "-test-cc.json"))
+        }
+        let claude = SessionRestartModelChoice.claudeModels(directory: dir, config: config)
+        try expectEqual(claude.filter { $0.id == "claude-test" }.map(\.name), ["Test"])
+        try expect(!claude.contains { $0.id == "other-account" })
+        try expect(claude.contains { $0.id == "extra" && $0.name == "Custom provider" })
+        let agy = SessionRestartModelChoice.agyModels("Fetching available models...\nmodel-1\tModel One (High)\nmodel-1\tDuplicate\n--invalid\tInvalid\n")
+        try expectEqual(agy.map(\.name), ["Model One (High)"])
+        for (agent, id) in [(AgentKind.claude, claude.first?.id), (.agy, agy.first?.id)] {
+            let conversation = UUID().uuidString.lowercased()
+            let plan = try SessionRestartCommand.plan(agent: agent, executable: "/test/" + agent.rawValue, argv: [], conversationID: conversation, requestedSettings: .init(model: id))
+            guard let model = plan.arguments.firstIndex(of: "--model") else { throw AppError.message("Selected model omitted") }
+            try expectEqual(plan.arguments[model+1], id)
+            try expect(plan.arguments.contains(conversation))
+        }
+    }
+
     func testSessionRestartCommandKeepsKnownOptionsOnly() throws {
         let id = UUID().uuidString
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

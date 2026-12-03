@@ -23,6 +23,31 @@ import AutoApproveCore
     }
 }
 
+struct SessionRestartModelPicker: View {
+    let agent: AgentKind
+    @Binding var model: String
+    let choices: [SessionRestartModelChoice]
+    @State private var custom = false
+    private static let customTag = "#custom"
+
+    var body: some View {
+        Picker("모델", selection: Binding(get: { custom ? Self.customTag : model }, set: { value in
+            custom = value == Self.customTag
+            model = custom ? "" : value
+        })) {
+            Text("현재 값 유지").tag("")
+            ForEach(choices) { choice in
+                Text(verbatim: choice.name).tag(choice.id)
+            }
+            Divider()
+            Text("직접 입력…").tag(Self.customTag)
+        }.accessibilityLabel(agent.title + " 모델")
+        if custom {
+            TextField("모델 ID 또는 별칭", text: $model).textFieldStyle(.roundedBorder)
+        }
+    }
+}
+
 @MainActor private struct SessionBatchSettingsSheet: View {
     let engine: ApprovalEngine
     let sessions: [AgentSession]
@@ -43,6 +68,11 @@ import AutoApproveCore
     @State private var claudeSpeed = ""
     @State private var agyModel = ""
     @State private var agyEffort = ""
+
+    @State private var claudeChoices: [SessionRestartModelChoice] = []
+    @State private var agyChoices: [SessionRestartModelChoice] = []
+    @State private var agyError: String?
+    @State private var agyRequest = 0
 
     private func count(_ agent: AgentKind) -> Int { sessions.filter { $0.agent == agent && $0.phase != .ended }.count }
     private func restartSettings(_ agent: AgentKind) -> TerminalProfileExecutionSettings {
@@ -92,17 +122,38 @@ import AutoApproveCore
                 }
                 if count(.claude) > 0 {
                     Section("Claude Code · \(count(.claude))개") {
-                        TextField("모델", text: $claudeModel, prompt: Text("현재 값 유지 · 모델 ID 또는 별칭"))
+                        SessionRestartModelPicker(agent: .claude, model: $claudeModel, choices: claudeChoices)
                         picker("추론 수준", value: $claudeEffort, choices: ["low", "medium", "high", "xhigh", "max"])
                         if sessions.count > 1 { speedControl(.claude) }
                         Text("Fast는 해당 모델과 계정이 지원할 때 적용됩니다.").font(.caption).foregroundStyle(.secondary)
+                    }.task {
+                        let targets = sessions
+                        let choices = await Task.detached(priority: .userInitiated) { SessionRestartModelChoice.loadClaude(sessions: targets) }.value
+                        if !Task.isCancelled { claudeChoices = choices }
                     }
                 }
                 if count(.agy) > 0 {
                     Section("Antigravity · \(count(.agy))개") {
-                        TextField("모델", text: $agyModel, prompt: Text("현재 값 유지 · agy models의 모델 ID"))
+                        SessionRestartModelPicker(agent: .agy, model: $agyModel, choices: agyChoices)
+                        if let agyError {
+                            HStack {
+                                Text(agyError).font(.caption).foregroundStyle(.secondary)
+                                Button("다시 시도") { agyRequest += 1 }
+                            }
+                        } else if agyChoices.isEmpty {
+                            ProgressView("모델 목록 불러오는 중…").controlSize(.small)
+                        }
                         picker("추론 수준", value: $agyEffort, choices: ["low", "medium", "high", "xhigh", "max"])
                         if sessions.count > 1 { speedControl(.agy) }
+                    }.task(id: agyRequest) {
+                        agyError = nil
+                        do {
+                            let target = sessions.first { $0.agent == .agy && $0.phase != .ended }
+                            let choices = try await Task.detached(priority: .userInitiated) { try SessionRestartModelChoice.loadAgy(session: target) }.value
+                            if !Task.isCancelled { agyChoices = choices }
+                        } catch {
+                            if !Task.isCancelled { agyError = error.localizedDescription }
+                        }
                     }
                 }
             }.formStyle(.grouped).disabled(loading || applying)
