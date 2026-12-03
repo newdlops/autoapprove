@@ -206,7 +206,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     let codexGroupReader: @Sendable (ProcessRecord) throws -> CodexThreadLocation?
     let codexGroupEnvironment: @Sendable (ProcessRecord) -> [String: String]?
     let groupModelSettingsReader: @Sendable ([SessionGroupLiveSession]) -> [String: SessionGroupModelSettings]
-    private let profileExecutionSettingsReader: @Sendable (SessionGroupLiveSession) -> TerminalProfileExecutionSettings?
+    let profileExecutionSettingsReader: @Sendable (SessionGroupLiveSession) -> TerminalProfileExecutionSettings?
     let groupTranscriptReader: SessionGroupModelSettingsReader
     var groupRecoveryAt = Date.distantPast
     let groupClaudeCompletionReader: @Sendable (SessionGroupLiveSession, Date, String) -> WorkCompletion?
@@ -358,10 +358,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var profileStore: TerminalProfileStore { TerminalProfileStore(directory: paths.directory.appendingPathComponent("session-profiles")) }
 
     func autosaveClearedConversation(_ live: SessionGroupLiveSession, previous: [String],
-                                            groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date()) {
+                                            groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date(), verifiedModel: String? = nil) {
         let store = profileStore, read = profileExecutionSettingsReader
         profileAutosaveQueue.async { [weak self] in
-            do { try store.autosaveAfterClear(live, previousIDs: previous, groupID: groupID, memberID: memberID, occurredAt: at, settings: read) }
+            do { try store.autosaveAfterClear(live, previousIDs: previous, groupID: groupID, memberID: memberID, occurredAt: at) { session in
+                var settings = read(session) ?? .init()
+                if let verifiedModel { settings.model = verifiedModel }
+                return settings.isEmpty ? nil : settings
+            } }
             catch {
                 let reason = error.localizedDescription
                 Task { @MainActor [weak self] in
@@ -372,10 +376,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func observeManualCodexClear(_ session: AgentSession) {
-        guard (try? profileStore.autosaveProfileID()) != nil,
+        let leader = (try? SessionGroupStore(directory: paths.directory).load())?.lazy.flatMap { group in
+            group.members.filter { group.isLeader($0.id) && $0.runtimeID == session.id && $0.agent == .codex }
+        }.first
+        guard leader != nil || (try? profileStore.autosaveProfileID()) != nil,
               let previous = groupStatusIdentities[session.id]?.conversationID ?? profileConversations[session.id]?.id.uuidString ??
                 groupConversationStarts[session.id]?.id ?? groupMCPIdentity(for: session, home: nil)?.conversationID?.uuidString ??
-                session.codexApprovalBinding?.threadID ?? questionThreadBySession[session.id],
+                session.codexApprovalBinding?.threadID ?? questionThreadBySession[session.id] ?? leader?.conversationID,
               UUID(uuidString: previous) != nil else { return }
         let runtime = session.id, at = Date()
         profileClearOrigins[runtime] = (previous, at)
@@ -395,7 +402,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
     func finishManualProfileClear(_ live: SessionGroupLiveSession) {
         guard let origin = profileClearOrigins[live.id], !live.providerIdentityAmbiguous,
               let next = live.conversationID.flatMap(UUID.init(uuidString:)), next != UUID(uuidString: origin.id) else { return }
-        autosaveClearedConversation(live, previous: [origin.id], at: origin.at)
+        do {
+            if try !scheduleObservedLeaderModelClear(live, before: origin.id, at: origin.at) {
+                autosaveClearedConversation(live, previous: [origin.id], at: origin.at)
+            }
+        } catch {
+            log(AuditEvent(sessionID: live.id, summary: "그룹장 초기화 후 모델 복구", outcome: error.localizedDescription, source: "세션 그룹"), session: live.session)
+            return
+        }
         profileClearOrigins.removeValue(forKey: live.id)
         profileClearReads.removeValue(forKey: live.id)?.cancel()
     }
@@ -2371,6 +2385,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupClearTask: Task<Void, Never>?
     var groupClearDiscoveryReady = false
     var tabLabelChanges: Set<String> = []
+    package var applyClearedCodexModel: @Sendable (AgentSession, CodexReplyTarget, String) async throws -> Void = { session, target, model in
+        try await Task.detached(priority: .userInitiated) {
+            let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
+            guard CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home], peerPID: try connection.peerProcessID()) == target.home else {
+                throw AppError.message("그룹장 탭이 연결된 Codex 서버를 확인하지 못했습니다.")
+            }
+            try CodexSessionModelOptions.restoreAfterClear(target, cwd: session.cwd, model: model) {
+                try connection.request($0, $1)
+            }
+        }.value
+    }
     public var groupClearInterval: TimeInterval = 2
     var profileGroupAttachments:[TerminalProfileGroupAttachment]=[]
 
@@ -5415,7 +5440,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if session.agent == .codex, !screenContentsUnchanged,
            profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil ||
                groupConversationStarts[sessionID]?.id != nil || session.codexApprovalBinding != nil || questionThreadBySession[sessionID] != nil ||
-               groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
+               sessionGroupBadges[sessionID]?.role == .leader || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
            raw.prefix(1024).contains(">_ OpenAI Codex (v"),
            !ScreenTextEquality.identical(previousFrame?.raw, raw),
            CodexStatusIdentity.isWelcomeReset(raw) {

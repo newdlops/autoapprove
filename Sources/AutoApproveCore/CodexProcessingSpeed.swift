@@ -133,8 +133,22 @@ public struct CodexSessionModelOptions: Sendable {
     let threadID: String
     let home: String
 
+    package static func restoreAfterClear(_ target: CodexReplyTarget, cwd: String, model: String,
+                                          request: (String, JSONObject) throws -> JSONObject) throws {
+        func currentModel() throws -> String? {
+            try thread(target, cwd: cwd, request: request)["model"] as? String
+        }
+        if try currentModel() == model { return }
+        _ = try request("thread/settings/update", ["threadId": target.threadID, "model": model])
+        guard try currentModel() == model else { throw AppError.message("새 Codex 대화에서 선택한 모델 적용을 아직 확인하지 못했습니다.") }
+    }
+
     static func thread(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> JSONObject {
-        let result = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])
+        try thread(target, cwd: cwd) { try connection.request($0, $1) }
+    }
+
+    private static func thread(_ target: CodexReplyTarget, cwd: String, request: (String, JSONObject) throws -> JSONObject) throws -> JSONObject {
+        let result = try request("thread/read", ["threadId": target.threadID, "includeTurns": false])
         guard let row = result["thread"] as? JSONObject, row["id"] as? String == target.threadID,
               CodexQueueTransport.isLoadedRoot(row, cwd: cwd) else { throw AppError.message("원래 대화의 연결을 확인해주세요.") }
         return row

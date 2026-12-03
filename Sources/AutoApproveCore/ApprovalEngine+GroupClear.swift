@@ -54,7 +54,10 @@ extension ApprovalEngine {
     }
 
     func clearAllowsDelivery(_ message: SessionGroupMessage) throws -> Bool {
-        guard let target = pendingClear(groupID: message.groupID, memberID: message.recipientID) else { return true }
+        guard let target = pendingClear(groupID: message.groupID, memberID: message.recipientID) else {
+            let last = latestMemberClear(groupID: message.groupID, memberID: message.recipientID)?.target
+            return last?.awaitingModelReview != true
+        }
         guard target.phase == "waiting" else { return false }
         switch message.kind {
         case .report, .choiceQuestion:
@@ -143,6 +146,51 @@ extension ApprovalEngine {
         return result
     }
 
+    private func codexModelKey(home: String, thread: String) -> String {
+        "codexSelectedModel:" + URL(fileURLWithPath: home).standardizedFileURL.path + ":" + thread.lowercased()
+    }
+
+    package func rememberCodexModel(_ model: String, home: String, thread: String) throws {
+        try store.set(codexModelKey(home: home, thread: thread), model)
+    }
+
+    /// Old installations did not keep an explicit choice. Use metadata from
+    /// the identified predecessor only; a new thread may already show a default.
+    private func modelBeforeClear(_ session: AgentSession, target: SessionGroupClearTarget) async -> String? {
+        guard let home = target.providerHome else { return nil }
+        if let model = store.value(codexModelKey(home: home, thread: target.beforeID)) { return model }
+        let live = SessionGroupLiveSession(session: session, conversationID: target.beforeID, providerHome: home)
+        let reader = profileExecutionSettingsReader
+        return await Task.detached(priority: .utility) { reader(live)?.model }.value
+    }
+
+    func scheduleObservedLeaderModelClear(_ live: SessionGroupLiveSession, before: String, at: Date) throws -> Bool {
+        guard live.session.agent == .codex, let home = live.providerHome, let next = live.conversationID,
+              let group = try SessionGroupStore(directory: paths.directory).load().first(where: { group in
+                  group.members.contains { group.isLeader($0.id) && $0.runtimeID == live.id && $0.cwd == live.session.cwd &&
+                      $0.providerHome == home && UUID(uuidString: $0.conversationID) == UUID(uuidString: before) }
+              }), let member = group.members.first(where: { group.isLeader($0.id) && $0.runtimeID == live.id }) else { return false }
+        var operations = try loadGroupClears()
+        if operations.contains(where: { !$0.done && $0.targets.contains { !$0.terminal && $0.identifies(live.session) } }) { return true }
+        // Only an observed /clear on this leader owns this transition.
+        // An ordinary resume or member replacement must keep its own model.
+        try makeRoomForGroupClear(&operations)
+        var target = SessionGroupClearTarget(member: member, live: live)
+        target.phase = "issued"; target.issuedAt = at; target.afterID = next
+        target.observedManualClear = true; target.processVerifiedBefore = false
+        operations.append(.init(id: UUID(), groupID: group.id, callerMemberID: member.id, targets: [target], selectedMemberID: member.id))
+        try saveGroupClears(operations)
+        scheduleGroupClears()
+        return true
+    }
+
+    func makeRoomForGroupClear(_ jobs: inout [SessionGroupClearOperation]) throws {
+        let reserved = Set((try groupOrchestration().queue ?? []).compactMap(\.waitingForClear))
+        jobs.removeAll { $0.done && !reserved.contains($0.id) && Date().timeIntervalSince($0.createdAt) > 604800 }
+        if jobs.count >= 40 { jobs.removeAll { $0.done && !reserved.contains($0.id) } }
+        guard jobs.count < 40 else { throw RemoteHTTPError(409, "진행 중인 그룹 초기화 요청이 너무 많습니다.") }
+    }
+
     private func saveGroupClearTarget(_ request: UUID, _ target: SessionGroupClearTarget) throws {
         var values = try loadGroupClears()
         guard let ji = values.firstIndex(where: { $0.id == request }), let ti = values[ji].targets.firstIndex(where: { $0.memberID == target.memberID }) else { throw AppError.message("초기화 요청이 바뀌었습니다.") }
@@ -174,6 +222,10 @@ extension ApprovalEngine {
         guard !RemoteMessageReadiness.hasMenu(raw, agent: agent), ActivityDetector.detect(raw, agent: agent).phase != .working else { return false }
         return agent == .codex ? CodexGoalScreen.ready(raw) : agent == .agy ? AgyComposerReadiness.isEmpty(raw) : ClaudeComposerReadiness.isEmpty(raw)
     }
+    private struct ClearModelPending: Error, LocalizedError {
+        var errorDescription: String? { "새 대화의 모델 복구를 기다리고 있습니다." }
+    }
+
     private func advanceGroupClear(_ job: SessionGroupClearOperation, target initial: SessionGroupClearTarget) async {
         var target = initial
         do {
@@ -207,11 +259,22 @@ extension ApprovalEngine {
                 return id
             }
             let leaderSelfClear = target.memberID == job.callerMemberID && group.isLeader(target.memberID)
-            if leaderSelfClear, current.agent == .codex, target.phase == "issued", target.retryLeaderClearIfUnchanged == true {
+            if current.agent == .codex, target.phase == "issued", let confirmed = target.afterID {
+                if let retry = target.retryModelAt, retry > Date() { return }
+                // A verified replacement thread is sufficient to retry its scoped settings RPC.
+                if let since = target.issuedAt, let bound = groupMCPIdentity(for: current, home: target.providerHome),
+                   bound.receivedAt >= since, let id = bound.conversationID,
+                   id != UUID(uuidString: target.beforeID), id != UUID(uuidString: confirmed) {
+                    throw AppError.message("모델 복구 중 터미널의 대화가 다시 바뀌었습니다.")
+                }
+                try await finishGroupClear(job, target: target, current: current, newID: confirmed)
+                return
+            }
+            if leaderSelfClear, current.agent == .codex, target.phase == "issued", target.afterID == nil, target.retryLeaderClearIfUnchanged == true {
                 guard try await readyFrame() != nil else { return }
                 let thread = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true)
                 guard UUID(uuidString: thread) == UUID(uuidString: target.beforeID) else {
-                    try finishGroupClear(job, target: target, current: current, newID: thread)
+                    try await finishGroupClear(job, target: target, current: current, newID: thread)
                     return
                 }
                 target.phase = "waiting"
@@ -251,6 +314,9 @@ extension ApprovalEngine {
                     else { id = try await statusConversationID(current, backgroundOnly: true, markRepeatedCard: true) }
                     target.beforeID = id; target.verifiedAt = Date(); target.identityAttempts = 0; try saveGroupClearTarget(job.id, target)
                     if current.agent == .codex { try await waitForGroupStatusInput(current,backgroundOnly:true) }
+                }
+                if current.agent == .codex, group.isLeader(target.memberID) {
+                    target.retainedModel = await modelBeforeClear(current, target: target)
                 }
                 let issued = Date()
                 target.phase = "issued"; target.issuedAt = issued
@@ -311,8 +377,8 @@ extension ApprovalEngine {
                 try saveGroupClearTarget(job.id, target); return
             }
             guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id], latest.pid == target.pid, latest.started == target.started, latest.tty == target.tty else { return }
-            try finishGroupClear(job, target: target, current: current, newID: newID)
-        } catch {
+            try await finishGroupClear(job, target: target, current: current, newID: newID)
+        } catch is ClearModelPending { return } catch {
             if let failure = error as? RemoteHTTPError, failure.diagnostics?["delivery"] == "not_started",
                failure.diagnostics?["reason"] == "terminal_focus" || failure.diagnostics?["retryable"] == "true" {
                 // A read-only /status probe could not start. Keep the original clear phase, including after an issued write.
@@ -325,8 +391,46 @@ extension ApprovalEngine {
             target.detail = error.localizedDescription; try? saveGroupClearTarget(job.id, target)
         }
     }
-    func finishGroupClear(_ job: SessionGroupClearOperation, target original: SessionGroupClearTarget, current: AgentSession, newID: String) throws {
+    func finishGroupClear(_ job: SessionGroupClearOperation, target original: SessionGroupClearTarget, current: AgentSession, newID: String,
+                          commitMembership: (() throws -> Void)? = nil) async throws {
         var target = original
+        var verifiedModel: String?
+        guard let next = UUID(uuidString: newID), next != UUID(uuidString: target.beforeID),
+              target.afterID.flatMap(UUID.init(uuidString:)).map({ $0 == next }) ?? true else {
+            throw AppError.message("모델 복구 중 초기화한 대화가 바뀌었습니다.")
+        }
+        if current.agent == .codex, let home = target.providerHome,
+           try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true {
+            if target.retainedModel == nil { target.retainedModel = await modelBeforeClear(current, target: target) }
+            let key = codexModelKey(home: home, thread: newID)
+            let selected = store.value(key)
+            if let model = selected ?? target.retainedModel {
+                if target.afterID == nil { target.identityAttempts = 0 }
+                target.afterID = newID
+                target.retryLeaderClearIfUnchanged = false
+                try saveGroupClearTarget(job.id, target)
+                do {
+                    try await applyClearedCodexModel(current, .init(executable: "", home: home, threadID: newID), model)
+                    try Task.checkCancellation()
+                    guard latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else { throw ClearModelPending() }
+                    guard sessions[current.id].map(target.identifies) == true, store.value(key) == selected else {
+                        throw AppError.message("모델을 확인하는 동안 세션이나 선택이 바뀌었습니다.")
+                    }
+                    try rememberCodexModel(model, home: home, thread: newID)
+                    verifiedModel = model
+                } catch is ClearModelPending { throw ClearModelPending() } catch {
+                    guard !Task.isCancelled, latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else { throw ClearModelPending() }
+                    // The clear already succeeded. Retry settings only, even after restart.
+                    target.identityAttempts += 1
+                    target.retryModelAt = Date().addingTimeInterval(Double(target.identityAttempts * 2))
+                    target.phase = target.identityAttempts >= 3 ? "needs_review" : "issued"
+                    target.detail = "초기화된 대화의 모델 복구 대기 · " + error.localizedDescription
+                    try saveGroupClearTarget(job.id, target)
+                    throw ClearModelPending()
+                }
+            }
+        }
+        try commitMembership?()
         let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
         guard let latestMember = saved.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
               latestMember.runtimeID == nil || latestMember.runtimeID == target.runtimeID,
@@ -354,15 +458,16 @@ extension ApprovalEngine {
         try saveGroupOrchestration(state)
         groupConversationStarts[current.id] = (newID.lowercased(), Date())
         groupConnectionObservation = nil
-        if target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
+        if target.observedManualClear != true, target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
            let handoff = target.leaderHandoffPrompt() {
             _ = try groupMailbox().enqueue(groupID: job.groupID, senderID: target.memberID, recipientID: target.memberID,
                 kind: .notice, text: handoff, sourceKey: "leaderHandoff:" + newID.lowercased(), priority: .urgent)
         }
+        target.retryModelAt = nil
         target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
         try saveGroupClearTarget(job.id, target)
         autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
-                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID)
+                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID, verifiedModel: verifiedModel)
         lastQueueScan = .distantPast
         refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
     }

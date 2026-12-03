@@ -70,7 +70,39 @@ private final class GroupClearFixture: @unchecked Sendable {
     }
 }
 
+private actor ClearModelFixture {
+    var requests: [String] = []
+
+    func apply(_ id: String, model: String) throws {
+        requests.append(id + "/" + model)
+        if requests.count == 1 { throw AppError.message("Codex server reconnecting") }
+    }
+}
+
 extension ApprovalTests {
+    func testRestoreClearedThreadModel() throws {
+        let target = CodexReplyTarget(executable: "", home: "/fixture", threadID: UUID().uuidString)
+        var model = "default", writes = 0, accepts = true
+        var row: JSONObject = ["id": target.threadID, "cwd": "/project", "source": "cli", "status": ["type": "idle"]]
+        func request(_ method: String, _ params: JSONObject) throws -> JSONObject {
+            try expectEqual(params["threadId"] as? String, target.threadID)
+            if method == "thread/read" { row["model"] = model; return ["thread": row] }
+            try expectEqual(method, "thread/settings/update")
+            try expectEqual(Set(params.keys), ["threadId", "model"])
+            writes += 1
+            if accepts { model = params["model"] as! String }
+            return [:]
+        }
+        func apply() throws { try CodexSessionModelOptions.restoreAfterClear(target, cwd: "/project", model: "chosen", request: request) }
+        try apply(); try apply()
+        try expectEqual(writes, 1)
+        accepts = false; model = "default"
+        try expect((try? apply()) == nil)
+        row["parentThreadId"] = UUID().uuidString
+        try expect((try? apply()) == nil)
+        try expectEqual(writes, 2)
+    }
+
     @MainActor func testLeaderSelfClearRetryAndHandoff() async throws {
         for changed in [false, true] {
             let fixture = GroupClearFixture(leader: .codex), record = fixture.records[0]
@@ -106,6 +138,18 @@ extension ApprovalTests {
             engine.groupClearInterval = 0.05
             engine.updateDiscovery([session], records: [record])
             await engine.connectScreenHost(.iterm)
+            let changes = ClearModelFixture()
+            try engine.rememberCodexModel("chosen", home: directory.path, thread: before)
+            engine.applyClearedCodexModel = { verified, target, model in
+                try expectEqual(verified.id, session.id)
+                try expectEqual(target.home, directory.path)
+                try expectEqual(target.threadID, fixture.id(0))
+                let box = try SessionGroupMailbox(directory: directory)
+                let notices = try box.list(groupID: group.id, memberID: member.id, includeAcknowledged: true, limit: 10)
+                try expect(!notices.contains { $0.sourceKey == "leaderHandoff:" + target.threadID })
+                try expectEqual(try SessionGroupStore(directory: directory).load()[0].members[0].conversationID, before)
+                try await changes.apply(target.threadID, model: model)
+            }
             if changed { fixture.resetIdentity(0) }
             let request = UUID(), args: JSONObject = ["tool":"clear_group_member","owner":UUID().uuidString,"sessionID":session.id,
                 "groupID":group.id.uuidString,"memberID":member.id.uuidString,"requestID":request.uuidString]
@@ -119,6 +163,8 @@ extension ApprovalTests {
             }
             try expectEqual(completed?.phase, "completed", completed?.detail ?? "Missing receipt")
             try expectEqual(completed?.afterID, fixture.id(0))
+            let applied = await changes.requests
+            try expectEqual(applied, Array(repeating: fixture.id(0) + "/chosen", count: 2))
             try expectEqual(fixture.counts()[0], changed ? 0 : 1)
             let box = try SessionGroupMailbox(directory: directory)
             let notices = try box.list(groupID: group.id, memberID: member.id, includeAcknowledged: true, limit: 10)
@@ -531,6 +577,44 @@ extension ApprovalTests {
         let saved = try await awaitProfileIDs(store, profile.id, [fixture.id(0)])
         try expectEqual(saved.entries[0].terminalTab, entry.terminalTab)
         try expectEqual(saved.entries[0].executionSettings, .init(model: "new-model", reasoningEffort: "xhigh", serviceTier: "priority"))
+        try expectEqual(fixture.counts(), [0,0,0])
+    }
+
+    @MainActor func testManualCodexLeaderClearKeepsModel() async throws {
+        let fixture = GroupClearFixture(leader: .codex), record = fixture.records[0]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-manual-leader-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let home = directory.path
+        let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/project", terminal: .terminal)
+        let before = fixture.id(0)
+        let member = SessionGroupLiveSession(session: session, conversationID: before, providerHome: home).member
+        let group = SessionGroup(name: "manual", members: [member], leaderMemberID: member.id)
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { [record] },
+            codexGroupReader: { _ in .init(threadID: fixture.id(0), database: directory.appendingPathComponent("state_5.sqlite").path) },
+            profileExecutionSettingsReader: { row in .init(model: row.conversationID == before ? "previous" : "default") }, isolateByDefault: true)
+        defer { engine.stop() }
+        let groups = SessionGroupStore(directory: directory)
+        try groups.save([group])
+        let changes = ClearModelFixture()
+        engine.applyClearedCodexModel = { _, target, model in try await changes.apply(target.threadID, model: model) }
+        engine.groupClearInterval = 0.1
+        engine.updateDiscovery([session], records: [record])
+        for _ in 0..<100 where engine.snapshot.sessions.first?.sessionGroup?.role != .leader {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try expectEqual(engine.snapshot.sessions.first?.sessionGroup?.role, .leader)
+        engine.receiveScreen(sessionID: session.id, raw: "• Previous task completed\n› \n ? for shortcuts", generation: "previous")
+        engine.receiveScreen(sessionID: session.id, raw: ">_ OpenAI Codex (v0.172.0)\n /project\n› \n ? for shortcuts", generation: "reset")
+        fixture.resetIdentity(0)
+        _ = try await engine.sessionGroupSessions()
+        for _ in 0..<100 {
+            if try groups.load().first?.members.first?.conversationID == fixture.id(0) { break }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        try expectEqual(try groups.load().first?.members.first?.conversationID, fixture.id(0))
+        let applied = await changes.requests
+        try expectEqual(applied, Array(repeating: fixture.id(0) + "/previous", count: 2))
         try expectEqual(fixture.counts(), [0,0,0])
     }
 

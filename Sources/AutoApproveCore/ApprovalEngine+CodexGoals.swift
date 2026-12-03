@@ -70,7 +70,7 @@ extension ApprovalEngine {
     }
 
     public func applyCodexModelSettings(_ id: String, expected: CodexSessionModelOptions, model: String?, effort: String?, speed: CodexProcessingSpeed?) async throws -> CodexSessionModelOptions {
-        try await withCodexSessionSettings(id) { target, cwd, connection in
+        let updated = try await withCodexSessionSettings(id) { target, cwd, connection in
             guard target.threadID == expected.threadID, target.home == expected.home else {
                 throw AppError.message("선택한 세션의 대화가 바뀌었습니다.")
             }
@@ -111,6 +111,8 @@ extension ApprovalEngine {
             }
             throw AppError.message("Codex에 변경 요청을 보냈지만 현재 대화에서 선택한 모델·추론 수준을 확인하지 못했습니다.")
         }
+        if let model { try rememberCodexModel(model, home: updated.home, thread: updated.threadID) }
+        return updated
     }
 
     private func withCodexSessionSettings<T: Sendable>(_ id: String, operation: @escaping @Sendable (CodexReplyTarget, String, CodexQueueConnection) throws -> T) async throws -> T {

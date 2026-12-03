@@ -350,12 +350,14 @@ extension ApprovalEngine {
             }
             next[gi].members.removeAll { $0.id == duplicate.id }
         }
-        if next != latest { try store.save(next, expected: latest) }
         if let review, UUID(uuidString: review.target.beforeID) != uuid,
            latestMemberClear(groupID: groupID, memberID: memberID)?.job.id == review.job.id {
-            try finishGroupClear(review.job, target: review.target, current: current, newID: uuid.uuidString.lowercased())
+            try await finishGroupClear(review.job, target: review.target, current: current, newID: uuid.uuidString.lowercased()) {
+                if next != latest { try store.save(next, expected: latest) }
+            }
             return SessionGroupIdentityRefresh(conversationID: uuid.uuidString.lowercased(), mergedMemberID: conflicts.first?.id, changed: UUID(uuidString: member.conversationID) != uuid)
         }
+        if next != latest { try store.save(next, expected: latest) }
         if verifiedInTab {
             let rollout = connection.conversationID.flatMap(UUID.init(uuidString:))
             groupStatusIdentities[runtime] = GroupStatusIdentity(session: current, conversationID: id, home: home,
@@ -675,6 +677,18 @@ extension ApprovalEngine {
         let available = saved.filter { !groupClearActive($0.id) }
         let codex = Dictionary(uniqueKeysWithValues: CodexGroupIdentity.refreshed(available, live: observed).map { ($0.id, $0) })
         var refreshed = saved.map { codex[$0.id] ?? $0 }
+        // A background identity refresh must not release work before the selected model is restored.
+        for gi in refreshed.indices where refreshed[gi] != saved[gi] {
+            for mi in refreshed[gi].members.indices {
+                let candidate = refreshed[gi].members[mi]
+                guard let original = saved[gi].members.first(where: { $0.id == candidate.id }),
+                      original.conversationID != candidate.conversationID,
+                      let target = latestMemberClear(groupID: refreshed[gi].id, memberID: candidate.id)?.target,
+                      target.awaitingModelReview, target.runtimeID == candidate.runtimeID,
+                      target.afterID?.caseInsensitiveCompare(candidate.conversationID) == .orderedSame else { continue }
+                refreshed[gi].members[mi] = original
+            }
+        }
         let manual = refreshed.filter { !groupClearActive($0.id) }
         let claude = Dictionary(uniqueKeysWithValues: SessionGroupMatching.refreshedClaude(manual, live: observed).map { ($0.id, $0) })
         refreshed = refreshed.map { claude[$0.id] ?? $0 }
@@ -2802,10 +2816,7 @@ extension ApprovalEngine {
                 throw RemoteHTTPError(409, "기존 초기화가 끝나면 그룹 전체를 초기화할 수 있습니다. 진행 중인 요청: " + active.id.uuidString,
                                       diagnostics: ["requestID": active.id.uuidString, "nextTool": "get_group_clear_status"])
             }
-            let reservedClears = Set((try groupOrchestration().queue ?? []).compactMap(\.waitingForClear))
-            jobs.removeAll { $0.done && !reservedClears.contains($0.id) && Date().timeIntervalSince($0.createdAt) > 604800 }
-            if jobs.count >= 40 { jobs.removeAll { $0.done && !reservedClears.contains($0.id) } }
-            guard jobs.count < 40 else { throw RemoteHTTPError(409, "진행 중인 그룹 초기화 요청이 너무 많습니다.") }
+            try makeRoomForGroupClear(&jobs)
             let job = SessionGroupClearOperation(id: request, groupID: groupID, callerMemberID: callerMember.id,
                 targets: members.map { member in
                     let target = SessionGroupClearTarget(member: member, live: SessionGroupMatching.connection(member, in: observed))
@@ -2814,8 +2825,8 @@ extension ApprovalEngine {
                        previous.phase == "needs_review", previous.runtimeID == target.runtimeID, previous.pid == target.pid,
                        previous.started == target.started, previous.tty == target.tty, previous.savedID == target.savedID {
                         var resume = previous
-                        resume.phase = "issued"; resume.identityAttempts = 0
-                        resume.retryLeaderClearIfUnchanged = member.agent == .codex && group.isLeader(member.id) && member.id == callerMember.id
+                        resume.phase = "issued"; resume.identityAttempts = 0; resume.retryModelAt = nil
+                        resume.retryLeaderClearIfUnchanged = previous.afterID == nil && member.agent == .codex && group.isLeader(member.id) && member.id == callerMember.id
                         return resume
                     }
                     return target

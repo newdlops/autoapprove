@@ -540,6 +540,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: clear recovery queries identity without replaying clear",tests.testGroupClearRecoveryQueriesIdentityWithoutReplayingClear),
             ("Session groups: bulk refresh atomically follows swapped terminals", tests.testBulkRefreshSwappedTerminals),
             ("Session groups: bulk ID refresh during and after clear", tests.testBulkRefreshDuringAndAfterClear),
+            ("Session groups: manual Codex leader clear keeps its model without profile autosave", tests.testManualCodexLeaderClearKeepsModel),
+            ("Codex: clear restores only the chosen model on the verified root thread", tests.testRestoreClearedThreadModel),
             ("Session groups: leader self clear verifies retry and hands off the goal", tests.testLeaderSelfClearRetryAndHandoff),
             ("Session groups: all agents follow the current terminal conversation",tests.testGroupRefreshFollowsCurrentTerminal),
             ("Session groups: duplicate name leader repair",tests.testLeaderDuplicateNameRepair),
