@@ -792,7 +792,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Web interaction: explicit single/multiple/free-text answers and bounds", tests.testWebQuestionAnswersAreExplicitAndBounded),
             ("Web interaction: MCP ownership, expiry and no default answer", tests.testWebQuestionOwnershipExpiryAndNoDefaultAnswer),
             ("Codex approval: fenced terminal requests explain manual review", tests.testCodexFenceHoldsPreserveReasonAndAudit),
-            ("Automation IPC: background monitoring activity follows Terminal and iTerm sessions",tests.testMonitoringActivityFollowsTerminalSessions),
+            ("Automation IPC: background monitoring covers engine lifetime and wake",tests.testMonitoringActivityFollowsEngineLifetime),
+            ("Native typing: cold input worker obtains fresh focus and modifier state",tests.testColdKeyboardSampleOnInputWorker),
             ("Automation IPC: verified connection recovers after a monitor timeout",tests.testMonitorRecoversVerifiedConnectionAfterTimeout),
             ("Automation IPC: refused monitor preserves approval and delayed monitor preserves viewer",tests.testUnsentMonitorKeepsScheduledApprovalAndDelayedMonitorKeepsViewer),
             ("Automation IPC: session off withdraws its held permission and preserves siblings",tests.testDisablingOneSessionWithdrawsOnlyItsPendingApprovalPermit),
@@ -1071,6 +1072,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Screen scheduler: cancellation releases only the owned reservation", tests.testCancelledScreenReservationReleasesOnlyItsToken),
+            ("Automation IPC: focus read waits for a monitor and reuses the input slot", tests.testKeyboardTargetReadWaitsForMonitor),
             ("Optimization follow-up: 302 response preserves Location", tests.testRelayRedirectHeaders),
             ("Optimization follow-up: WAL replacement wakes an existing watcher", tests.testMailboxWALReplacement),
             ("Optimization follow-up: paced stream emits consecutive confirmed heartbeats", tests.testPacedHeartbeatDelivery),

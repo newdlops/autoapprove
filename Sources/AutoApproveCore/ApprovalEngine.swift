@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Combine
 import CoreGraphics
 import TerminalInputSupport
@@ -147,6 +148,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     let osPermissionServices:OSPermissionServices
     private let osPermissionMonitoringEnabled:Bool
     private var osPermissionOwnerObservers: [NSObjectProtocol] = []
+    private var wakeObservers: [NSObjectProtocol] = []
     private var osPermissionTask:Task<Void,Never>? {
         didSet { monitoring.set(.osPermissions, active: osPermissionTask != nil) }
     }
@@ -1160,6 +1162,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
         }
         if poll {
+            if wakeObservers.isEmpty {
+                let center = NSWorkspace.shared.notificationCenter
+                wakeObservers = [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification].map { name in
+                    center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self, !self.remoteInputStopped else { return }
+                            for host in ScreenHost.allCases { self.requestScreenRefresh(host) }
+                            self.historyPollSignal.notify()
+                            self.claudeHookSignals.values.forEach { $0.notify() }
+                        }
+                    }
+                }
+            }
             appUpdates.start()
             startCodexAccountTransitionPolling()
             startCodexManagedServerPolling()
@@ -1200,6 +1215,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
     public func stop() {
+        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        wakeObservers.removeAll()
         for signal in questionWriters.values { signal.notify() }
         for task in tabLabelRetries.values { task.cancel() }
         tabLabelRetries.removeAll()
@@ -4869,7 +4886,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
             }
             let analysisTargets = targets.map { (id: $0.id, tty: $0.tty, agent: $0.agent) }
-            let worker = Task.detached(priority: .utility) {
+            let worker = Task.detached(priority: .userInitiated) {
                 let (result, deferred) = (observation.snapshot, observation.deferred)
                 var screensByTTY = reusedScreens
                 screensByTTY.reserveCapacity(result.screens.count)
@@ -7722,7 +7739,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let target = try await transport.prepareQueue(current, binding.threadID)
                             let reader = self.processReader
                             let engine = self
-                            let count = try await Task.detached(priority: .utility) {
+                            let count = try await Task.detached(priority: .userInitiated) {
                                 try await CodexSubagentApprovals.poll(target: target, cwd: current.cwd, approvalsEnabled: approvalsEnabled,
                                     guardPaths: { await engine.sessionGuardPaths(current.cwd) },
                                     observed: { activity in await engine.setCodexActivity(id, epoch: epoch, activity: activity) },
@@ -7975,7 +7992,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let scheduledID = UUID()
         screens[id]?.scheduledID = scheduledID
         let reader = terminalProcessReader
-        automationRuntime.launch(id, screenApproval: true) { [weak self] epoch in
+        automationRuntime.launch(id, screenApproval: true, onFinish: { [weak self] in
+            if self?.screens[id]?.scheduledID == scheduledID { self?.screens[id]?.scheduledID = nil }
+        }) { [weak self] epoch in
             if let retryAfter = state.retryAfter {
                 let delay = retryAfter.timeIntervalSinceNow
                 if delay > 0 { do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return } }
@@ -7987,7 +8006,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
             }
-            let live = try? await Task.detached { try reader(session.tty, session.pid) }.value
+            let live = try? await Task.detached(priority: .userInitiated) { try reader(session.tty, session.pid) }.value
             let heldAfterRead = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
             if heldAfterRead {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
@@ -8007,7 +8026,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   self.groupHookRisk[id] == nil, self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
                   live?.contains(where: { $0.pid == session.pid && $0.started == session.started && $0.agent == session.agent
                       && "/dev/" + $0.tty == session.tty && $0.isForeground }) == true else {
-                if self.screens[id]?.scheduledID == scheduledID { self.screens[id]?.scheduledID = nil }
                 return
             }
             self.screens[id]?.attempted = true; self.screens[id]?.scheduledID = nil; self.screens[id]?.dispatchID = scheduledID

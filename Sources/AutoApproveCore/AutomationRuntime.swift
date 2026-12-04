@@ -11,10 +11,14 @@ import Foundation
     func epoch(_ id: String) -> UInt64 { epochs[id] ?? defaultEpoch }
     var sessionIDs: Set<String> { Set(tasks.keys).union(epochs.keys) }
 
-    func launch(_ id: String, screenApproval: Bool = false, operation: @escaping @MainActor (UInt64) async -> Void) {
+    func launch(_ id: String, screenApproval: Bool = false, onFinish: (@MainActor () -> Void)? = nil,
+                operation: @escaping @MainActor (UInt64) async -> Void) {
         let token = UUID(), epoch = epoch(id)
         let task = Task { @MainActor [weak self] in
-            defer { self?.finish(id, token: token) }
+            defer {
+                self?.finish(id, token: token)
+                onFinish?()
+            }
             guard !Task.isCancelled, self?.epoch(id) == epoch else { return }
             await operation(epoch)
         }

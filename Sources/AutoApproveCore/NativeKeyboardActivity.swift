@@ -26,7 +26,7 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
             return .init(idle: 0, flags: [], bundle: nil, backgroundBundles: Set(background))
         }
     }
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private let clock: @Sendable () -> TimeInterval
     private let query: @Sendable () -> Sample
     private var latest: (Sample,TimeInterval)?
@@ -35,23 +35,29 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
     package init(clock:@escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, query:@escaping @Sendable () -> Sample) {
         self.clock = clock; self.query = query
     }
+    private func freshSample(at now: TimeInterval) -> Sample? {
+        latest.flatMap { (0..<0.1).contains(now - $0.1) ? $0.0 : nil }
+    }
+
     package func sample() -> Sample? {
         lock.lock()
         let now = clock()
         lastDemand = now
-        let result = latest.flatMap { (0..<0.1).contains(now-$0.1) ? $0.0 : nil }
+        let result = freshSample(at: now)
         let start = !active
         active = true
         lock.unlock()
         if start {
             Thread.detachNewThread { [self] in
                 Thread.current.name = "AutoApprove keyboard activity"
+                Thread.current.qualityOfService = .userInitiated
                 while true {
                     let began = clock()
                     let value = autoreleasepool(invoking:query)
                     let keep = lock.withLock {
-                        if clock()-lastDemand > 2 { active = false; latest = nil; return false }
+                        if clock()-lastDemand > 10 { active = false; latest = nil; return false }
                         latest = value.bundle != nil || !value.backgroundBundles.isEmpty ? (value,began) : nil
+                        lock.broadcast()
                         return true
                     }
                     if !keep { return }
@@ -60,6 +66,20 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    // Input workers can briefly wait for a fresh observation after a scheduling
+    // gap. The UI thread only reads the cache, and unknown focus still holds input.
+    func sampleForInput() -> Sample? {
+        if let current = sample() { return current }
+        guard !Thread.isMainThread else { return nil }
+        let deadline = Date(timeIntervalSinceNow: 0.25)
+        lock.lock()
+        defer { lock.unlock() }
+        while freshSample(at: clock()) == nil {
+            if Task.isCancelled || !lock.wait(until: deadline) { return nil }
+        }
+        return freshSample(at: clock())
     }
 }
 
@@ -167,12 +187,14 @@ public struct NativeKeyboardActivity:Sendable {
             holdCounts.record(.writesBlocked)
             return true
         }
-        if let sampler, sampler.sample() == nil {
-            guard ![.pty,.claudeBackground,.unknown].contains(terminal) else { return false }
-            holdCounts.record(.samplerNil)
-            return true
-        }
-        guard hasPriority(terminal:terminal) else {return false}
+        guard ![.pty,.claudeBackground,.unknown].contains(terminal) else { return false }
+        if let sampler {
+            guard let sample = sampler.sampleForInput() else {
+                holdCounts.record(.samplerNil)
+                return true
+            }
+            guard Self.hasPriority(sample: sample, terminal: terminal) else { return false }
+        } else if !hasPriority(terminal: terminal) { return false }
         let active: String?
         do { active = try readTarget(terminal) }
         catch AutomationIPC.Failure.busy {
@@ -183,7 +205,7 @@ public struct NativeKeyboardActivity:Sendable {
             holdCounts.record(.targetUnavailable)
             return true
         }
-        if let sampler, sampler.sample() == nil {
+        if let sampler, sampler.sampleForInput() == nil {
             holdCounts.record(.samplerNil)
             return true
         }

@@ -10,6 +10,7 @@ private final class IPCWorkers: @unchecked Sendable {
         var idleWorkers = 0
         var stopping = false
         func loop() {
+            Thread.current.qualityOfService = .userInitiated
             while true {
                 condition.lock()
                 while jobs.isEmpty && !stopping {

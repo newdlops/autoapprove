@@ -1,5 +1,10 @@
 import Foundation
+import AppKit
+#if DEBUG
+@testable import AutoApproveCore
+#else
 import AutoApproveCore
+#endif
 
 extension ApprovalTests {
     func testProfileSaveCompletesWhileTerminalIsOccupied() async throws {
@@ -155,7 +160,7 @@ extension ApprovalTests {
         },true)
     }
 
-    @MainActor func testMonitoringActivityFollowsTerminalSessions() throws {
+    @MainActor func testMonitoringActivityFollowsEngineLifetime() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = AppPaths(directory: root)
@@ -168,17 +173,32 @@ extension ApprovalTests {
         defer { engine.stop() }
         try engine.start()
         // The managed-server watcher starts even with no visible windows, sessions or sleep hold.
-        guard let activity = engine.sessionMonitoringActivity else { throw AppError.message("Missing managed-server activity") }
+        guard let activity = engine.sessionMonitoringActivity else { throw AppError.message("Missing engine activity") }
         var session = AgentSession(id:"process:fixture",agent:.codex,pid:42,started:"fixture",tty:"/dev/ttys621",cwd:root.path,terminal:.terminal)
         engine.updateDiscovery([session],records:[])
         engine.disconnectScreenHost(.terminal)
         session.terminal = .iterm
         engine.updateDiscovery([session],records:[])
+        session.terminal = .tmux
+        engine.updateDiscovery([session],records:[])
+        try expect(engine.sessionMonitoringActivity === activity)
         engine.updateDiscovery([],records:[])
         try expect(engine.sessionMonitoringActivity === activity)
 
         let monitor = MonitoringActivity()
+        defer { monitor.stop() }
         monitor.start()
+        guard let engineToken = monitor.token else { throw AppError.message("Missing activity with zero sources") }
+        try expectEqual(MonitoringActivity.options, [.userInitiatedAllowingIdleSystemSleep, .latencyCritical])
+        let rootDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let packaging = try String(contentsOf: rootDirectory.appendingPathComponent("scripts/package-app.mjs"), encoding: .utf8)
+        guard let start = packaging.range(of: "<?xml version="), let end = packaging.range(of: "</plist>", range: start.lowerBound..<packaging.endIndex) else {
+            throw AppError.message("Missing application property list template")
+        }
+        let plist = Data(packaging[start.lowerBound..<end.upperBound].utf8)
+        let properties = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
+        try expectEqual(properties?["NSAppNapDisabled"] as? Bool, true)
         for source in MonitoringActivity.Source.allCases {
             monitor.set(source, active: true)
             try expectEqual(monitor.diagnostics["sources"] as? [String], [source.rawValue])
@@ -192,12 +212,61 @@ extension ApprovalTests {
                 try expect(monitor.token === token)
             }
             monitor.set(source, active: false)
-            try expect(monitor.token == nil)
-            try expectEqual(monitor.diagnostics["assertionActive"] as? Bool, false)
+            try expect(monitor.token === engineToken)
+            try expectEqual(monitor.diagnostics["assertionActive"] as? Bool, true)
         }
+#if DEBUG
+        let signal = RemoteTerminalChangeSignal()
+        engine.claudeHookSignals["wake-fixture"] = signal
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            let before = signal.revision
+            center.post(name: name, object: nil)
+            try expectEqual(signal.revision, before + 1)
+        }
+#endif
         engine.stop()
         try expect(engine.sessionMonitoringActivity == nil)
     }
+
+    func testColdKeyboardSampleOnInputWorker() async throws {
+        let tty = "/dev/fixture"
+        for (idle, flags, held): (TimeInterval, CGEventFlags, Bool) in [(4, [], false), (0.2, [], true), (4, .maskCommand, true)] {
+            let sampler = KeyboardActivitySampler { .init(idle: idle, flags: flags, bundle: "com.apple.Terminal") }
+            let keyboard = NativeKeyboardActivity(sampler: sampler, inputTargetTTY: { _ in tty })
+            let result = await Task.detached { keyboard.hasPriority(terminal: .terminal, tty: tty) }.value
+            try expectEqual(result, held)
+            try expectNil(keyboard.holdCounts.snapshot["sampler_nil"])
+        }
+    }
+
+#if DEBUG
+    func testKeyboardTargetReadWaitsForMonitor() async throws {
+        let gate = AutomationIPC()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let monitor = Task {
+            try await gate.read(host: "Terminal", purpose: .monitor) {
+                entered.signal()
+                return release.wait(timeout: .now() + 2) == .success
+            }
+        }
+        try expect(await Task.detached { entered.wait(timeout: .now() + 1) == .success }.value)
+        let read = Task.detached { try TerminalAppleEvents.keyboardTargetTTY(gate: gate) { "/dev/fixture" } }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.4
+        while gate.snapshot().waitingByHost?["Terminal"] != 1 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw AppError.message("Focus read did not wait for monitor") }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        release.signal()
+        try expect(try await monitor.value)
+        try expectEqual(try await read.value, "/dev/fixture")
+        let nested = try await gate.input(host: "Terminal", budget: 1) {
+            try TerminalAppleEvents.keyboardTargetTTY(gate: gate) { "/dev/nested" }
+        }
+        try expectEqual(nested, "/dev/nested")
+    }
+#endif
 
     @MainActor func testMonitorRecoversVerifiedConnectionAfterTimeout() async throws {
         final class Probe: @unchecked Sendable {
@@ -484,7 +553,7 @@ extension ApprovalTests {
         try expectEqual(keyboard.holdCounts.snapshot, ["sampler_nil": 1])
         try await Task.sleep(for:.milliseconds(50))
         try expect(provider.sample() == nil)
-        clock.lock.withLock { clock.time += 10 }
+        clock.lock.withLock { clock.time += 11 }
     }
 
     func testTargetHoldDiagnostics() async throws {

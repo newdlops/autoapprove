@@ -549,9 +549,19 @@ enum TerminalAppleEvents {
         return try TerminalAppleEventReader(timeout: 2) { try inputEvent(owner: owner, subject: $0, timeout: $1) }.profileTitles(ttys)
     }
 
-    static func keyboardTargetTTY() throws -> String? {
+    static func keyboardTargetTTY(gate: AutomationIPC = .shared,
+                                  read: @escaping () throws -> String? = readKeyboardTarget) throws -> String? {
+        // Keep both focus observations in one read slot. An input worker already
+        // holding this host reuses its flight and its remaining deadline.
+        return try gate.run(host: ScreenHost.terminal.title, readOnly: true, budget: 1,
+                            admissionWait: 0.5, tripsBreaker: false, body: read)
+    }
+
+    private static func readKeyboardTarget() throws -> String? {
         let owner = try TerminalProcessLookup.running()
-        return try TerminalAppleEventReader(timeout:1) {try inputEvent(owner:owner,subject:$0,timeout:$1,tripsBreaker:false)}.keyboardTargetTTY()
+        return try TerminalAppleEventReader(timeout: 1) {
+            try inputEvent(owner: owner, subject: $0, timeout: $1, tripsBreaker: false)
+        }.keyboardTargetTTY()
     }
     static func prepareLiveInput(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil) throws -> TerminalWindowMetadata? {
         let owner=try suppliedOwner ?? TerminalProcessLookup.running()

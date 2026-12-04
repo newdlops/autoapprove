@@ -2,7 +2,11 @@ import Foundation
 import JavaScriptCore
 import CoreGraphics
 import TerminalInputSupport
+#if DEBUG
+@testable import AutoApproveCore
+#else
 import AutoApproveCore
+#endif
 
 private func recoveryPrompt(_ command: String, agent: AgentKind = .codex) -> String {
     let heading = agent == .codex ? "Would you like to run the following command?" : "Bash command\n  \(command)\nDo you want to proceed?"
@@ -74,6 +78,31 @@ private final class DeliveredFrameProbe:@unchecked Sendable {
 }
 
 extension ApprovalTests {
+#if DEBUG
+    func testCancelledScreenReservationReleasesOnlyItsToken() async throws {
+        let probe = ApprovalRecoveryProbe()
+        let (engine, sessions, directory) = try recoveryEngine(probe)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let id = sessions[0].id
+        engine.receiveScreen(sessionID: id, raw: recoveryPrompt("pwd"), generation: "fixture")
+        try expect(engine.screens[id]?.scheduledID != nil)
+        engine.automationRuntime.cancelScreenApprovals(id)
+        try await waitForRecovery({ engine.screens[id]?.scheduledID == nil }, "Cancelled before launch")
+        engine.screens[id]?.retryAfter = Date(timeIntervalSinceNow: 60)
+        engine.scheduleScreenApproval(id)
+        try expect(engine.screens[id]?.scheduledID != nil)
+        await Task.yield()
+        engine.automationRuntime.cancelScreenApprovals(id)
+        try await waitForRecovery({ engine.screens[id]?.scheduledID == nil }, "Cancelled during backoff")
+        engine.scheduleScreenApproval(id)
+        let replacement = UUID()
+        engine.automationRuntime.cancelScreenApprovals(id)
+        engine.screens[id]?.scheduledID = replacement
+        try await waitForRecovery({ !engine.automationRuntime.sessionIDs.contains(id) }, "Cancelled task still registered")
+        try expectEqual(engine.screens[id]?.scheduledID, replacement)
+        try expect(probe.inputs.isEmpty)
+    }
+#endif
     @MainActor func testCodexFenceHoldsPreserveReasonAndAudit() throws {
         let probe = ApprovalRecoveryProbe()
         let (engine,sessions,dir) = try recoveryEngine(probe, host: .terminal)
@@ -81,6 +110,10 @@ extension ApprovalTests {
         let base = recoveryPrompt("echo fixture").replacingOccurrences(of: "1. Yes", with: "1. Yes, proceed (y)")
             .replacingOccurrences(of: "2. No", with: "2. No, and tell Codex what to do differently (esc)")
         try expect(PromptDetector.detect(base, agent: .codex) != nil)
+        for quoted in ["```text\n" + base + "\n```", "• Ran a command\n    ```text\n" + base] {
+            try expectNil(PromptDetector.detect(quoted, agent: .codex))
+            try expectNil(TerminalChoiceQuestion.detectPermission(quoted, agent: .codex))
+        }
         for (raw, phrase) in [("   ```\n\n" + base, "제목 앞의 코드 블록"),
                               (base.replacingOccurrences(of: "echo fixture", with: "echo 'prefix ``` suffix'"), "요청에 코드 블록")] {
             try expectNil(PromptDetector.detect(raw, agent: .codex))

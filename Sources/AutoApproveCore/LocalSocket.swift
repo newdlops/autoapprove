@@ -141,7 +141,7 @@ public final class SocketServer: @unchecked Sendable {
     private let path: String
     private let handler: (JSONObject, SocketConnection) -> Void
     private let disconnected: (String) -> Void
-    private let queue = DispatchQueue(label: "autoapprove.local-socket", qos: .utility)
+    private let queue = DispatchQueue(label: "autoapprove.local-socket", qos: .userInitiated)
     private var availablePeerQueues: [DispatchQueue] = []
     private let queueKey = DispatchSpecificKey<Bool>()
     private var listener: DispatchSourceRead?
@@ -207,7 +207,7 @@ public final class SocketServer: @unchecked Sendable {
             let disconnected = disconnected
             // A slow writer may wait in the existing synchronous handler. Keep
             // its serial work separate so it cannot stall healthy peers.
-            let receiveQueue = availablePeerQueues.popLast() ?? DispatchQueue(label: "autoapprove.local-peer", qos: .utility)
+            let receiveQueue = availablePeerQueues.popLast() ?? DispatchQueue(label: "autoapprove.local-peer", qos: .userInitiated)
             peer.startReceiving(on: receiveQueue, handler: handler, disconnected: { [weak self] id in
                 guard let self else { disconnected(id); return }
                 self.queue.async { [weak self] in
