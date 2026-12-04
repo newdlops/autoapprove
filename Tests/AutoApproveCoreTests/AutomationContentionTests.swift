@@ -219,29 +219,42 @@ extension ApprovalTests {
     }
 
     func testBlockedAutomationIsolation() async throws {
-        let recovery = AutomationIPC()
         let host = "Terminal"
-        func timeout() throws -> Int { throw NSError(domain:NSOSStatusErrorDomain,code:-1712) }
-        func expectReadBackoff() throws {
-            do {
-                _ = try recovery.run(host:host,readOnly:true,budget:2) { 0 }
-                throw AppError.message("Read started during recovery backoff")
-            } catch AutomationIPC.Failure.open {}
+        let probe = DispatchSemaphore(value: 0)
+        let recovery = AutomationIPC(cooldown: 2, healthProbe: { _ in probe.signal() })
+        func timeout() throws -> Int { throw NSError(domain: NSOSStatusErrorDomain, code: -1712) }
+
+        for _ in 0..<4 {
+            try expectThrows(try recovery.run(host: host, readOnly: true, budget: 1, tripsBreaker: false, body: timeout))
         }
-        try expectThrows(try recovery.run(host:host,readOnly:true,budget:2) { throw AutomationIPC.Failure.timeout })
-        try expectReadBackoff()
-        try await Task.sleep(for:.milliseconds(1050))
-        do { _ = try recovery.run(host:host,readOnly:true,budget:2,body:timeout) }
-        catch let error as NSError { try expectEqual(error.code,-1712) }
-        try await Task.sleep(for:.milliseconds(1050))
-        try expectReadBackoff()
-        try await Task.sleep(for:.milliseconds(1050))
-        try expectThrows(try recovery.runInput(host:host,budget:2) { 0 })
-        try expectEqual(try await recovery.read(host:host) { 1 },1)
-        try expectEqual(try recovery.runInput(host:host,budget:2) { 1 },1)
-        try expectThrows(try recovery.runInput(host:host,budget:2,body:timeout))
-        try await Task.sleep(for:.milliseconds(1050))
-        try expectReadBackoff()
+        try expectEqual(recovery.cooldownRemaining(host), 0)
+        for _ in 0..<2 {
+            try expectThrows(try recovery.run(host: host, readOnly: true, budget: 1, body: timeout))
+            try expectEqual(recovery.cooldownRemaining(host), 0)
+        }
+        try expectEqual(try recovery.runInput(host: host, budget: 1) { 1 }, 1)
+        try expectEqual(probe.wait(timeout: .now()), .timedOut)
+        for count in 1...3 {
+            try expectThrows(try recovery.run(host: host, readOnly: true, budget: 1, body: timeout))
+            try expectEqual(recovery.cooldownRemaining(host) > 0, count == 3)
+            if count < 3 {
+                try expectEqual(try recovery.run(host: host, readOnly: true, budget: 1, tripsBreaker: false) { 1 }, 1)
+            }
+        }
+        do {
+            _ = try await recovery.read(host: host, purpose: .monitor) { 0 }
+            throw AppError.message("Monitor started during recovery backoff")
+        } catch let refusal as AutomationIPC.ReadNotStarted { try expectEqual(refusal.reason, .open) }
+        try expectEqual(try await recovery.input(host: host, budget: 1) { 2 }, 2)
+        try expectEqual(probe.wait(timeout: .now()), .success)
+        try expectEqual(recovery.cooldownRemaining(host), 0)
+        try expectEqual(try await recovery.read(host: host, purpose: .monitor) { 3 }, 3)
+        try expectThrows(try recovery.runInput(host: host, budget: 1, body: timeout))
+        do {
+            _ = try await recovery.input(host: host, budget: 1) { 0 }
+            throw AppError.message("Input started during the uncertain-write cooldown")
+        } catch let refusal as AutomationIPC.InputNotStarted { try expectEqual(refusal.reason, .open) }
+        try expectEqual(probe.wait(timeout: .now()), .timedOut)
 
         let gate = AutomationIPC(cooldown:0.04)
         let release = DispatchSemaphore(value:0), entered = DispatchSemaphore(value:0)
@@ -265,8 +278,7 @@ extension ApprovalTests {
         try expectEqual(gate.snapshot().inFlight,1)
         release.signal()
         while gate.snapshot().inFlight != 0 { try await Task.sleep(for:.milliseconds(5)) }
-        try expectThrows(try gate.run(host:"Terminal",readOnly:false,budget:0.2) { 0 })
-        try await Task.sleep(for:.milliseconds(50))
+        try expectEqual(try gate.run(host:"Terminal",readOnly:false,budget:0.2) { 0 }, 0)
         let result = try await Task.detached { try gate.run(host:"Terminal",readOnly:true,budget:0.2) { 23 } }.value
         try expectEqual(result,23)
         try expectEqual(gate.snapshot().late,1)
@@ -340,9 +352,95 @@ extension ApprovalTests {
         try expectEqual(gate.snapshot().inFlight,1)
         let other = Task { try await gate.read(host:"B") { entered.signal(); release.wait(); return true } }
         while entered.wait(timeout:.now()) != .success { try await Task.sleep(for:.milliseconds(2)) }
-        try expectThrows(try gate.run(host:"C",readOnly:true,budget:0.05) { 0 })
+        try expectEqual(try gate.run(host:"C",readOnly:true,budget:0.5) { 3 },3)
         release.signal(); release.signal()
         try expect(try await other.value)
+    }
+
+    func testIndependentAutomationHostsAndBudgets() async throws {
+        let gate = AutomationIPC()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let hosts = ["Terminal", "iTerm2", "Orca", "fixture-4", "fixture-5", "fixture-6"]
+        defer { for _ in hosts { release.signal() } }
+        let tasks = hosts.map { host in Task {
+            try await gate.read(host: host, budget: 5) {
+                entered.signal()
+                return release.wait(timeout: .now() + 4) == .success
+            }
+        } }
+        let allEntered = await Task.detached {
+            let deadline = DispatchTime.now() + 2
+            return hosts.allSatisfy { _ in entered.wait(timeout: deadline) == .success }
+        }.value
+        try expect(allEntered, "Each host must have an independent worker")
+        try expectEqual(gate.snapshot().inFlight, 6)
+        for host in ["Terminal", "fixture-7"] {
+            do {
+                _ = try gate.run(host: host, readOnly: true, budget: 1) { 0 }
+                throw AppError.message("Admitted beyond the per-host or worker limit")
+            } catch AutomationIPC.Failure.busy {}
+        }
+        for _ in hosts { release.signal() }
+        for task in tasks { try expect(try await task.value) }
+        let limits = try gate.run(host: "Terminal", readOnly: true, budget: 1) {
+            let child = try gate.run(host: "Terminal", readOnly: true, budget: 0.2) {
+                try gate.remainingBudget(upTo: 40)
+            }
+            return (child, try gate.remainingBudget(upTo: 25))
+        }
+        try expect(limits.0 > 0 && limits.0 <= 0.2)
+        try expect(limits.1 > limits.0 && limits.1 <= 1)
+    }
+
+    func testAutomationWaiterPriorityAndCancellation() async throws {
+        final class Order: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [String] = []
+            func append(_ name: String) { lock.withLock { entries.append(name) } }
+            var observed: [String] { lock.withLock { entries } }
+        }
+        let gate = AutomationIPC(), order = Order()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let blocker = Task { try await gate.read(host: "Terminal", budget: 4) {
+            entered.signal()
+            return release.wait(timeout: .now() + 3) == .success
+        } }
+        try expect(await Task.detached { entered.wait(timeout: .now() + 1) == .success }.value)
+        func waitForDepth(_ expected: Int) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.6
+            while (gate.snapshot().waitingByHost?["Terminal"] ?? 0) != expected {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw AppError.message("Did not observe \(expected) waiting requests")
+                }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        let requests: [(AutomationIPC.Purpose, String)] = [
+            (.monitor, "monitor-1"), (.validation, "validation-1"), (.input, "input-1"),
+            (.monitor, "monitor-2"), (.validation, "validation-2"), (.input, "input-2"), (.recovery, "recovery")
+        ]
+        var tasks: [Task<Void, Error>] = []
+        for (purpose, name) in requests {
+            tasks.append(Task {
+                if purpose == .input {
+                    try await gate.input(host: "Terminal", budget: 1) { order.append(name) }
+                } else {
+                    try await gate.read(host: "Terminal", budget: 1, waitForSlot: purpose != .monitor, purpose: purpose) { order.append(name) }
+                }
+            })
+            try await waitForDepth(tasks.count)
+        }
+        let cancelled = Task { try await gate.read(host: "Terminal", budget: 1, waitForSlot: true) { order.append("cancelled") } }
+        try await waitForDepth(tasks.count + 1)
+        cancelled.cancel()
+        do { try await cancelled.value; throw AppError.message("Cancelled admission succeeded") } catch is CancellationError {}
+        try await waitForDepth(tasks.count)
+        release.signal()
+        try expect(try await blocker.value)
+        for task in tasks { try await task.value }
+        try expectEqual(order.observed, ["recovery", "input-1", "input-2", "validation-1", "validation-2", "monitor-1", "monitor-2"])
+        try await waitForDepth(0)
     }
 
     func testStaleKeyboardSampleRetainsPriority() async throws {
@@ -472,7 +570,7 @@ extension ApprovalTests {
             release.signal()
             while cancelGate.snapshot().inFlight > 0 { try await Task.sleep(for:.milliseconds(2)) }
             if expired {
-                try expect((0...1).contains(cancelGate.cooldownRemaining(host)))
+                try expectEqual(cancelGate.cooldownRemaining(host), 0)
                 try expectEqual(cancelGate.snapshot().byHost[host]?["monitor"]?.timeouts,1)
             } else {
                 try expectEqual(try await cancelGate.input(host:host,budget:1) { 1 },1)

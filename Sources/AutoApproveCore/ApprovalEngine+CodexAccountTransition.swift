@@ -603,7 +603,7 @@ extension ApprovalEngine {
                       let entry=profile.entries.first(where:{$0.id==member.entryID}) else{throw AppError.message("그룹 복원 뒤 현재 터미널 연결을 확인하지 못했습니다.")}
                 try await connectCodexApprovals(sessionID:current.id,threadID:entry.conversationID)
                 guard let host=ScreenHost(kind:current.terminal),screenConnections[host]?.enabled==true else{throw AppError.message("복원한 원래 터미널의 화면 연결이 끊겼습니다.")}
-                let frame=try await remoteTerminal(sessionID:current.id,realtime:true,textOnly:true)
+                let frame=try await remoteTerminal(sessionID:current.id,realtime:true,textOnly:true, requireFresh: true)
                 // Discovery creates a new runtime with no monitor channel. Do
                 // not race the next background poll when restoring its opt-in.
                 try Task.checkCancellation()
@@ -623,7 +623,7 @@ extension ApprovalEngine {
         guard let expected=context.originalGoals[entry.conversationID],let home=entry.providerHome,
               let host=ScreenHost(kind:original.terminal),screenConnections[host]?.enabled==true,
               let adapter=screenAdapters[host] else{return false}
-        let frame=try await remoteTerminal(sessionID:original.id,realtime:true,textOnly:true)
+        let frame=try await remoteTerminal(sessionID:original.id,realtime:true,textOnly:true, requireFresh: true)
         let raw=frame.screen
         guard raw.contains("Resume paused goal?"),raw.contains("Mark it active and continue when idle"),
               raw.contains("Keep it paused; use /goal resume later"),raw.contains("esc back") else{return false}
@@ -1072,7 +1072,7 @@ extension ApprovalEngine {
                 guard let selected=environment?["CODEX_HOME"] ?? environment?["HOME"].map({$0+"/.codex"}),
                       (try? CodexAccountTransitionTarget.canonicalHome(selected))==home else{continue}
                 officialAttachmentRetryAfter[original.id]=Date().addingTimeInterval(30)
-                let frame=try await remoteTerminal(sessionID:original.id,realtime:true,textOnly:true)
+                let frame=try await remoteTerminal(sessionID:original.id,realtime:true,textOnly:true, requireFresh: true)
                 guard (allowActive || ActivityDetector.detect(frame.screen,agent:.codex).phase == .idle),CodexStatusIdentity.canQuery(frame.screen) else {
                     codexAttachmentWaitReasons[original.id]="빈 입력창을 확인한 뒤 연결합니다. 작성 중인 입력·질문은 유지됩니다."
                     continue

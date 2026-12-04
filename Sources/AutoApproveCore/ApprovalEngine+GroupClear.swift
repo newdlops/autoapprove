@@ -245,7 +245,7 @@ extension ApprovalEngine {
                 guard !(await userInputHasPriority(current.id,backgroundOnly:true)), !snapshot.paused, !automaticInputBusy(current.id),
                       sessions[current.id]?.pendingInTerminal == false, sessions[current.id]?.phase != .approval,
                       !sendingMessages.contains(current.id), !groupStatusQueries.contains(current.id) else { return nil }
-                let frame = try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                let frame = try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
                 guard clearFrameReady(frame.screen, agent: current.agent) else { return nil }
                 return frame
             }
@@ -324,7 +324,7 @@ extension ApprovalEngine {
                 try saveGroupClearTarget(job.id, target)
                 do {
                     _ = try await sendOriginalTerminalMessage(current, object: ["text": current.agent == .agy ? "/new" : "/clear", "revision": frame.revision], textOnly: true, backgroundOnly: true, callerConfirmsCommand: !(leaderSelfClear && current.agent == .codex), preflight: { _ in
-                        let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                        let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
                         let userPriority=await self.userInputHasPriority(current.id,backgroundOnly:true)
                         let latestGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == job.groupID }
                         guard let latestGroup, latestGroup.leaderMemberID == nil || latestGroup.canManage(job.callerMemberID, member: target.memberID),

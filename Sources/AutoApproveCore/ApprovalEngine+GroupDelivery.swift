@@ -100,7 +100,7 @@ extension ApprovalEngine {
             return true
         }
         guard try valid(), groupMessageMayInterrupt(live), !(await userInputHasPriority(live.id, backgroundOnly:true)) else { return }
-        let frame = try await remoteTerminal(sessionID:live.id, realtime:true, textOnly:true)
+        let frame = try await remoteTerminal(sessionID:live.id, realtime:true, textOnly:true, requireFresh: true)
         guard frame.inputReason == nil, frame.outputReason == nil,
               !RemoteMessageReadiness.hasMenu(frame.screen, agent:session.agent),
               (session.agent == .claude ? ClaudeComposerReadiness.emptyInterruptComposer(frame.screen) : Self.emptyGroupComposer(frame.screen, agent:session.agent)),
@@ -361,7 +361,7 @@ extension ApprovalEngine {
         }
         guard ![.working, .approval, .input, .ended].contains(session.phase), !session.pendingInTerminal,
               !automaticInputBusy(session.id), !userInputHasPriority(session.id),
-              let frame = try? await remoteTerminal(sessionID: session.id, realtime: true, textOnly: true),
+              let frame = try? await remoteTerminal(sessionID: session.id, realtime: true, textOnly: true, requireFresh: true),
               frame.inputReason == nil,
               session.agent == .codex ? CodexStatusIdentity.canQuery(frame.screen) : ClaudeComposerReadiness.isEmpty(frame.screen) else { return .unknown }
         guard let box = try? groupMailbox(), let current = try? box.message(messageID) else { return .unknown }
@@ -444,7 +444,7 @@ extension ApprovalEngine {
             let screenDraft = now.agent == .claude && now.phase == .input && now.detail == "CLI 입력창에 내용이 있습니다. 터미널에서 확인해주세요." && live.claudeRegisteredStatus == "idle"
             guard now.phase != .approval, now.phase != .input || screenDraft, !now.pendingInTerminal else { throw hold("수신 탭의 질문 또는 승인 처리를 기다립니다.") }
             if message.deliversBody, now.phase == .working, !backgroundComposerReady(live) {
-                _ = try? await remoteTerminal(sessionID:now.id,realtime:true,textOnly:true)
+                _ = try? await remoteTerminal(sessionID:now.id,realtime:true,textOnly:true, requireFresh: true)
             }
             guard !message.deliversBody || now.phase != .working || backgroundComposerReady(live) && (live.claudeRegisteredStatus.map(ClaudeSessionRegistration.acceptsPrompt) ?? true) else { throw hold("수신 탭의 작업이 끝나기를 기다립니다.") }
         }
@@ -456,7 +456,7 @@ extension ApprovalEngine {
         }
         let clearRevision = messageClearRevisions[group.id]
         func preflight() async throws -> String? {
-            let frame = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+            let frame = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
             var empty = current.agent == .codex ? CodexStatusIdentity.canQuery(frame.screen)
                 : current.agent == .agy ? AgyComposerReadiness.isEmpty(frame.screen) : ClaudeComposerReadiness.isEmpty(frame.screen)
             if current.agent == .claude, let channel = live.claudePromptChannel {
@@ -1237,7 +1237,7 @@ extension ApprovalEngine {
                        let live = SessionGroupMatching.match(member,in:observed), live.id == task.workerSessionID,
                        live.conversationID == task.workerConversationID {
                         _ = try? await refreshBackgroundJobs(live,group:group,member:member)
-                        let frame = try? await remoteTerminal(sessionID:live.id,realtime:true,textOnly:true)
+                        let frame = try? await remoteTerminal(sessionID:live.id,realtime:true,textOnly:true, requireFresh: true)
                         if let info = try? backgroundDetails(group:group.id,member:member.id,live:live,screen:frame.flatMap { $0.outputReason == nil ? $0.screen : nil }),
                            let count = info.count, count > 0 {
                             detail = " 백그라운드 셸 " + String(count) + "개 실행 중."

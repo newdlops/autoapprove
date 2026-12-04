@@ -406,7 +406,7 @@ extension ApprovalEngine {
                                   diagnostics: ["delivery": "not_started", "retryable": "true"])
         }
         defer { groupStatusQueries.remove(runtime) }
-        let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex)
+        let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
         let ready = original.agent == .codex ? CodexStatusIdentity.canQuery(before.screen) :
             SystemSafetyComposer.capture(before.screen, agent: original.agent, text: "/status") != nil &&
                 PromptDetector.normalizedLines(before.screen).last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("❯") })?.trimmingCharacters(in: .whitespaces) == "❯"
@@ -429,7 +429,7 @@ extension ApprovalEngine {
                     codexStatusQuery: true, textOnly: true, backgroundOnly: backgroundOnly)
                 for _ in 0..<15 {
                     try await Task.sleep(for: .milliseconds(120))
-                    let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: true)
+                    let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: true, requireFresh: true)
                     if CodexStatusIdentity.directoryBoundary(frame.screen, cwd: original.cwd) == .ready {
                         hasDirectoryBoundary = true
                         break
@@ -465,7 +465,7 @@ extension ApprovalEngine {
                   current.cwd == original.cwd, current.tty == original.tty, current.phase != .ended else {
                 throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다. 저장하지 않았습니다.")
             }
-            let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex)
+            let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
             if let visibleBefore {
                 let visibleCards = CodexStatusIdentity.cards(frame.screen)
                 // Moving an older card into the visible region is not a new
@@ -1040,7 +1040,7 @@ extension ApprovalEngine {
                   group.sameMembership(as: saved), saved.members.contains(member) else { throw GroupJobProvider.stale() }
         }
         try validate()
-        let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true)
+        let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true, requireFresh: true)
         guard frame.outputReason == nil, frame.inputReason == nil,
               !RemoteMessageReadiness.hasMenu(frame.screen, agent: session.agent) else { throw GroupJobProvider.stale() }
         let phase = ActivityDetector.detect(frame.screen, agent: session.agent).phase
@@ -1229,7 +1229,7 @@ extension ApprovalEngine {
             return "우선 회신을 예약했습니다. 입력할 수 있게 되면 오래된 질문부터 처리합니다."
         }
         do {
-            let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true)
+            let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true, requireFresh: true)
             guard !(await userInputHasPriority(live.id, backgroundOnly: true)), !session.pendingInTerminal, frame.inputReason == nil,
                   !RemoteMessageReadiness.hasMenu(frame.screen, agent: session.agent),
                   ActivityDetector.nonemptyTail(frame.screen).suffix(8).contains(where: {
@@ -1669,25 +1669,24 @@ extension ApprovalEngine {
         return best.flatMap { $0.observedAt >= since ? $0 : nil }
     }
 
-    func readGroupStatusBatch(_ targets: [AgentSession], host: ScreenHost) async {
+    package func readGroupStatusBatch(_ targets: [AgentSession], host: ScreenHost) async {
         guard !targets.isEmpty, let adapter = screenAdapters[host] else { return }
-        let started = Date(), epoch = observationEpoch
-        let requested = targets.map { ScreenTarget(tty: $0.tty, handle: $0.screenHandle) }
-        guard let snapshot = try? await adapter.readForValidation(requested, host: host),
+        let epoch = observationEpoch
+        guard let observation = try? await observeTerminalText(targets, host: host, adapter: adapter, source: .group),
               !Task.isCancelled, observationEpoch == epoch, !remoteInputStopped else { return }
-        let rows = Dictionary(grouping: snapshot.screens, by: \.tty)
+        let rows = Dictionary(grouping: observation.snapshot.screens, by: \.tty)
         let owners = Dictionary(grouping: targets, by: \.tty)
         for target in targets {
-            guard owners[target.tty]?.count == 1, let matches = rows[target.tty], matches.count == 1, let screen = matches.first,
+            guard let observedAt = observation.dates[target.id], owners[target.tty]?.count == 1, let matches = rows[target.tty], matches.count == 1, let screen = matches.first,
                   let current = sessions[target.id], remoteCanRead(current), current.terminal == host.kind,
                   current.tty == target.tty, current.screenHandle == target.screenHandle,
-                  (groupConversationStarts[target.id]?.since ?? .distantPast) <= started,
-                  (groupReadScreens[target.id]?.observedAt ?? .distantPast) < started else { continue }
+                  (groupConversationStarts[target.id]?.since ?? .distantPast) <= observedAt,
+                  (groupReadScreens[target.id]?.observedAt ?? .distantPast) < observedAt else { continue }
             let raw = String(screen.contents.suffix(8192))
             let activity = ActivityDetector.detect(raw, agent: current.agent)
-            groupReadScreens[target.id] = GroupStatusScreen(raw: raw, observedAt: started, activity: activity)
+            groupReadScreens[target.id] = GroupStatusScreen(raw: raw, observedAt: observedAt, activity: activity)
             if !sessions.values.contains(where: { $0.id != current.id && $0.tty == current.tty && $0.phase != .ended && $0.agent != .shell }) {
-                recordScreenModel(raw, session: current, host: host, at: started)
+                recordScreenModel(raw, session: current, host: host, at: observedAt)
             }
         }
     }
@@ -2026,7 +2025,7 @@ extension ApprovalEngine {
             }
             try validate()
         }
-        var frame = try await remoteTerminal(sessionID:session.id,realtime:true,textOnly:true)
+        var frame = try await remoteTerminal(sessionID:session.id,realtime:true,textOnly:true, requireFresh: true)
         if ["pause","clear"].contains(action), frame.inputReason == nil, frame.outputReason == nil,
            !RemoteMessageReadiness.hasMenu(frame.screen,agent:member.agent), frame.keys.contains("escape"),
            ActivityDetector.detect(frame.screen,agent:member.agent).phase == .working ||
@@ -2038,7 +2037,7 @@ extension ApprovalEngine {
             _ = try await remoteInput(input,automaticAuthorization:validate,authorizationSource:"그룹장 Goal 중지",backgroundOnly:true)
             for _ in 0..<12 {
                 try await Task.sleep(for:.milliseconds(200))
-                frame = try await remoteTerminal(sessionID:session.id,realtime:true,textOnly:true)
+                frame = try await remoteTerminal(sessionID:session.id,realtime:true,textOnly:true, requireFresh: true)
                 if Self.groupComposerIdle(frame,agent:member.agent) { break }
             }
         }
@@ -2060,7 +2059,7 @@ extension ApprovalEngine {
             } else {
                 try await sendGroupLine(session,text:line,groupTarget:live) {
                     try validate()
-                    let fresh = try await self.remoteTerminal(sessionID:session.id,realtime:true,textOnly:true)
+                    let fresh = try await self.remoteTerminal(sessionID:session.id,realtime:true,textOnly:true, requireFresh: true)
                     guard Self.groupComposerIdle(fresh,agent:member.agent) else { throw GroupJobProvider.stale() }
                     return fresh.screen
                 }
@@ -2297,7 +2296,7 @@ extension ApprovalEngine {
         }
         try validate()
         guard [.terminal,.iterm,.tmux].contains(live.session.terminal), let prompt = try box.submissionPrompt(id,conversation:conversation) else { throw GroupJobProvider.stale() }
-        let frame = try await remoteTerminal(sessionID:live.id,realtime:true,textOnly:true)
+        let frame = try await remoteTerminal(sessionID:live.id,realtime:true,textOnly:true, requireFresh: true)
         guard frame.inputReason == nil, frame.outputReason == nil, Self.matchesGroupDraft(prompt,screen:frame.screen,agent:live.session.agent),
               !(await nativeUserInputHasPriority(live.id,backgroundOnly:true)) else { throw RemoteHTTPError(409,"입력창과 저장된 제출 원문이 일치하지 않습니다.") }
         if live.session.agent == .claude, ClaudeComposerReadiness.framedCandidate(frame.screen) == prompt {
@@ -2358,7 +2357,7 @@ extension ApprovalEngine {
            let (_, _, live) = try? await groupEvidenceTarget(object, groupID: groupID, memberID: message.recipientID),
            let conversation = live?.conversationID, let live,
            let prompt = try box.submissionPrompt(id, conversation: conversation),
-           let frame = try? await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true),
+           let frame = try? await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true, requireFresh: true),
            frame.outputReason == nil, Self.matchesGroupDraft(prompt, screen: frame.screen, agent: live.session.agent),
            let (_, _, confirmed) = try? await groupEvidenceTarget(object, groupID: groupID, memberID: message.recipientID),
            confirmed?.id == live.id, confirmed?.conversationID == conversation { draftAt = frame.observedAt }
@@ -2394,7 +2393,7 @@ extension ApprovalEngine {
                   latest.sameMembership(as: saved), latest.members.contains(target) else { throw RemoteHTTPError(409, "대상 또는 입력 상태가 변경됐습니다.") }
         }
         try validate()
-        let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true)
+        let frame = try await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true, requireFresh: true)
         let agent = live.session.agent
         guard frame.inputReason == nil, frame.outputReason == nil, !RemoteMessageReadiness.hasMenu(frame.screen, agent: agent),
               ActivityDetector.detect(frame.screen, agent: agent).phase != .working else { throw RemoteHTTPError(409, "대기 중인 입력창을 확인해주세요.") }
@@ -2414,7 +2413,7 @@ extension ApprovalEngine {
               [.terminal,.iterm,.tmux].contains(live.session.terminal),
               !(await nativeUserInputHasPriority(live.id, backgroundOnly:true)) else { throw RemoteHTTPError(409, "초안 또는 대상이 변경됐거나 입력이 진행 중입니다.") }
         _ = try await remoteInput(["kind":"eraseLine","revision":token,"sessionID":live.id], automaticAuthorization: { try validate() }, authorizationSource:"그룹장 입력창 비우기", backgroundOnly:true)
-        let after = try await remoteTerminal(sessionID: live.id, realtime:true, textOnly:true)
+        let after = try await remoteTerminal(sessionID: live.id, realtime:true, textOnly:true, requireFresh: true)
         return ["stage":Self.groupComposerIdle(after, agent: agent) ? "cleared" : "unconfirmed"]
     }
 
@@ -2470,7 +2469,7 @@ extension ApprovalEngine {
             }
             return reply
         }
-        let frame = try await remoteTerminal(sessionID: endpoint.id, realtime: true, textOnly: true)
+        let frame = try await remoteTerminal(sessionID: endpoint.id, realtime: true, textOnly: true, requireFresh: true)
         guard !sendingMessages.contains(endpoint.id), !(await nativeUserInputHasPriority(endpoint.id, backgroundOnly: true)) else {
             throw RemoteHTTPError(409, "원래 터미널에서 입력이 진행 중입니다.")
         }
@@ -2520,7 +2519,7 @@ extension ApprovalEngine {
                 }
                 if let fetch {
                     let (_,_,bound) = try await groupEvidenceTarget(object,groupID:group,memberID:member,workerControl:true,localGroup:localGroup)
-                    let liveFrame = try await remoteTerminal(sessionID:endpoint.id,realtime:true,textOnly:true)
+                    let liveFrame = try await remoteTerminal(sessionID:endpoint.id,realtime:true,textOnly:true, requireFresh: true)
                     guard bound?.id == endpoint.id, bound?.conversationID == endpoint.conversationID,
                           liveFrame.screen == frame.screen, Self.groupComposerIdle(liveFrame,agent:.claude),
                           !(await nativeUserInputHasPriority(endpoint.id,backgroundOnly:true)) else { throw GroupJobProvider.stale() }
@@ -2530,7 +2529,7 @@ extension ApprovalEngine {
                 }
                 try await sendGroupLine(session,text:stopPrompt,groupTarget:endpoint) {
                     let (_,_,latest) = try await self.groupEvidenceTarget(object,groupID:group,memberID:member,workerControl:true,localGroup:localGroup)
-                    let fresh = try await self.remoteTerminal(sessionID:endpoint.id,realtime:true,textOnly:true)
+                    let fresh = try await self.remoteTerminal(sessionID:endpoint.id,realtime:true,textOnly:true, requireFresh: true)
                     guard latest?.id == endpoint.id, latest?.conversationID == endpoint.conversationID,
                           Self.groupComposerIdle(fresh,agent:.claude), ActivityDetector.backgroundCount(fresh.screen,agent:.claude) == 1,
                           !(await self.nativeUserInputHasPriority(endpoint.id,backgroundOnly:true)) else { throw GroupJobProvider.stale() }
@@ -2594,7 +2593,7 @@ extension ApprovalEngine {
         var retried = false
         while true {
             do {
-                frame = try await remoteTerminal(sessionID: before.id, realtime: true, textOnly: true)
+                frame = try await remoteTerminal(sessionID: before.id, realtime: true, textOnly: true, reuseCompletedText: false)
                 break
             } catch {
                 try Task.checkCancellation()
@@ -3341,7 +3340,7 @@ extension ApprovalEngine {
                 original = old
                 if old.isDelivered && old.status == .working {
                     if old.interruptCheckpoint == nil {
-                        let frame = try await remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true)
+                        let frame = try await remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true, requireFresh: true)
                         if old.codexQueueReceipt != nil || !Self.groupComposerIdle(frame, agent: current.agent) {
                             _ = try await interruptGroupTask(object)
                         }
@@ -3349,7 +3348,7 @@ extension ApprovalEngine {
                     var idle = false
                     for attempt in 0..<5 {
                         if attempt > 0 { try await Task.sleep(for: .milliseconds(300)) }
-                        let frame = try await remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true)
+                        let frame = try await remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true, requireFresh: true)
                         if Self.groupComposerIdle(frame, agent: current.agent) { idle = true; break }
                     }
                     guard idle else { return ["stage":"awaitingStop","taskID":old.id.uuidString,"replacementSent":false] }
@@ -3424,14 +3423,14 @@ extension ApprovalEngine {
                 func preflight() async throws -> String? {
                     var expected: String?
                     if original != nil {
-                        let frame = try await self.remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true)
+                        let frame = try await self.remoteTerminal(sessionID: worker.id, realtime: true, textOnly: true, requireFresh: true)
                         guard Self.groupComposerIdle(frame, agent: current.agent), !self.snapshot.paused else {
                             throw RemoteHTTPError(409, "작업자의 빈 대기 입력창을 다시 확인해주세요.", diagnostics:["delivery":"not_started"])
                         }
                         expected = frame.screen
                     }
                     if current.agent == .claude, let channel = worker.claudePromptChannel {
-                        let frame = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                        let frame = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
                         guard frame.inputReason == nil, !RemoteMessageReadiness.hasMenu(frame.screen, agent: .claude),
                               try await self.managedClaudeComposerReady(channel: channel, conversation: worker.conversationID, screen: frame.screen) else {
                             throw RemoteHTTPError(409, "Claude 입력창을 확인할 때까지 작업 전달을 기다립니다.", diagnostics: ["delivery": "not_started"])
@@ -3458,7 +3457,7 @@ extension ApprovalEngine {
                         let (_, _, parent, member, live, _) = try await groupDirectWorker(object, groupID: groupID, memberID: memberID)
                         guard parent.id == callerMember.id, member == target, live.id == worker.id,
                               live.conversationID == thread, live.providerHome == home else { throw GroupJobProvider.stale() }
-                        let frame = try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true)
+                        let frame = try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
                         guard Self.groupComposerIdle(frame, agent: .codex), !(await nativeUserInputHasPriority(current.id, backgroundOnly: true)) else {
                             throw RemoteHTTPError(409, "대상 대화의 입력이 끝난 뒤 다시 배정해주세요.")
                         }
@@ -3503,7 +3502,7 @@ extension ApprovalEngine {
                 var retain = (requestID != nil || queueSendStarted || deliveryAccepted) && failure?.diagnostics?["delivery"] != "not_started"
                 if !retain, failure?.diagnostics?["delivery"] == "unknown",
                    (try? groupMailbox().submittedAt(assignment.id)) != nil,
-                   let frame = try? await remoteTerminal(sessionID:worker.id,realtime:true,textOnly:true), frame.outputReason == nil {
+                   let frame = try? await remoteTerminal(sessionID:worker.id,realtime:true,textOnly:true, requireFresh: true), frame.outputReason == nil {
                     retain = Self.matchesGroupDraft(SessionGroupOrchestration.taskMessage(assignment),screen:frame.screen,agent:current.agent)
                 }
                 if var latest = try? groupOrchestration() {

@@ -111,6 +111,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let conversation: String?
     }
     var observedModels: [String: ObservedModel] = [:]
+    var textObservationFlights: [String: (key: TextObservationKey, flight: TextObservationFlight)] = [:]
+    var textObservationFrames: [String: (key: TextObservationKey, source: TextObservationSource, screen: TerminalScreen, date: Date)] = [:]
     var remoteMonitorFrames: [String: RemoteObservedScreen] = [:]
     private var claudeFeedbackDismissals: [String: (identity: String, token: UUID)] = [:]
     var remoteObservedScreens: [String: RemoteObservedScreen] = [:]
@@ -2125,10 +2127,31 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     func readRemoteScreen(_ session: AgentSession, host: ScreenHost, adapter: ScreenHostAdapter,
-                                  realtime: Bool = false, initial: Bool = false, textOnly: Bool = false) async throws -> RemoteObservedScreen {
+                                  realtime: Bool = false, initial: Bool = false, textOnly: Bool = false, requireFresh: Bool = false, reuseCompletedText: Bool = true) async throws -> RemoteObservedScreen {
         let target = ScreenTarget(tty: session.tty, handle: session.screenHandle)
         let generation = remoteGeneration(session, host: host)
-        if textOnly {
+        let compatibleLiveText = realtime && !initial && adapter.presentationScreens == nil && adapter.validationScreens == nil
+            && !userInputHasPriority(session.id)
+        if !requireFresh, textOnly || compatibleLiveText, [.terminal, .iterm].contains(host) {
+            // The first subscription may have returned the monitor frame. Its next live
+            // request must advance past that exact observation even within the cache TTL.
+            let previous = textObservationFrames[session.id]
+            let alreadyPresented = !textOnly && previous?.source == .monitor
+                && remoteFrames[session.id]?.frame.observedAt == previous?.date
+            let observation = try await observeTerminalText([session], host: host, adapter: adapter, source: .viewer,
+                                                           reuseCompleted: reuseCompletedText && !alreadyPresented)
+            let matches = observation.snapshot.screens.filter { $0.tty == target.tty }
+            guard matches.count == 1, let screen = matches.first,
+                  !observation.snapshot.failures.contains(where: { $0.tty == nil || $0.tty == target.tty }),
+                  let at = observation.dates[session.id] else {
+                throw RemoteHTTPError(503, observation.snapshot.failures.first?.message ?? "원본 터미널 화면을 읽지 못했습니다.")
+            }
+            return RemoteObservedScreen(raw: screen.contents, generation: generation, observedAt: at,
+                                        appearance: textOnly ? nil : screen.appearance?.validated(for: screen.contents),
+                                        cursor: textOnly ? nil : screen.cursor?.validated(for: screen.contents),
+                                        display: textOnly ? nil : screen.display?.validated())
+        }
+        if textOnly || requireFresh {
             let snapshot = try await adapter.isolatedRead(host) {
                 try RemoteTerminalPerformance.shared.measure(.textRead) { try adapter.readForValidation([target]) }
             }
@@ -2575,7 +2598,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if TerminalSlashCommand.commandName(in: message) != nil {
                 var request = object
                 if request["revision"] == nil {
-                    request["revision"] = try await remoteTerminal(sessionID: id, realtime: true, textOnly: true).revision
+                    request["revision"] = try await remoteTerminal(sessionID: id, realtime: true, textOnly: true, requireFresh: true).revision
                 }
                 // The message queue can store slash text but only the attached CLI can dispatch it.
                 return try await sendOriginalTerminalMessage(session, object: request, textOnly: true, backgroundOnly: true) { _ in
@@ -3263,6 +3286,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func invalidateObservationTasks() {
         observationEpoch &+= 1
+        for entry in textObservationFlights.values { entry.flight.read.cancel() }
+        textObservationFlights.removeAll()
+        textObservationFrames.removeAll()
         discoveryTask?.cancel(); discoveryTask = nil
         groupIdentityObservationTask?.cancel(); groupIdentityObservationTask = nil
         for read in hostScreenReads.values { read.task.cancel() }
@@ -3536,6 +3562,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         await observation.waitForChange()
                         continue
                     }
+                    if self.screenAdapters[host]?.usesHostIPC == true {
+                        let cooldown = AutomationIPC.shared.cooldownRemaining(host.title)
+                        if cooldown > 0 {
+                            await observation.waitForChange(timeout: cooldown)
+                            continue
+                        }
+                    }
                     if let retryAfter = self.screenConnections[host]?.retryAfter,
                        retryAfter > Date() {
                         await observation.waitForChange(timeout: min(8,retryAfter.timeIntervalSinceNow))
@@ -3799,7 +3832,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             remoteTerminalChanges[session.id]?.notify()
         }
         do {
-            let frame = try await remoteTerminal(sessionID: session.id, realtime: true, textOnly: backgroundOnly)
+            let frame = try await remoteTerminal(sessionID: session.id, realtime: true, textOnly: backgroundOnly, requireFresh: backgroundOnly)
             let live = permission ? remoteFrames[session.id].flatMap { detect($0.raw) } : frame.question
             guard frame.revision == revision, let current = live, current.id == questionID,
                   frame.keys.contains("choice"), frame.inputReason == nil else {
@@ -4115,7 +4148,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             } else {
                 let background = session.terminal == .terminal && screenAdapters[.terminal]?.backgroundInput != nil &&
                     (automaticToken != nil || screenAdapters[.terminal]?.terminalIsInBackground() == true)
-                let frame = try await remoteTerminal(sessionID: sessionID, realtime: true, textOnly: background)
+                let frame = try await remoteTerminal(sessionID: sessionID, realtime: true, textOnly: background, requireFresh: background)
                 launched = true
                 _ = try await sendOriginalTerminalMessage(session, object: ["text": message, "revision": frame.revision],
                     textOnly: background, backgroundOnly: background, questionAuthorization: {
@@ -4611,6 +4644,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             profileConversationQueries.removeValue(forKey: id)
             cancelRemoteInitialRead(id)
             remoteScreenReads.removeValue(forKey: id)?.task.cancel(); remoteFrames.removeValue(forKey: id)
+            textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
             remoteMonitorFrames.removeValue(forKey: id)
             observedModels.removeValue(forKey: id)
         }
@@ -4724,9 +4758,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     sharedDates[target.id] = observed.observedAt
                 }
             }
-            let requests = targets.filter { sharedDates[$0.id] == nil }.map {
-                ScreenTarget(tty: $0.tty, handle: $0.screenHandle, sourcePID: $0.pid, sourceStarted: $0.started)
-            }
+            let requests = targets.filter { sharedDates[$0.id] == nil }
+            let viewerDates = sharedDates
+            let waitForSlot = !monitoring || connection.admissionMisses >= 2
+            let observation = try await observeTerminalText(requests, host: host, adapter: adapter, source: .monitor, waitForSlot: waitForSlot)
+            for id in observation.reused { sharedDates[id] = observation.dates[id] }
             let reusedScreens = sharedScreens, reusedDates = sharedDates
             var cached: [String: (analysis: ScreenAnalysis?, raw: String, observedAt: Date?)] = [:]
             cached.reserveCapacity(targets.count)
@@ -4738,10 +4774,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
             }
             let analysisTargets = targets.map { (id: $0.id, tty: $0.tty, agent: $0.agent) }
-            let waitForSlot = !monitoring || connection.admissionMisses >= 2
             let worker = Task.detached(priority: .utility) {
-                let (result, deferred) = requests.isEmpty ? (TerminalSnapshot(), Set<String>()) :
-                    try await adapter.readMonitor(requests, host: host, waitForSlot: waitForSlot)
+                let (result, deferred) = (observation.snapshot, observation.deferred)
                 var screensByTTY = reusedScreens
                 screensByTTY.reserveCapacity(result.screens.count)
                 for screen in result.screens where screensByTTY[screen.tty] == nil {
@@ -4785,12 +4819,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   screenConnections[host]?.connectID == connection.connectID else { return nil }
             let hadTargets = !targets.isEmpty
             let targets = targets.filter { target in
-                guard (automationEpochs[target.id] ?? automationDefaultEpoch) == automationRuntime.epoch(target.id),
+                guard !observation.invalidated.contains(target.id), (automationEpochs[target.id] ?? automationDefaultEpoch) == automationRuntime.epoch(target.id),
                       let current = sessions[target.id], current.phase != .ended,
                       current.pid == target.pid, current.started == target.started,
                       current.tty == target.tty, current.terminal == host.kind, current.screenHandle == target.screenHandle else { return false }
-                if let latest = remoteObservedScreens[target.id]?.observedAt, latest > (reusedDates[target.id] ?? readStartedAt) { return false }
-                if let at = reusedDates[target.id] {
+                if let latest = remoteObservedScreens[target.id]?.observedAt, latest > (reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt) { return false }
+                if let at = viewerDates[target.id] {
                     guard !userInputHasPriority(target.id),
                           remoteFrames[target.id]?.frame.observedAt == at,
                           remoteFrames[target.id]?.generation == remoteGeneration(current, host: host),
@@ -4881,16 +4915,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     if ttyOwners[target.tty]?.count == 1 {
                         let previous = remoteMonitorFrames[target.id]
                         let same = previous.flatMap { ScreenTextEquality.identical($0.raw, screen.contents) ? $0.observedAt : nil }
-                        recordScreenModel(screen.contents, session: target, host: host, at: reusedDates[target.id] ?? readStartedAt, identicalTo: same)
+                        recordScreenModel(screen.contents, session: target, host: host, at: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt, identicalTo: same)
                     }
                     if let title = screen.title, sessions[target.id]?.terminalTitle != title {
                         sessions[target.id]?.terminalTitle = title
                         sessionProjectionChanged = true
                     }
                     if reusedDates[target.id] != nil { RemoteTerminalPerformance.shared.increment(.sharedMonitorScreens) }
-                    if [.terminal, .iterm].contains(host), reusedDates[target.id] == nil {
+                    if [.terminal, .iterm].contains(host), viewerDates[target.id] == nil {
                         remoteMonitorFrames[target.id] = RemoteObservedScreen(raw: screen.contents,
-                            generation: remoteGeneration(target, host: host), observedAt: readStartedAt,
+                            generation: remoteGeneration(target, host: host), observedAt: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt,
                             appearance: screen.appearance?.validated(for: screen.contents), cursor: screen.cursor?.validated(for: screen.contents), display: screen.display?.validated())
                     }
                     if sessions[target.id]?.channel != .hook || sessions[target.id]?.pendingInTerminal == true {
@@ -4904,7 +4938,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             sessionProjectionChanged = true
                         }
                         let contentsUnchanged = unchangedObservedAt[target.id].map { $0 == remoteObservedScreens[target.id]?.observedAt } ?? false
-                        receiveScreen(sessionID: target.id, raw: screen.contents, generation: approvalGeneration(target.id, host), source: host.channel, at: reusedDates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
+                        receiveScreen(sessionID: target.id, raw: screen.contents, generation: approvalGeneration(target.id, host), source: host.channel, at: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
                     }
                 }
                 if sessionProjectionChanged { publish() }
@@ -5366,6 +5400,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     func clearScreen(_ id: String, keepRemote: Bool, preserveSummary:Bool = false) {
+        textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
         groupReadScreens.removeValue(forKey: id)
         cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
@@ -5681,7 +5716,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             do {
                 try authorize()
-                let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: true)
+                let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: true, requireFresh: true)
                 try authorize()
                 guard !self.userInputHasPriority(id), !self.automaticInputBusy(id), frame.inputReason == nil,
                       frame.keys.contains("characters"), ClaudeComposerReadiness.feedbackToDismiss(frame.screen) == feedback else { return }
@@ -5769,7 +5804,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 defer { release() }
                 try authorize()
                 guard !self.automaticInputBusy(id) else { retry = true; return }
-                let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: background)
+                let frame = try await self.remoteTerminal(sessionID: id, realtime: true, textOnly: background, requireFresh: background)
                 try authorize()
                 guard let current = frame.question, current.id == choice.id, frame.inputReason == nil,
                       current.options.indices.contains(index), current.options[index] == choice.options[index],

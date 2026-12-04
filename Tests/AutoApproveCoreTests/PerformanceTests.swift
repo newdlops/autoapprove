@@ -37,6 +37,41 @@ private final class DelayedLargeScreens: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    func testInputValidationBypassesPendingAndCompletedTTYReads() async throws {
+        let fixture = try await SharedTTYFixture(blocking: 1)
+        defer { fixture.gate.release(0); fixture.stop() }
+        let tty = fixture.sessions[0].tty
+        let monitoring = Task { await fixture.engine.refreshScreenHost(.terminal) }
+        try await fixture.gate.waitForReads(1)
+        let firstValidation = try await fixture.frame(requireFresh: true)
+        try expectEqual(firstValidation.screen, "read-1 " + tty)
+        fixture.gate.release(0)
+        await monitoring.value
+        let secondValidation = try await fixture.frame(requireFresh: true)
+        try expectEqual(secondValidation.screen, "read-2 " + tty)
+        try expectEqual(fixture.gate.reads, [[tty], [tty], [tty]], "Input validation always samples the current target")
+    }
+
+    func testReusedTTYAndPIDRejectPreviousProcessObservation() async throws {
+        let fixture = try await SharedTTYFixture(blocking: 1)
+        defer { fixture.gate.release(0); fixture.stop() }
+        let old = Task { try await fixture.frame() }
+        try await fixture.gate.waitForReads(1)
+        fixture.replaceFirstProcess()
+        let session = fixture.sessions[0]
+        let frame = try await fixture.frame()
+        try expectEqual(frame.screen, "read-1 " + session.tty)
+        fixture.gate.release(0)
+        do {
+            _ = try await old.value
+            throw AppError.message("The previous process returned a screen after its TTY and PID were reused")
+        } catch let error as RemoteHTTPError {
+            try expectEqual(error.status, 409)
+        }
+        try expectEqual(try await fixture.frame().screen, frame.screen)
+        try expectEqual(fixture.gate.reads.count, 2, "A late result from the old owner cannot replace the new owner's frame")
+    }
+
     func testRepeatedWebFramesBoundParsingAndKeepChangedQuestions() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-web-frame-reuse-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

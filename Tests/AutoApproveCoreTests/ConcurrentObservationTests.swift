@@ -1,5 +1,6 @@
 import Foundation
 import AutoApproveCore
+import os
 
 final class ObservationReadGate: @unchecked Sendable {
     private let lock = NSLock()
@@ -38,7 +39,92 @@ final class ObservationReadGate: @unchecked Sendable {
     }
 }
 
+@MainActor
+final class SharedTTYFixture {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let engine: ApprovalEngine
+    let gate: ObservationReadGate
+    private let processes: OSAllocatedUnfairLock<[ProcessRecord]>
+    private(set) var sessions: [AgentSession]
+
+    init(host: ScreenHost = .terminal, count: Int = 1, blocking: Int = 0) async throws {
+        let records = Array(ProcessDiscovery.parse("""
+        91201 1 ttys921 91201 91201 Wed Oct 28 22:00:00 2026 /fixture/claude
+        91202 1 ttys922 91202 91202 Wed Oct 28 22:01:00 2026 /fixture/claude
+        91203 1 ttys923 91203 91203 Wed Oct 28 22:02:00 2026 /fixture/claude
+        """).prefix(count))
+        let processes = OSAllocatedUnfairLock(initialState: records)
+        self.processes = processes
+        sessions = records.map { AgentSession(id: $0.key, agent: .claude, pid: $0.pid, started: $0.started,
+                                              tty: "/dev/" + $0.tty, cwd: "/fixture", terminal: host.kind) }
+        let gate = ObservationReadGate(blocking: blocking)
+        self.gate = gate
+        let adapter = ScreenHostAdapter(screens: { targets in
+            let read = try gate.enter(targets.map(\.tty).sorted())
+            return .init(screens: targets.map { .init(tty: $0.tty, contents: "read-\(read) \($0.tty)", title: "read-\(read)") })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil })
+        engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { _ in [] },
+            processReader: { processes.withLock { $0 } }, screenAdapters: [host: adapter],
+            terminalInputAvailable: { false }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        await engine.connectScreenHost(host)
+        engine.updateDiscovery(sessions, records: records)
+    }
+
+    func frame(_ index: Int = 0, textOnly: Bool = true, requireFresh: Bool = false) async throws -> RemoteTerminalFrame {
+        try await engine.remoteTerminal(sessionID: sessions[index].id, realtime: true, textOnly: textOnly, requireFresh: requireFresh)
+    }
+
+    func replaceFirstProcess() {
+        let replacement = ProcessDiscovery.parse("91201 1 ttys921 91201 91201 Wed Oct 28 23:00:00 2026 /fixture/claude")[0]
+        sessions[0].id = replacement.key
+        sessions[0].started = replacement.started
+        let live = processes.withLock { records in records[0] = replacement; return records }
+        engine.updateDiscovery(sessions, records: live)
+    }
+
+    func stop() {
+        engine.stop()
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 extension ApprovalTests {
+    func testConcurrentMonitorAndViewersShareOneTTYRead() async throws {
+        for host in [ScreenHost.terminal, .iterm] {
+            let fixture = try await SharedTTYFixture(host: host, blocking: 1)
+            defer { fixture.gate.release(0); fixture.stop() }
+            let monitor = Task { await fixture.engine.refreshScreenHost(host) }
+            try await fixture.gate.waitForReads(1)
+            let viewers = (0..<4).map { _ in Task { try await fixture.frame(textOnly: host == .terminal) } }
+            for _ in viewers { await Task.yield() }
+            fixture.gate.release(0)
+            await monitor.value
+            for viewer in viewers {
+                try expectEqual(try await viewer.value.screen, "read-0 " + fixture.sessions[0].tty)
+            }
+            try expectEqual(fixture.gate.reads, [[fixture.sessions[0].tty]])
+        }
+    }
+
+    func testGroupBatchesShareOnlyOverlappingTTYReads() async throws {
+        let fixture = try await SharedTTYFixture(count: 3, blocking: 1)
+        defer { fixture.gate.release(0); fixture.stop() }
+        let sessions = fixture.sessions, engine = fixture.engine
+        let first = Task { await engine.readGroupStatusBatch([sessions[0], sessions[1]], host: .terminal) }
+        try await fixture.gate.waitForReads(1)
+        let second = Task { await engine.readGroupStatusBatch([sessions[1], sessions[2]], host: .terminal) }
+        try await fixture.gate.waitForReads(2)
+        fixture.gate.release(0)
+        await first.value
+        await second.value
+        try expectEqual(fixture.gate.reads, [[sessions[0].tty, sessions[1].tty], [sessions[2].tty]])
+        for index in sessions.indices {
+            let expected = index == 2 ? 1 : 0
+            try expectEqual(try await fixture.frame(index).screen, "read-\(expected) " + sessions[index].tty)
+        }
+        try expectEqual(fixture.gate.reads.count, 2, "The viewer must share the completed group observations")
+    }
+
     private var observationRecords: [ProcessRecord] {
         ProcessDiscovery.parse("""
         21091 1 ttys091 21091 21091 Wed Oct 28 22:00:00 2026 /fixture/claude

@@ -9,6 +9,7 @@ extension ApprovalEngine {
         "\(host.rawValue):\(session.id):\(session.pid):\(session.started):\(session.tty):\(session.screenHandle ?? "")"
     }
     func invalidateRemoteRead(_ id: String) {
+        textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
         cancelRemoteInitialRead(id)
         // A concurrent reader still owns its token; do not turn a valid live read into a disconnect.
         if remoteScreenReads[id]?.observedAt != nil { remoteScreenReads[id]?.observedAt = .distantPast }
@@ -149,7 +150,7 @@ extension ApprovalEngine {
     }
 
     public func remoteTerminal(sessionID: String, realtime: Bool = false, renderWindow: Bool = false,
-                               initial: Bool = false, textOnly: Bool = false) async throws -> RemoteTerminalFrame {
+                               initial: Bool = false, textOnly: Bool = false, requireFresh: Bool = false, reuseCompletedText: Bool = true) async throws -> RemoteTerminalFrame {
         let frameStart = RemoteTerminalPerformance.now; var frameSucceeded = false
         defer { RemoteTerminalPerformance.shared.observe(initial ? .firstFrame : .liveFrame,
             elapsed:RemoteTerminalPerformance.now-frameStart,succeeded:frameSucceeded) }
@@ -237,7 +238,7 @@ extension ApprovalEngine {
             raw = ""; generation = remoteGeneration(session, host: host); observedAt = Date(); appearance = nil; cursor = nil
             outputReason = "연결 버튼을 눌러 원래 터미널의 출력과 입력을 연결해주세요. 새 터미널은 만들지 않습니다."
         } else if let host = ScreenHost(kind: session.terminal), let adapter = screenAdapters[host] {
-            let observed = try await readRemoteScreen(session, host: host, adapter: adapter, realtime: realtime, initial: initial && !renderWindow, textOnly: textOnly)
+            let observed = try await readRemoteScreen(session, host: host, adapter: adapter, realtime: realtime, initial: initial && !renderWindow, textOnly: textOnly, requireFresh: requireFresh, reuseCompletedText: reuseCompletedText)
             raw = observed.raw; generation = observed.generation; observedAt = observed.observedAt
             appearance = observed.appearance; cursor = observed.cursor
             display = observed.display
@@ -670,7 +671,7 @@ extension ApprovalEngine {
                   current.tty == original.tty, current.agent == original.agent, current.phase != .ended else { break }
             if let previousThread, [0, 3, 7, 9].contains(attempt),
                let next = await slashConversationID(command, session: current), next != previousThread { return }
-            guard let frame = try? await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true),
+            guard let frame = try? await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true),
                   frame.outputReason == nil, stream == nil || stream == frame.streamID else { continue }
             if let history, [2, 7, 9].contains(attempt),
                let cards = try? await groupStatusHistory(current, project: { CodexStatusIdentity.cards($0) }),
@@ -723,7 +724,7 @@ extension ApprovalEngine {
                     try await waitForGroupStatusInput(original, backgroundOnly: backgroundOnly)
                 }
                 let frame: RemoteTerminalFrame
-                do { frame = try await remoteTerminal(sessionID: original.id, realtime:true, textOnly:textOnly) }
+                do { frame = try await remoteTerminal(sessionID: original.id, realtime:true, textOnly:textOnly, requireFresh: textOnly) }
                 catch { throw Self.beforeTerminalWrite(error) }
                 guard let current = sessions[original.id], current.pid == original.pid, current.started == original.started,
                       current.tty == original.tty, current.terminal == original.terminal,
@@ -766,7 +767,7 @@ extension ApprovalEngine {
                     } else { _ = try await remoteInput(input) }
                     if submitSeparately {
                         textWasSent = true; outcome = "unknown"
-                        let next = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: textOnly)
+                        let next = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: textOnly, requireFresh: textOnly)
                         guard next.streamID == frame.streamID, next.inputReason == nil,
                               !RemoteMessageReadiness.hasMenu(next.screen, agent: original.agent),
                               let current = sessions[original.id],

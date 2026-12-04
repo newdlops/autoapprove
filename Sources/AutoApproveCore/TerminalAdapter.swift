@@ -342,7 +342,8 @@ enum AutomationScript {
 
     static func run(_ body: String, app: String, denied: TerminalAdapterError, timeout: TimeInterval = 8, readOnly: Bool = false, admissionWait: TimeInterval = 1.5) throws -> String {
         let result = try AutomationIPC.shared.run(host:app,readOnly:readOnly,budget:timeout,admissionWait:admissionWait) {
-            try CommandRunner.run("/usr/bin/osascript", ["-l", "JavaScript"], timeout: timeout, input: Data(body.utf8))
+            let remaining = try AutomationIPC.shared.remainingBudget(upTo: timeout)
+            return try CommandRunner.run("/usr/bin/osascript", ["-l", "JavaScript"], timeout: remaining, input: Data(body.utf8))
         }
         guard result.status == 0 else {
             if result.error.contains("-1743") || result.error.contains("-1744") { AutomationIPC.shared.revokePermission(app); throw denied }

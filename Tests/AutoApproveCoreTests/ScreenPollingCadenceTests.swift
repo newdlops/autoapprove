@@ -2,6 +2,23 @@ import Foundation
 import AutoApproveCore
 
 extension ApprovalTests {
+    func testMonitorConsumesRecentViewerFrameOnceAndHonorsExpiry() async throws {
+        let fixture = try await SharedTTYFixture()
+        defer { fixture.stop() }
+        let first = try await fixture.frame()
+        let tty = fixture.sessions[0].tty
+        try expectEqual(first.screen, "read-0 " + tty)
+        await fixture.engine.refreshScreenHost(.terminal)
+        try expectEqual(fixture.gate.reads.count, 1, "Monitoring a just-observed viewer tab must reuse its frame")
+        let shared = try await fixture.frame()
+        try expectEqual(shared.observedAt, first.observedAt, "Reusing a frame must preserve its observation time")
+        try await Task.sleep(for: .milliseconds(225))
+        let expired = try await fixture.frame()
+        try expectEqual(expired.screen, "read-1 " + tty, "A cached result cannot extend its own lifetime")
+        try expect(expired.observedAt > first.observedAt)
+        try expectEqual(fixture.gate.reads.count, 2)
+    }
+
     func testManualPermissionReachesGroupInboxOnFirstFrame() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

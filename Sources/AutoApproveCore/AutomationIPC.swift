@@ -3,14 +3,20 @@ import AppKit
 import Carbon
 
 private final class IPCWorkers: @unchecked Sendable {
+    static let maximumConcurrentHosts = 6
     private final class State: @unchecked Sendable {
         let condition = NSCondition()
         var jobs: [() -> Void] = []
+        var idleWorkers = 0
         var stopping = false
         func loop() {
             while true {
                 condition.lock()
-                while jobs.isEmpty && !stopping { condition.wait() }
+                while jobs.isEmpty && !stopping {
+                    idleWorkers += 1
+                    condition.wait()
+                    idleWorkers -= 1
+                }
                 if stopping && jobs.isEmpty { condition.unlock(); return }
                 let job = jobs.removeFirst()
                 condition.unlock()
@@ -23,7 +29,7 @@ private final class IPCWorkers: @unchecked Sendable {
     func submit(_ job:@escaping () -> Void) {
         state.condition.lock()
         state.jobs.append(job)
-        if count < 2 {
+        if state.jobs.count > state.idleWorkers && count < Self.maximumConcurrentHosts {
             count += 1
             Thread.detachNewThread { [state] in state.loop() }
         }
@@ -63,7 +69,17 @@ package final class AutomationIPC: @unchecked Sendable {
     }
     package static let monitorBudget: TimeInterval = 5
     package static let approvalWait = monitorBudget + 1
-    package enum Purpose: String { case monitor, validation, input, recovery }
+    package enum Purpose: String {
+        case monitor, validation, input, recovery
+        fileprivate var priority: Int {
+            switch self {
+            case .recovery: return 0
+            case .input: return 1
+            case .validation: return 2
+            case .monitor: return 3
+            }
+        }
+    }
     package struct Activity: Codable, Sendable {
         package var admitted = 0, rejected = 0, timeouts = 0
         package var p50MS = 0.0, p95MS = 0.0, p99MS = 0.0
@@ -71,6 +87,7 @@ package final class AutomationIPC: @unchecked Sendable {
     package struct Metrics: Codable, Sendable {
         package var byHost: [String: [String: Activity]] = [:]
         package var inFlight = 0
+        package var waitingByHost: [String: Int]?
         var peak = 0, rejected = 0, timeouts = 0, cancelled = 0
         package var late = 0
         var admitted = 0, permissions = 0, permissionHits = 0, permissionJoined = 0
@@ -81,10 +98,16 @@ package final class AutomationIPC: @unchecked Sendable {
         let id = UUID()
         let start = ProcessInfo.processInfo.systemUptime
         let deadline: TimeInterval
+        // These nested deadlines are only accessed by the worker executing this flight.
+        var executionDeadline: TimeInterval
         var failed: Failure?
         var purpose = Purpose.validation
         var readOnly = false
-        init(_ budget: TimeInterval) { deadline = start + budget }
+        var tripsBreaker = true
+        init(_ budget: TimeInterval) {
+            deadline = start + budget
+            executionDeadline = deadline
+        }
     }
     private final class ResultFlight<Value>: Flight, @unchecked Sendable {
         let finished = DispatchGroup()
@@ -97,12 +120,19 @@ package final class AutomationIPC: @unchecked Sendable {
     private let threadKey = UUID().uuidString
     private let lock = NSLock()
     private var active: [String:Flight] = [:]
-    private var waiters: [String:[UUID]] = [:]
+    private struct Waiter {
+        let ticket: UUID
+        var purpose: Purpose
+        let arrival: TimeInterval
+    }
+    private var waiters: [String: [Waiter]] = [:]
     private struct Recovery {
+        let readOnly: Bool
         let delay: TimeInterval
         let retryAt: TimeInterval
     }
     private var reopen: [String:Recovery] = [:]
+    private var readTimeouts: [String:Int] = [:]
     private var metrics = Metrics()
     private var durations: [Double] = []
     private var durationsByHost: [String: [String: [Double]]] = [:]
@@ -133,24 +163,41 @@ package final class AutomationIPC: @unchecked Sendable {
     }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private func deferRecovery(_ host: String, readOnly: Bool) {
-        let delay = readOnly ? min(cooldown, reopen[host].map { $0.delay * 2 } ?? 1) : cooldown
-        reopen[host] = Recovery(delay: delay, retryAt: now + delay)
+        let soft = readOnly && reopen[host]?.readOnly != false
+        let delay = soft ? min(cooldown, reopen[host].map { $0.delay * 2 } ?? 1) : cooldown
+        reopen[host] = Recovery(readOnly: soft, delay: delay, retryAt: now + delay)
+    }
+
+    private func timedOut(_ host: String, flight: Flight) {
+        metrics.timeouts += 1
+        record(\.timeouts, host: host, purpose: flight.purpose)
+        guard flight.tripsBreaker else { return }
+        if flight.readOnly && flight.purpose != .recovery {
+            readTimeouts[host] = min(3, (readTimeouts[host] ?? 0) + 1)
+            guard readTimeouts[host] == 3 || reopen[host] != nil else { return }
+        }
+        deferRecovery(host, readOnly: flight.readOnly && flight.purpose != .recovery)
     }
     private func expire(_ host:String, _ flight: Flight, _ reason: Failure) {
         guard active[host] === flight, flight.failed == nil else { return }
         flight.failed = reason
         changes.notify()
-        if reason == .timeout { deferRecovery(host, readOnly:flight.readOnly) }
-        if reason == .timeout { metrics.timeouts += 1; record(\.timeouts, host:host, purpose:flight.purpose) } else { metrics.cancelled += 1 }
+        if reason == .timeout { timedOut(host, flight: flight) } else { metrics.cancelled += 1 }
     }
-    private func reserve<T>(_ host:String, readOnly:Bool, budget:TimeInterval, ticket:UUID? = nil, purpose requested:Purpose? = nil, requestedAt:TimeInterval? = nil, body:@escaping () throws -> T) throws -> ResultFlight<T> {
+    private func reserve<T>(_ host:String, readOnly:Bool, budget:TimeInterval, ticket:UUID? = nil, purpose requested:Purpose? = nil, requestedAt:TimeInterval? = nil, tripsBreaker:Bool = true, body:@escaping () throws -> T) throws -> ResultFlight<T> {
         let purpose = requested ?? (readOnly ? .validation : .input)
         if let current = active[host], now >= current.deadline { expire(host,current,.timeout) }
-        if let time = reopen[host]?.retryAt, !readOnly || now < time || active[host] != nil { throw Failure.open }
-        guard active.count < 2, active[host] == nil,
-              waiters[host]?.first == nil || waiters[host]?.first == ticket else { throw Failure.busy }
+        if let recovery = reopen[host] {
+            guard readOnly else { throw Failure.open }
+            if now < recovery.retryAt && (!recovery.readOnly || purpose == .monitor || !tripsBreaker) { throw Failure.open }
+        }
+        guard active.count < IPCWorkers.maximumConcurrentHosts, active[host] == nil else { throw Failure.busy }
+        if let first = waiters[host]?.first, first.ticket != ticket, purpose.priority >= first.purpose.priority {
+            throw Failure.busy
+        }
         let flight = ResultFlight<T>(budget:budget)
         flight.readOnly = readOnly
+        flight.tripsBreaker = !readOnly || tripsBreaker
         flight.purpose = purpose
         record(\.admitted, host:host, purpose:purpose)
         active[host] = flight
@@ -178,7 +225,7 @@ package final class AutomationIPC: @unchecked Sendable {
                 if let failure = flight.failed {
                     flight.result = .failure(failure); metrics.late += 1
                     if failure == .invalidated && now >= flight.deadline {
-                        deferRecovery(host, readOnly:flight.readOnly)
+                        // A cancelled or superseded result contributes diagnostics only.
                         metrics.timeouts += 1
                         record(\.timeouts, host:host, purpose:flight.purpose)
                     }
@@ -186,15 +233,18 @@ package final class AutomationIPC: @unchecked Sendable {
                 else {
                     flight.result = result
                     switch result {
-                    case .success: reopen.removeValue(forKey:host)
-                    case .failure(let error):
-                        let timedOut = flight.readOnly ? TerminalAppleEvents.isTransientReadFailure(error) : (error as NSError).code == -1712
-                        if timedOut {
-                            metrics.timeouts += 1
-                            record(\.timeouts, host:host, purpose:flight.purpose)
+                    case .success:
+                        if flight.tripsBreaker {
+                            readTimeouts.removeValue(forKey: host)
+                            reopen.removeValue(forKey: host)
                         }
-                        if timedOut || reopen[host] != nil {
-                            deferRecovery(host, readOnly: flight.readOnly)
+                    case .failure(let error):
+                        let timeout: Bool
+                        if case Failure.open = error { timeout = false }
+                        else { timeout = flight.readOnly ? TerminalAppleEvents.isTransientReadFailure(error) : (error as NSError).code == -1712 }
+                        if timeout { timedOut(host, flight: flight) }
+                        else if flight.tripsBreaker && reopen[host] != nil {
+                            deferRecovery(host, readOnly: flight.readOnly && flight.purpose != .recovery)
                         }
                     }
                 }
@@ -219,7 +269,7 @@ package final class AutomationIPC: @unchecked Sendable {
             _ = flight.finished.wait(timeout:.now() + min(0.025,max(0,flight.deadline-now)))
         }
     }
-    package func run<T>(host:String,readOnly:Bool,budget:TimeInterval,admissionWait:TimeInterval = 0,body:@escaping () throws -> T) throws -> T {
+    package func run<T>(host:String,readOnly:Bool,budget:TimeInterval,admissionWait:TimeInterval = 0,tripsBreaker:Bool = true,body:@escaping () throws -> T) throws -> T {
         try Task.checkCancellation()
         if let parent = Thread.current.threadDictionary[threadKey] as? Flight {
             try lock.withLock {
@@ -227,17 +277,26 @@ package final class AutomationIPC: @unchecked Sendable {
                 if now >= parent.deadline { expire(host,parent,.timeout) }
                 if let failure = parent.failed { throw failure }
             }
-            let end = min(parent.deadline,now+budget)
+            let previous = parent.executionDeadline
+            let end = min(previous, now + budget)
+            guard now < end else { throw Failure.timeout }
+            parent.executionDeadline = end
+            defer { parent.executionDeadline = previous }
             let result = Result { try body() }
             try lock.withLock {
-                if now >= end { expire(host,parent,.timeout) }
-                if case .failure(let error) = result, (error as NSError).code == -1712 { expire(host,parent,.timeout) }
+                if now >= parent.deadline { expire(host,parent,.timeout) }
+                var eventTimedOut = false
+                if case .failure(let error) = result { eventTimedOut = (error as NSError).code == -1712 }
+                if now >= end || eventTimedOut {
+                    if !readOnly || tripsBreaker { expire(host,parent,.timeout) }
+                    else { throw Failure.timeout }
+                }
                 if let failure = parent.failed { throw failure }
             }
             return try result.get()
         }
         guard !Thread.isMainThread || Bundle.main.bundleIdentifier != "local.autoapprove.mac" else { throw Failure.busy }
-        let flight = try acquire(host,readOnly:readOnly,budget:budget,admissionWait:admissionWait,body:body)
+        let flight = try acquire(host,readOnly:readOnly,budget:budget,admissionWait:admissionWait,tripsBreaker:tripsBreaker,body:body)
         return try wait(flight,host:host)
     }
     package func runInput<T>(host:String,budget:TimeInterval,admissionWait:TimeInterval = 0,body:@escaping () throws -> T) throws -> T {
@@ -256,6 +315,18 @@ package final class AutomationIPC: @unchecked Sendable {
         return try wait(flight,host:host)
     }
 
+    /// Limit physical child processes and AppleEvents to the enclosing host
+    /// operation, including time already spent in earlier nested calls.
+    package func remainingBudget(upTo limit: TimeInterval) throws -> TimeInterval {
+        guard let flight = Thread.current.threadDictionary[threadKey] as? Flight else { return limit }
+        return try lock.withLock {
+            if let failure = flight.failed { throw failure }
+            let remaining = min(limit, flight.executionDeadline - now)
+            guard remaining > 0 else { throw Failure.timeout }
+            return remaining
+        }
+    }
+
     private struct Admission {
         let start = ProcessInfo.processInfo.systemUptime
         let ticket = UUID()
@@ -269,26 +340,40 @@ package final class AutomationIPC: @unchecked Sendable {
         case waiting
     }
 
-    private func attempt<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admission:inout Admission, purpose:Purpose,
+    private func attempt<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admission:inout Admission, purpose:Purpose, tripsBreaker:Bool = true,
                             body:@escaping () throws -> T) throws -> AdmissionResult<T> {
         try lock.withLock {
             do {
                 if admission.queued {
-                    guard waiters[host]?.contains(admission.ticket) == true else { throw Failure.invalidated }
+                    guard waiters[host]?.contains(where: { $0.ticket == admission.ticket }) == true else { throw Failure.invalidated }
                     guard now < admission.until else { throw Failure.busy }
                 }
+                let probeNeeded = !readOnly && healthProbe != nil && reopen[host].map { $0.readOnly || now >= $0.retryAt } == true
+                let waitingPurpose: Purpose = probeNeeded ? .recovery : purpose
+                // A queued input can turn into a recovery probe after an earlier
+                // flight times out. Keep its original arrival order among peers.
+                if admission.queued, let index = waiters[host]?.firstIndex(where: { $0.ticket == admission.ticket }),
+                   waiters[host]?[index].purpose != waitingPurpose {
+                    waiters[host]?[index].purpose = waitingPurpose
+                    waiters[host]?.sort {
+                        ($0.purpose.priority, $0.arrival) < ($1.purpose.priority, $1.arrival)
+                    }
+                }
                 do {
-                    if !readOnly, let healthProbe, let recovery = reopen[host], now >= recovery.retryAt {
+                    if probeNeeded, let healthProbe {
                         // The probe is a separate read. Even if it returns late the input closure
                         // has never been given to a worker and remains safe to retry.
                         return .probe(try reserve(host, readOnly:true, budget:2, ticket:admission.ticket, purpose:.recovery) { try healthProbe(host) })
                     }
                     return .granted(try reserve(host, readOnly:readOnly, budget:budget, ticket:admission.ticket,
-                        purpose:purpose, requestedAt:admission.start, body:body))
+                        purpose:purpose, requestedAt:admission.start, tripsBreaker:tripsBreaker, body:body))
                 } catch Failure.busy where now < admission.until {
                     if !admission.queued {
-                        guard (waiters[host]?.count ?? 0) < 16 else { throw Failure.busy }
-                        waiters[host,default:[]].append(admission.ticket)
+                        var queue = waiters[host] ?? []
+                        guard queue.filter({ $0.purpose == waitingPurpose }).count < 16 else { throw Failure.busy }
+                        let insertion = queue.firstIndex { $0.purpose.priority > waitingPurpose.priority } ?? queue.endIndex
+                        queue.insert(Waiter(ticket: admission.ticket, purpose: waitingPurpose, arrival: admission.start), at: insertion)
+                        waiters[host] = queue
                         admission.queued = true
                     }
                     return .waiting
@@ -303,13 +388,13 @@ package final class AutomationIPC: @unchecked Sendable {
     private func release(_ admission:Admission, host:String) {
         guard admission.queued else { return }
         lock.withLock {
-            waiters[host]?.removeAll { $0 == admission.ticket }
+            waiters[host]?.removeAll { $0.ticket == admission.ticket }
             if waiters[host]?.isEmpty == true { waiters.removeValue(forKey:host) }
             changes.notify()
         }
     }
 
-    private func acquire<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admissionWait:TimeInterval,
+    private func acquire<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admissionWait:TimeInterval, tripsBreaker:Bool = true,
                             body:@escaping () throws -> T) throws -> ResultFlight<T> {
         var admission = Admission(until:now + admissionWait)
         defer { release(admission,host:host) }
@@ -318,7 +403,7 @@ package final class AutomationIPC: @unchecked Sendable {
         defer { if let registration { changes.remove(registration) } }
         while true {
             try Task.checkCancellation()
-            switch try attempt(host,readOnly:readOnly,budget:budget,admission:&admission,purpose:readOnly ? .validation : .input,body:body) {
+            switch try attempt(host,readOnly:readOnly,budget:budget,admission:&admission,purpose:readOnly ? .validation : .input,tripsBreaker:tripsBreaker,body:body) {
             case .granted(let flight): return flight
             case .probe(let flight):
                 do { _ = try wait(flight,host:host) } catch { lock.withLock { reject(host,purpose:.input) }; throw Failure.open }
@@ -353,7 +438,8 @@ package final class AutomationIPC: @unchecked Sendable {
 
     package func read<T>(host:String,budget:TimeInterval = monitorBudget,waitForSlot:Bool = false,purpose:Purpose = .validation,body:@escaping () throws -> T) async throws -> T {
         let flight: ResultFlight<T>
-        do { flight = try await acquireAsync(host:host,budget:budget,admissionWait:waitForSlot ? 0.8 : 0,purpose:purpose,body:body) }
+        let admissionWait = waitForSlot ? 0.8 : (purpose == .monitor ? 0.35 : 0)
+        do { flight = try await acquireAsync(host:host,budget:budget,admissionWait:admissionWait,purpose:purpose,body:body) }
         catch let reason as Failure { throw ReadNotStarted(reason) }
         return try await waitAsync(flight,host:host)
     }
@@ -396,7 +482,9 @@ package final class AutomationIPC: @unchecked Sendable {
         lock.withLock {
             if let flight = active[host], now >= flight.deadline { expire(host,flight,.timeout) }
             guard let recovery = reopen[host] else { return false }
-            return now < recovery.retryAt || active[host] != nil || healthProbe == nil
+            // An explicit input can perform its own read-only health probe immediately
+            // after consecutive monitor timeouts. A timed-out write still needs its full cooldown.
+            return healthProbe == nil || (!recovery.readOnly && (now < recovery.retryAt || active[host] != nil))
         }
     }
     package func permission(host:String,key:String,cacheOnly:Bool,query:@escaping () -> OSStatus) throws -> OSStatus? {
@@ -467,6 +555,7 @@ package final class AutomationIPC: @unchecked Sendable {
     package func invalidate(_ host:String) {
         lock.withLock {
             inputEpochs[host, default: 0] &+= 1
+            readTimeouts.removeValue(forKey: host)
             invalidatePermissionsLocked(host)
             waiters.removeValue(forKey:host)
             changes.notify()
@@ -478,6 +567,7 @@ package final class AutomationIPC: @unchecked Sendable {
         lock.withLock {
             for (host,flight) in active where now >= flight.deadline { expire(host,flight,.timeout) }
             var result = metrics
+            result.waitingByHost = waiters.mapValues(\.count)
             result.activeHosts = active.keys.sorted(); result.inFlight = active.count; result.openHosts = reopen.keys.sorted()
             func percentiles(_ values: [Double]) -> (Double, Double, Double) {
                 let sorted = values.sorted()
@@ -515,7 +605,8 @@ enum HostAutomationPermission {
         event.setParam(.null(),forKeyword:keyDirectObject)
         event.setParam(.init(typeCode:UInt32(cWindow)),forKeyword:UInt32(keyAEObjectClass))
         let options = NSAppleEventDescriptor.SendOptions(rawValue:UInt(kAEDoNotPromptForUserConsent))
-        let reply = try event.sendEvent(options:[.waitForReply,.neverInteract,options],timeout:1.5)
+        let remaining = try AutomationIPC.shared.remainingBudget(upTo: 1.5)
+        let reply = try event.sendEvent(options:[.waitForReply,.neverInteract,options],timeout:remaining)
         let status = reply.paramDescriptor(forKeyword:keyErrorNumber)?.int32Value ?? 0
         guard status == 0 else { throw NSError(domain:NSOSStatusErrorDomain,code:Int(status)) }
         guard !app.isTerminated, let count = reply.paramDescriptor(forKeyword:keyDirectObject), count.coerce(toDescriptorType:typeSInt32) != nil, count.int32Value >= 0 else { throw AutomationIPC.Failure.open }

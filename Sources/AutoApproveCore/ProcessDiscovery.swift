@@ -19,6 +19,7 @@ public enum CommandRunner {
               (0...maximumOutputBytes).contains(outputLimit), (0...maximumErrorBytes).contains(errorLimit) else {
             throw AppError.message("명령 시간 또는 출력 크기 제한이 올바르지 않습니다.")
         }
+        let deadline = DispatchTime.now()+max(0,timeout)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.currentDirectoryURL = directory
@@ -33,7 +34,6 @@ public enum CommandRunner {
         defer { io.close() }
         process.terminationHandler = { completion.didExit($0.terminationStatus) }
         try process.run()
-        let deadline = DispatchTime.now()+max(0,timeout)
         io.start()
         while true {
             let state = completion.snapshot()

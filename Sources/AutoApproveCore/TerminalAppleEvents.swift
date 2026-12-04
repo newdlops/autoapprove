@@ -537,7 +537,7 @@ enum TerminalAppleEvents {
 
     static func keyboardTargetTTY() throws -> String? {
         let owner = try TerminalProcessLookup.running()
-        return try TerminalAppleEventReader(timeout:0.4) {try inputEvent(owner:owner,subject:$0,timeout:$1)}.keyboardTargetTTY()
+        return try TerminalAppleEventReader(timeout:1) {try inputEvent(owner:owner,subject:$0,timeout:$1,tripsBreaker:false)}.keyboardTargetTTY()
     }
     static func prepareLiveInput(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil) throws -> TerminalWindowMetadata? {
         let owner=try suppliedOwner ?? TerminalProcessLookup.running()
@@ -549,15 +549,16 @@ enum TerminalAppleEvents {
     }
 
     private static func send(_ event:NSAppleEventDescriptor, owner:TerminalProcessIdentity, timeout:TimeInterval, readOnly:Bool,
-                             purpose: RemoteTerminalPerformance.NativePurpose = .other) throws -> NSAppleEventDescriptor {
+                             purpose: RemoteTerminalPerformance.NativePurpose = .other, tripsBreaker: Bool = true) throws -> NSAppleEventDescriptor {
         // The monitor passes the remaining time for the entire scan to each event.
         // Cutting it short here can open the whole host circuit while Terminal is replying.
         let budget = min(timeout, readOnly && purpose == .monitor ? 5 : 2)
         guard budget > 0 else { throw AutomationIPC.Failure.timeout }
-        return try AutomationIPC.shared.run(host:ScreenHost.terminal.title,readOnly:readOnly,budget:budget) {
+        return try AutomationIPC.shared.run(host:ScreenHost.terminal.title,readOnly:readOnly,budget:budget,tripsBreaker:tripsBreaker) {
             guard TerminalProcessLookup.identity(pid:owner.pid) == owner else { throw AutomationIPC.Failure.invalidated }
             let noConsent = NSAppleEventDescriptor.SendOptions(rawValue:UInt(kAEDoNotPromptForUserConsent))
-            let reply = try event.sendEvent(options:[.waitForReply,.neverInteract,noConsent],timeout:budget)
+            let remaining = try AutomationIPC.shared.remainingBudget(upTo: budget)
+            let reply = try event.sendEvent(options:[.waitForReply,.neverInteract,noConsent],timeout:remaining)
             guard TerminalProcessLookup.identity(pid:owner.pid) == owner else { throw AutomationIPC.Failure.invalidated }
             let status = reply.paramDescriptor(forKeyword:aeCode("errn"))?.int32Value ?? 0
             if [-1743,-1744].contains(status) { throw TerminalAdapterError.permissionDenied }
@@ -565,13 +566,13 @@ enum TerminalAppleEvents {
             return reply
         }
     }
-    private static func inputEvent(owner:TerminalProcessIdentity,subject:NSAppleEventDescriptor,value:NSAppleEventDescriptor?=nil,timeout:TimeInterval) throws -> NSAppleEventDescriptor {
+    private static func inputEvent(owner:TerminalProcessIdentity,subject:NSAppleEventDescriptor,value:NSAppleEventDescriptor?=nil,timeout:TimeInterval,tripsBreaker:Bool = true) throws -> NSAppleEventDescriptor {
         guard TerminalProcessLookup.identity(pid:owner.pid)==owner else {throw TerminalReadEventError.ambiguous}
         let event=NSAppleEventDescriptor(eventClass:aeCode("core"),eventID:aeCode(value == nil ? "getd":"setd"),targetDescriptor:.init(processIdentifier:owner.pid),returnID:-1,transactionID:0)
         event.setParam(subject,forKeyword:aeCode("----"))
         if let value {event.setParam(value,forKeyword:aeCode("data"))}
         let reply:NSAppleEventDescriptor
-        do {reply=try send(event,owner:owner,timeout:timeout,readOnly:value == nil)}
+        do {reply=try send(event,owner:owner,timeout:timeout,readOnly:value == nil,tripsBreaker:tripsBreaker)}
         catch {
             if [-1743,-1744].contains((error as NSError).code) {throw TerminalAdapterError.permissionDenied}
             throw error
