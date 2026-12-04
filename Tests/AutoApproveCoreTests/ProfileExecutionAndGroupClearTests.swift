@@ -321,8 +321,8 @@ extension ApprovalTests {
                         js.evaluateScript("""
                         const tab={tty:()=>tty,contents:()=>raw,processes:()=>[agent]};
                         let active='/dev/unrelated', writes=0;
-                        const windows=()=>[{tabs:()=>[tab]}];
-                        windows[0]={selectedTab:()=>({tty:()=>active})};
+                        const windows=()=>[{frontmost:()=>true,miniaturized:()=>false,tabs:()=>[tab],selectedTab:()=>({tty:()=>active})}];
+                        windows[0]=windows()[0];
                         const ObjC={import:()=>{}}, $={CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
                         function Application(){return {running:()=>true,frontmost:()=>true,windows,doScript:(text,options)=>{
                             if(text!==command || options.in!==tab)throw Error('wrong command or tab'); writes++;

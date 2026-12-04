@@ -72,6 +72,8 @@ public struct CodexQueueTransport: Sendable {
     public var delete: @Sendable (CodexReplyTarget, [String]) async throws -> CodexQueueDeletion
     public var conversations: @Sendable (CodexReplyTarget, String) async throws -> [CodexQueueConversation]
     public var validate: @Sendable (CodexReplyTarget, String) async throws -> Void
+    package var corroborateFencedApproval: (@Sendable (CodexReplyTarget, String, ApprovalPrompt) async throws -> FencedCodexVerification?)?
+    package var isLiveFencedApprovalCheck: Bool = false
     public init(list: @escaping @Sendable (CodexReplyTarget) async throws -> [CodexQueuedInput],
                 delete: @escaping @Sendable (CodexReplyTarget, [String]) async throws -> CodexQueueDeletion,
                 conversations: @escaping @Sendable (CodexReplyTarget, String) async throws -> [CodexQueueConversation] = { _, _ in throw AppError.message("Codex 대화 목록을 지원하지 않습니다.") },
@@ -79,7 +81,8 @@ public struct CodexQueueTransport: Sendable {
         self.list = list; self.delete = delete
         self.conversations = conversations; self.validate = validate
     }
-    public static let live = CodexQueueTransport(list: { target in
+    public static let live: CodexQueueTransport = {
+        var transport = CodexQueueTransport(list: { target in
         try await Task.detached(priority: .utility) {
             let connection = try CodexQueueConnection(home: target.home)
             var result: [CodexQueuedInput] = [], cursor: String?, cursors = Set<String>(), textBudget = 200_000
@@ -155,6 +158,19 @@ public struct CodexQueueTransport: Sendable {
             }
         }.value
     })
+        transport.corroborateFencedApproval = { target, cwd, prompt in
+            let work = Task.detached(priority: .userInitiated) {
+                try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: prompt)
+            }
+            return try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
+            }
+        }
+        transport.isLiveFencedApprovalCheck = true
+        return transport
+    }()
     static func isLoadedRoot(_ row: JSONObject, cwd: String) -> Bool {
         guard let path = row["cwd"] as? String, URL(fileURLWithPath: path).resolvingSymlinksInPath().path == URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path,
               let status = (row["status"] as? JSONObject)?["type"] as? String, ["active", "idle", "systemError"].contains(status), row["source"] is String,
@@ -328,8 +344,10 @@ final class CodexQueueConnection {
         while true {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0, !Task.isCancelled else { throw CodexControlConnectionError("Codex 대기열 응답 시간이 초과되었습니다. 목록을 다시 확인해주세요.") }
-            let status = Darwin.poll(&descriptor, 1, Int32(ceil(remaining * 1000)))
+            let sliceMs = Int32(ceil(min(remaining, 0.25) * 1000))
+            let status = Darwin.poll(&descriptor, 1, max(1, sliceMs))
             if status < 0 && errno == EINTR { continue }
+            if status == 0 { continue }
             guard status > 0, descriptor.revents & Int16(events) != 0 else { throw CodexControlConnectionError("Codex 서버 응답을 받지 못했습니다. 목록을 다시 확인해주세요.") }
             return
         }

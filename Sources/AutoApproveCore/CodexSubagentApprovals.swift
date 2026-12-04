@@ -58,6 +58,20 @@ public struct CodexSubagentRow: Identifiable, Sendable {
     public let status: String
 }
 
+package struct FencedCodexVerification: Equatable, Sendable {
+    package let home: String
+    package let threadID: String
+    package let turnID: String
+    package let itemID: String
+    package let serverCommand: String?
+    package let serverCommandCWD: String?
+    package init(home: String, threadID: String, turnID: String, itemID: String,
+                 serverCommand: String? = nil, serverCommandCWD: String? = nil) {
+        self.home = home; self.threadID = threadID; self.turnID = turnID; self.itemID = itemID
+        self.serverCommand = serverCommand; self.serverCommandCWD = serverCommandCWD
+    }
+}
+
 struct CodexServerApproval {
     let id: Any
     let key: String
@@ -166,7 +180,7 @@ struct CodexServerApproval {
     }
 }
 
-enum CodexSubagentApprovals {
+package enum CodexSubagentApprovals {
     static func activity(root: String, rows: [JSONObject], loaded: Set<String> = []) throws -> CodexActivitySnapshot {
         let owned = ownedThreads(root: root, rows: rows, includeInactive: true)
         guard let parent = owned[root] else { throw AppError.message("부모 대화의 실시간 상태를 확인하지 못했습니다.") }
@@ -212,6 +226,291 @@ enum CodexSubagentApprovals {
         }
         let loaded=Set(try loadedThreadIDs(connection))
         return try activity(root: target.threadID, rows: currentSubtree(connection,root:root,loaded:loaded), loaded: loaded)
+    }
+
+    /// Read-only server check used to corroborate a Codex approval screen whose
+    /// transcript or command body contains triple backticks. Never responds to RPCs,
+    /// ignores unloaded stored rows, rejects ambiguous sibling/parallel candidates,
+    /// and requires the unique pending `inProgress` item on the owning loaded thread
+    /// to match the exact request shown on screen with meaningful whitespace preserved.
+    package static func corroborateFencedApproval(target: CodexReplyTarget, cwd: String, prompt: ApprovalPrompt) throws -> FencedCodexVerification? {
+        let connection = try CodexQueueConnection(home: target.home, captureApprovals: false, timeout: 4)
+        let root = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])["thread"] as? JSONObject
+        guard let root, root["id"] as? String == target.threadID,
+              let rootCWD = root["cwd"] as? String,
+              canonicalPath(rootCWD) == canonicalPath(cwd),
+              root["parentThreadId"] == nil || root["parentThreadId"] is NSNull else {
+            return nil
+        }
+        let loaded = Set(try loadedThreadIDs(connection))
+        guard loaded.contains(target.threadID) else { return nil }
+        let candidates: [(id: String, row: JSONObject)]
+        if let overlay = CodexChildApprovalNavigation.request(prompt.dialog, serverVerified: true), !overlay.belongsToMain {
+            let rows = try currentSubtree(connection, root: root, loaded: loaded)
+            let owned = ownedThreads(root: target.threadID, rows: rows)
+            candidates = owned.compactMap { id, row in
+                guard id != target.threadID, loaded.contains(id), isWaitingApprovalStatus(row),
+                      matchesOverlayLabel(row, label: overlay.label) else { return nil }
+                return (id, row)
+            }.sorted { $0.id < $1.id }
+        } else {
+            candidates = isWaitingApprovalStatus(root) ? [(target.threadID, root)] : []
+        }
+        // Ambiguous ownership (e.g. two loaded siblings sharing a label) must fail closed.
+        guard candidates.count == 1, let (threadID, row) = candidates.first else { return nil }
+        let turns = try activeTurns(connection, threadID: threadID)
+        let activeTurns = turns.filter { $0["status"] as? String == "inProgress" }
+        guard activeTurns.count == 1, let turn = activeTurns.first,
+              let turnID = turn["id"] as? String, !turnID.isEmpty else { return nil }
+        let threadCWD = (row["cwd"] as? String) ?? cwd
+        // Count ALL in-progress execution/tool items (including already-running commands
+        // with a processId or output) so a parallel running item or stdin approval cannot
+        // be hidden by filtering and confused with another item in the same turn.
+        let activeExecutionItems = (turn["items"] as? [JSONObject] ?? []).filter(isActiveExecutionItem)
+        guard activeExecutionItems.count == 1, let item = activeExecutionItems.first,
+              isPendingApprovalItem(item),
+              let itemID = item["id"] as? String, !itemID.isEmpty,
+              screenPromptMatchesServerItem(prompt: prompt, item: item, threadCWD: threadCWD) else {
+            return nil
+        }
+        // Re-check thread status after turn read so an approval resolved between RPCs is not accepted.
+        let refreshed = try connection.request("thread/read", ["threadId": threadID, "includeTurns": false])["thread"] as? JSONObject
+        guard let refreshed, refreshed["id"] as? String == threadID, isWaitingApprovalStatus(refreshed) else {
+            return nil
+        }
+        let serverCommand = item["command"] as? String
+        let serverCommandCWD = (item["cwd"] as? String) ?? threadCWD
+        return FencedCodexVerification(home: target.home, threadID: threadID, turnID: turnID, itemID: itemID,
+            serverCommand: serverCommand, serverCommandCWD: serverCommandCWD)
+    }
+
+    private static func isWaitingApprovalStatus(_ row: JSONObject) -> Bool {
+        guard let status = row["status"] as? JSONObject,
+              status["type"] as? String == "active",
+              (status["activeFlags"] as? [String])?.contains("waitingOnApproval") == true else { return false }
+        return true
+    }
+
+    private static func isActiveExecutionItem(_ item: JSONObject) -> Bool {
+        guard item["status"] as? String == "inProgress",
+              let type = item["type"] as? String else { return false }
+        return ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall"].contains(type)
+    }
+
+    /// Identifies an `inProgress` command item that has not yet produced execution output
+    /// or completion metadata and can correspond to an unresolved command approval prompt.
+    package static func isPendingApprovalItem(_ item: JSONObject) -> Bool {
+        guard item["status"] as? String == "inProgress",
+              item["type"] as? String == "commandExecution" else { return false }
+        func isAbsent(_ value: Any?) -> Bool { value == nil || value is NSNull }
+        let output = item["aggregatedOutput"] as? String ?? ""
+        let processID = item["processId"] as? String ?? ""
+        return isAbsent(item["exitCode"]) && isAbsent(item["durationMs"]) && processID.isEmpty && output.isEmpty
+    }
+
+    private static func activeTurns(_ connection: CodexQueueConnection, threadID: String) throws -> [JSONObject] {
+        do {
+            let page = try connection.request("thread/turns/list", ["threadId": threadID, "itemsView": "full", "limit": 2, "sortDirection": "desc"], classifyError: true)
+            return page["data"] as? [JSONObject] ?? []
+        } catch let error as CodexControlRPCError where [-32601, -32602].contains(error.code) {
+            let full = try connection.request("thread/read", ["threadId": threadID, "includeTurns": true])["thread"] as? JSONObject
+            return full?["turns"] as? [JSONObject] ?? []
+        } catch let error as RemoteHTTPError where error.diagnostics?["rpcCode"] == "-32601" {
+            let full = try connection.request("thread/read", ["threadId": threadID, "includeTurns": true])["thread"] as? JSONObject
+            return full?["turns"] as? [JSONObject] ?? []
+        }
+    }
+
+    static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+
+    package static func matchesOverlayLabel(_ row: JSONObject, label: String) -> Bool {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("/root/") {
+            return taskPath(row) == trimmed
+        }
+        if let name = row["name"] as? String, name == trimmed { return true }
+        guard trimmed.hasSuffix("]"), let open = trimmed.lastIndex(of: "[") else { return false }
+        let nick = trimmed[..<open].trimmingCharacters(in: .whitespaces)
+        let role = trimmed[trimmed.index(after: open)..<trimmed.index(before: trimmed.endIndex)].trimmingCharacters(in: .whitespaces)
+        guard !nick.isEmpty, !role.isEmpty else { return false }
+        let rowNick = (row["agentNickname"] as? String ?? row["name"] as? String)?.trimmingCharacters(in: .whitespaces)
+        guard rowNick == nick else { return false }
+        if let rowRole = (row["agentRole"] as? String)?.trimmingCharacters(in: .whitespaces), !rowRole.isEmpty {
+            return rowRole == role
+        }
+        if let source = row["source"] as? JSONObject,
+           let subagent = (source["subAgent"] ?? source["subagent"]) as? JSONObject,
+           let spawn = subagent["thread_spawn"] as? JSONObject,
+           let spawnRole = (spawn["agent_role"] as? String)?.trimmingCharacters(in: .whitespaces), !spawnRole.isEmpty {
+            return spawnRole == role
+        }
+        return false
+    }
+
+    private static func exactServerCommandLines(_ text: String) -> [String] {
+        var rows = PromptDetector.normalizedLines(text)
+        while rows.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rows.removeFirst() }
+        while rows.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { rows.removeLast() }
+        return rows
+    }
+
+    /// Extracts raw command lines directly from the Codex command dialog without
+    /// risk-parser quote rejoining, stripping only the common display margin and
+    /// preserving all internal whitespace, trailing spaces and indentation verbatim.
+    private static func rawScreenCommandStructure(in dialog: String) -> (groups: [[String]], omittedCounts: [Int])? {
+        let rawRows = PromptDetector.normalizedLines(dialog)
+        let trimmedRows = rawRows.map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let menu = trimmedRows.lastIndex(where: { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) != nil }) else { return nil }
+        let markers = trimmedRows[..<menu].indices.filter { trimmedRows[$0] == "$" || trimmedRows[$0].hasPrefix("$ ") }
+        guard markers.count == 1, let first = markers.first else { return nil }
+        let markerRaw = rawRows[first]
+        let markerIndent = markerRaw.prefix { $0 == " " }.count
+        let clippedRegex = try! NSRegularExpression(pattern: #"^\[(?:…|\.\.\.)\s+(\d+)\s+lines?\]$"#)
+
+        var rawGroups: [[String]] = []
+        var omittedCounts: [Int] = []
+        var current: [String] = []
+        let expectedMargin: Int
+        if trimmedRows[first] == "$" {
+            expectedMargin = markerIndent
+        } else {
+            let afterIndent = markerRaw.dropFirst(markerIndent)
+            // After `$ `, Codex renders the command body starting at markerIndent + 2.
+            let firstBody = String(afterIndent.dropFirst(2))
+            current.append(firstBody)
+            expectedMargin = markerIndent + 2
+        }
+
+        func stripDisplayMargin(_ row: String) -> String {
+            if row.trimmingCharacters(in: .whitespaces).isEmpty { return "" }
+            let spaces = row.prefix { $0 == " " }.count
+            // Strip only the fixed Codex display margin (markerIndent or markerIndent + 2),
+            // never deeper user indentation inside heredocs or scripts.
+            let dropCount = spaces >= expectedMargin ? expectedMargin : min(spaces, markerIndent)
+            return String(row.dropFirst(dropCount))
+        }
+
+        func flushGroup() {
+            var group = current
+            while group.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { group.removeFirst() }
+            while group.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { group.removeLast() }
+            if !group.isEmpty { rawGroups.append(group) }
+            current.removeAll()
+        }
+
+        for idx in (first + 1)..<menu {
+            let trimmed = trimmedRows[idx]
+            let ns = trimmed as NSString
+            if let match = clippedRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+               let count = Int(ns.substring(with: match.range(at: 1))), count > 0 {
+                flushGroup()
+                omittedCounts.append(count)
+            } else {
+                current.append(stripDisplayMargin(rawRows[idx]))
+            }
+        }
+        flushGroup()
+        guard !rawGroups.isEmpty else { return nil }
+        return (rawGroups, omittedCounts)
+    }
+
+    static func unwrapShellCommand(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "/bin/zsh -lc ", "/bin/zsh -c ", "zsh -lc ", "zsh -c ",
+            "/bin/bash -lc ", "/bin/bash -c ", "bash -lc ", "bash -c ",
+            "/bin/sh -lc ", "/bin/sh -c ", "sh -lc ", "sh -c "
+        ]
+        guard let prefix = prefixes.first(where: { trimmed.hasPrefix($0) }) else { return nil }
+        let body = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+        if body.first == "'" {
+            var result = ""
+            var index = body.index(after: body.startIndex)
+            while index < body.endIndex {
+                if body[index] == "'" {
+                    let after = body.index(after: index)
+                    if after == body.endIndex { return result }
+                    if body[after...].hasPrefix("\\''") {
+                        result.append("'")
+                        index = body.index(after, offsetBy: 3)
+                        continue
+                    }
+                    return nil
+                }
+                result.append(body[index])
+                index = body.index(after: index)
+            }
+            return nil
+        }
+        if body.first == "\"" {
+            var result = ""
+            var index = body.index(after: body.startIndex)
+            while index < body.endIndex {
+                let ch = body[index]
+                if ch == "\\" {
+                    let next = body.index(after: index)
+                    guard next < body.endIndex else { return nil }
+                    let escaped = body[next]
+                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
+                        result.append(escaped)
+                    } else {
+                        result.append("\\"); result.append(escaped)
+                    }
+                    index = body.index(after: next)
+                    continue
+                }
+                if ch == "\"" {
+                    return body.index(after: index) == body.endIndex ? result : nil
+                }
+                result.append(ch)
+                index = body.index(after: index)
+            }
+            return nil
+        }
+        return body
+    }
+
+    private static func matchesSingleClip(groups: [[String]], omittedCount: Int, in serverLines: [String]) -> Bool {
+        guard groups.count == 2, omittedCount > 0,
+              let first = groups.first, let last = groups.last,
+              !first.isEmpty, !last.isEmpty,
+              serverLines.count == first.count + omittedCount + last.count else { return false }
+        let totalVisibleChars = groups.flatMap { $0 }.reduce(0) { $0 + $1.filter { !$0.isWhitespace }.count }
+        guard totalVisibleChars >= 16 else { return false }
+        return Array(serverLines.prefix(first.count)) == first && Array(serverLines.suffix(last.count)) == last
+    }
+
+    package static func screenPromptMatchesServerItem(prompt: ApprovalPrompt, item: JSONObject, threadCWD: String) -> Bool {
+        let lines = PromptDetector.normalizedLines(prompt.dialog).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let heading = PromptDetector.permissionHeading(lines, agent: .codex),
+              let choice = lines.firstIndex(where: { $0.range(of: #"^[›❯»>]\s*1\.\s+"#, options: .regularExpression) != nil }),
+              heading.index < choice,
+              let itemType = item["type"] as? String else { return false }
+        // Only command executions expose the complete exact request payload for verbatim
+        // server corroboration and full-command SystemCommandRisk evaluation. File edits,
+        // MCP tool calls and terminal stdin prompts remain held for manual review when fenced.
+        guard heading.marker == "Would you like to run the following command?",
+              itemType == "commandExecution",
+              let serverCommand = item["command"] as? String, !serverCommand.isEmpty,
+              case .command = CodexScreenCommand.read(prompt.dialog),
+              let structure = rawScreenCommandStructure(in: prompt.dialog) else {
+            return false
+        }
+        var candidates = [exactServerCommandLines(serverCommand)]
+        if let unwrapped = unwrapShellCommand(serverCommand) {
+            let unwrappedLines = exactServerCommandLines(unwrapped)
+            if !unwrappedLines.isEmpty { candidates.append(unwrappedLines) }
+        }
+        if structure.omittedCounts.isEmpty {
+            guard structure.groups.count == 1, let screenLines = structure.groups.first else { return false }
+            return candidates.contains(screenLines)
+        }
+        guard structure.omittedCounts.count == 1, let omittedCount = structure.omittedCounts.first else { return false }
+        return candidates.contains { matchesSingleClip(groups: structure.groups, omittedCount: omittedCount, in: $0) }
     }
     static func children(target: CodexReplyTarget, cwd: String) throws -> [CodexSubagentRow] {
         try readActivity(target: target, cwd: cwd).children.map { CodexSubagentRow(id: $0.id, title: $0.title, status: $0.phase.title) }
@@ -273,6 +572,11 @@ enum CodexSubagentApprovals {
             catch let error as CodexControlRPCError where [-32601,-32602].contains(error.code) {
                 // Older compatible servers may not expose the experimental
                 // relation filter; retain their previous complete loaded scan.
+                var legacy=try loadedThreads(connection)
+                if !legacy.contains(where:{$0["id"] as? String==rootID}){legacy.append(root)}
+                return legacy
+            }
+            catch let error as RemoteHTTPError where error.diagnostics?["rpcCode"] == "-32601" {
                 var legacy=try loadedThreads(connection)
                 if !legacy.contains(where:{$0["id"] as? String==rootID}){legacy.append(root)}
                 return legacy

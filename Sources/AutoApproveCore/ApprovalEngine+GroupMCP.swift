@@ -367,8 +367,10 @@ extension ApprovalEngine {
             let rollout = connection.conversationID.flatMap(UUID.init(uuidString:))
             groupStatusIdentities[runtime] = GroupStatusIdentity(session: current, conversationID: id, home: home,
                                                                contradictedRollout: rollout == uuid ? nil : rollout, terminalName: verifiedName)
+            clearFencedCodexVerification(runtime)
         } else if isCodex, UUID(uuidString: groupStatusIdentities[runtime]?.conversationID ?? "") != uuid {
             groupStatusIdentities.removeValue(forKey: runtime)
+            clearFencedCodexVerification(runtime)
         }
         if !replacing, member.runtimeID == runtime, UUID(uuidString: member.conversationID) != uuid {
             autosaveClearedConversation(.init(session: current, conversationID: id, providerHome: home),
@@ -542,11 +544,16 @@ extension ApprovalEngine {
             try Task.checkCancellation()
             guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
             let now = Date()
+            let previousStarts = groupConversationStarts
             groupConversationStarts = Dictionary(uniqueKeysWithValues: observed.map { row in
                 let id = row.conversationID?.lowercased()
-                let previous = groupConversationStarts[row.id]
+                let previous = previousStarts[row.id]
                 return (row.id, (id, previous.map { $0.id == id ? $0.since : now } ?? .distantPast))
             })
+            for id in Set(previousStarts.keys).union(groupConversationStarts.keys)
+                where previousStarts[id]?.id != groupConversationStarts[id]?.id {
+                clearFencedCodexVerification(id)
+            }
             groupReadScreens = groupReadScreens.filter { groupConversationStarts[$0.key] != nil }
             groupConnectionObservation = (now, observed)
             return observed

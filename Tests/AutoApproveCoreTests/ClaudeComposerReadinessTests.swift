@@ -14,8 +14,8 @@ extension ApprovalTests {
         const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0, CGEventSourceFlagsState:()=>0};
         const target = {tty:()=>'/dev/fixture', processes:()=>jobs, contents:()=>'original'};
         const neighbor = {tty:()=>'/dev/neighbor'};
-        const front = {tabs:()=>duplicate?[neighbor,target]:[neighbor], selectedTab:()=>({tty:()=>selected})};
-        const back = {tabs:()=>[target]};
+        const front = {frontmost:()=>true, miniaturized:()=>false, tabs:()=>duplicate?[neighbor,target]:[neighbor], selectedTab:()=>({tty:()=>selected})};
+        const back = {frontmost:()=>false, miniaturized:()=>false, tabs:()=>[target]};
         const windows = Object.assign(()=>[front, back], {0:front});
         const app = {running:()=>true, windows, frontmost:()=>true, doScript:(text,{in:tab})=>{
             if(tab!==target)throw Error('wrong recipient'); writes.push(text);

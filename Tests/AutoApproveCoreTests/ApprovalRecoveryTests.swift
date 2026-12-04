@@ -1,4 +1,7 @@
 import Foundation
+import AppKit
+import CryptoKit
+import Darwin
 import JavaScriptCore
 import CoreGraphics
 import TerminalInputSupport
@@ -290,7 +293,10 @@ extension ApprovalTests {
                     const tab = {tty:()=>'/dev/fixture', contents:()=>raw, processes:()=>['codex']};
                     let matches = [tab], writes = 0, active = false, selectedTTY = '/dev/other';
                     const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
-                    const windows = () => { throw Error('Unexpected scan'); };
+                    const windows = () => {
+                      if (!active) throw Error('Unexpected scan');
+                      return [{frontmost:()=>true, miniaturized:()=>false, tabs:()=>matches, selectedTab:()=>({tty:()=>selectedTTY})}];
+                    };
                     windows.id = () => [12];
                     windows.tabs = {tty:()=>[matches.map(t=>t.tty())]};
                     windows.byId = id=>({tabs:{whose:query=>()=>id===12?matches.filter(t=>t.tty()===query.tty):[]}});
@@ -1089,7 +1095,7 @@ extension ApprovalTests {
         const otherTab = {tty: () => '/dev/other', contents: () => { throw Error('Unrelated tab'); }};
         function Application(identifier) {
           if (identifier !== 'com.apple.Terminal') throw Error('Global keyboard access is forbidden');
-          const windows = () => [{tabs: () => [otherTab, targetTab]}];
+          const windows = () => [{frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab, targetTab], selectedTab: () => ({tty: () => selectedTTY})}];
           windows[0] = {selectedTab: () => ({tty: () => selectedTTY})};
           return {running: () => true, windows,
             frontmost: () => frontmostApp === 'com.apple.Terminal', activate: () => { throw Error('Must not steal focus'); },
@@ -1144,4 +1150,736 @@ extension ApprovalTests {
         try expectEqual(probe.inputs.count, 1, "Uncertain input cannot be retried by reflow, a timer or resume")
         try expect(engine.snapshot.sessions.first?.pendingInTerminal == true, "The original review reservation remains visible")
     }
+
+    func testServerVerifiedFencedCodexApprovalAndRiskGuards() async throws {
+        final class ServerVerifier: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _item: JSONObject?
+            private var _delayNanos: UInt64 = 0
+            private var _calls = 0
+            var item: JSONObject? {
+                get { lock.withLock { _item } }
+                set { lock.withLock { _item = newValue } }
+            }
+            var delayNanos: UInt64 {
+                get { lock.withLock { _delayNanos } }
+                set { lock.withLock { _delayNanos = newValue } }
+            }
+            var calls: Int { lock.withLock { _calls } }
+            func check(_ target: CodexReplyTarget, _ cwd: String, _ prompt: ApprovalPrompt) async throws -> FencedCodexVerification? {
+                let (currentItem, delay) = lock.withLock { () -> (JSONObject?, UInt64) in
+                    _calls += 1
+                    return (_item, _delayNanos)
+                }
+                if delay > 0 { try await Task.sleep(nanoseconds: delay) }
+                guard let currentItem,
+                      CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: prompt, item: currentItem, threadCWD: cwd) else {
+                    return nil
+                }
+                return FencedCodexVerification(home: target.home, threadID: target.threadID, turnID: "turn-1",
+                    itemID: currentItem["id"] as? String ?? "item-1",
+                    serverCommand: currentItem["type"] as? String == "commandExecution" ? (currentItem["command"] as? String) : nil,
+                    serverCommandCWD: currentItem["type"] as? String == "commandExecution" ? ((currentItem["cwd"] as? String) ?? cwd) : nil)
+            }
+        }
+        let verifier = ServerVerifier()
+        let probe = ApprovalRecoveryProbe()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-fenced-codex-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("82041 1 ttys894 82041 82041 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
+        var session = AgentSession(id: records[0].key, agent: .codex, pid: records[0].pid, started: records[0].started,
+            tty: "/dev/" + records[0].tty, cwd: directory.path, terminal: .terminal)
+        session.channel = .terminalScreen
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in
+            try expect(target.serverVerifiedCodexApproval)
+            return try probe.approve(target, raw)
+        }, reveal: { _ in nil })
+        let threadA = "00000000-0000-4000-8000-000000000042"
+        let threadB = "00000000-0000-4000-8000-000000000099"
+        let targetReply = CodexReplyTarget(executable: "", home: directory.path, threadID: threadA, queueAvailable: true)
+        let transport = CodexReplyTransport(prepare: { _, _ in targetReply }, send: { _, _ in "queued" },
+            prepareMessage: { _ in targetReply }, prepareQueue: { _, thread in CodexReplyTarget(executable: "", home: directory.path, threadID: thread, queueAvailable: true) })
+        var queue = CodexQueueTransport(list: { _ in [] }, delete: { _, _ in .init(removed: []) })
+        queue.corroborateFencedApproval = { target, cwd, prompt in
+            try await verifier.check(target, cwd, prompt)
+        }
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), questionTransport: transport,
+            processReader: { records }, screenAdapters: [.terminal: adapter], codexQueue: queue)
+        defer { engine.stop() }
+        engine.updateDiscovery([session], records: records)
+        try engine.setAutomatic(session.id, enabled: true)
+
+        let base = recoveryPrompt("echo fixture").replacingOccurrences(of: "1. Yes", with: "1. Yes, proceed (y)")
+            .replacingOccurrences(of: "2. No", with: "2. No, and tell Codex what to do differently (esc)")
+        let payloadCmd = "echo 'prefix ``` suffix'"
+        let payloadFence = base.replacingOccurrences(of: "echo fixture", with: payloadCmd)
+        let otherPayloadCmd = "echo 'other ``` payload'"
+        let otherPayloadFence = base.replacingOccurrences(of: "echo fixture", with: otherPayloadCmd)
+        let precedingFence = "   ```\n\n" + base
+        let quotedExample = "```text\n" + base + "\n```"
+        let dangerousCmd = "sudo rm -rf /tmp/outside && echo '```'"
+        let dangerousFence = base.replacingOccurrences(of: "echo fixture", with: dangerousCmd)
+
+        // 0. Direct request-level matcher checks (meaningful whitespace, shell unwrap, clipped, fileChange, mcpToolCall, terminalInput rejection, overlay labels, mismatches).
+        func requireFenced(_ raw: String) throws -> ApprovalPrompt {
+            guard let prompt = PromptDetector.detectServerVerifiedCodex(raw) else {
+                throw AppError.message("Expected server-verified Codex prompt")
+            }
+            return prompt
+        }
+        let payloadPrompt = try requireFenced(payloadFence)
+        try expect(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: payloadPrompt,
+            item: ["id": "c1", "type": "commandExecution", "status": "inProgress", "command": payloadCmd], threadCWD: directory.path))
+        try expect(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: payloadPrompt,
+            item: ["id": "c2", "type": "commandExecution", "status": "inProgress", "command": "/bin/zsh -lc \"echo 'prefix ``` suffix'\""], threadCWD: directory.path))
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: payloadPrompt,
+            item: ["id": "c3", "type": "commandExecution", "status": "inProgress", "command": "echo different"], threadCWD: directory.path))
+        // Meaningful whitespace inside quotes/arguments must never be stripped away.
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: payloadPrompt,
+            item: ["id": "c4", "type": "commandExecution", "status": "inProgress", "command": "echo 'prefix```suffix'"], threadCWD: directory.path))
+        let clippedRaw = """
+        Would you like to run the following command?
+
+          $ python3 -c 'print("start-segment-alpha")'
+          [… 5 lines]
+          print("end-segment-omega ```")
+
+        › 1. Yes, proceed (y)
+          2. No, and tell Codex what to do differently (esc)
+
+        Press enter to confirm or esc to cancel
+        """
+        let clippedPrompt = try requireFenced(clippedRaw)
+        // [… 5 lines] must match EXACTLY 5 omitted lines between prefix and suffix.
+        let fullServerClipped = "python3 -c 'print(\"start-segment-alpha\")'\n# line 1\n# line 2\n# line 3\n# line 4\n# line 5\nprint(\"end-segment-omega ```\")"
+        try expect(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: clippedPrompt,
+            item: ["id": "clip1", "type": "commandExecution", "status": "inProgress", "command": fullServerClipped], threadCWD: directory.path))
+        // Wrong omitted line count (2 vs 5) must fail closed.
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: clippedPrompt,
+            item: ["id": "clip-bad-count", "type": "commandExecution", "status": "inProgress", "command": "python3 -c 'print(\"start-segment-alpha\")'\n# line 1\n# line 2\nprint(\"end-segment-omega ```\")"], threadCWD: directory.path))
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: clippedPrompt,
+            item: ["id": "clip2", "type": "commandExecution", "status": "inProgress", "command": "python3 -c 'print(\"other\")'\n#1\n#2\n#3\n#4\n#5\nprint(\"end-segment-omega ```\")"], threadCWD: directory.path))
+        // Fenced file edits, MCP tool calls and terminal stdin prompts do not expose complete verifiable payloads -> fail closed.
+        let editRaw = "   ```\n\nWould you like to make the following edits?\n\nDestination: Sources/Demo.swift\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\nPress enter to confirm or esc to cancel"
+        let editPrompt = try requireFenced(editRaw)
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: editPrompt,
+            item: ["id": "f1", "type": "fileChange", "status": "inProgress", "changes": [["path": directory.path + "/Sources/Demo.swift", "kind": "update"]]], threadCWD: directory.path))
+        let mcpRaw = "   ```\n\nApprove app tool call?\n\nServer: linear\nTool: create_issue\n\n› 1. Allow\n  2. Cancel\n\nPress enter to confirm or esc to cancel"
+        let mcpPrompt = try requireFenced(mcpRaw)
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: mcpPrompt,
+            item: ["id": "m1", "type": "mcpToolCall", "status": "inProgress", "server": "linear", "tool": "create_issue", "arguments": [:]], threadCWD: directory.path))
+        let termInputRaw = "   ```\n\nWould you like to send input to terminal 75522?\n\n  echo ok\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\nPress enter to confirm or esc to cancel"
+        let termInputPrompt = try requireFenced(termInputRaw)
+        try expectFalse(CodexSubagentApprovals.screenPromptMatchesServerItem(prompt: termInputPrompt,
+            item: ["id": "t1", "type": "commandExecution", "status": "inProgress", "processId": "75522"], threadCWD: directory.path))
+        try expect(CodexSubagentApprovals.matchesOverlayLabel(["parentThreadId": threadA, "source": ["subAgent": ["thread_spawn": ["parent_thread_id": threadA, "agent_path": "/root/worker"]]]], label: "/root/worker"))
+        try expect(CodexSubagentApprovals.matchesOverlayLabel(["agentNickname": "Scout", "agentRole": "explorer"], label: "Scout [explorer]"))
+        try expectFalse(CodexSubagentApprovals.matchesOverlayLabel(["agentNickname": "Scout", "agentRole": "worker"], label: "Scout [explorer]"))
+
+        // 0b. Clipped command hiding a dangerous command in its 5 clipped middle lines must be blocked using the full server command.
+        let clipDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-fenced-clip-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: clipDir) }
+        let clipProbe = ApprovalRecoveryProbe()
+        let clipAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try clipProbe.approve(target, raw) }, reveal: { _ in nil })
+        let clipEngine = try ApprovalEngine(paths: AppPaths(directory: clipDir), questionTransport: transport,
+            processReader: { records }, screenAdapters: [.terminal: clipAdapter], codexQueue: queue)
+        defer { clipEngine.stop() }
+        clipEngine.updateDiscovery([session], records: records)
+        try clipEngine.setAutomatic(session.id, enabled: true)
+        verifier.item = ["id": "clip-danger", "type": "commandExecution", "status": "inProgress",
+            "command": "python3 -c 'print(\"start-segment-alpha\")'\n# m1\n# m2\nsudo rm -rf /System/Library/hidden-danger\n# m4\n# m5\nprint(\"end-segment-omega ```\")"]
+        clipEngine.receiveScreen(sessionID: session.id, raw: clippedRaw, generation: "fenced-clip-danger")
+        try await waitForRecovery({ clipEngine.snapshot.sessions.first?.systemCommandRisk?.blocksAutomatically == true }, "Clipped command hiding dangerous middle must trigger SystemCommandRisk from full server command")
+        try await Task.sleep(nanoseconds: 120_000_000)
+        try expect(clipProbe.inputs.isEmpty)
+
+        // 0c. Live Unix-socket WebSocket RPC checks for CodexSubagentApprovals.corroborateFencedApproval:
+        // unloaded stored child rejection, parallel inProgress rejection, -32601 fallback, and exact single-item match.
+        try await Self.verifyLiveFencedCodexCorroborationRPC(cwd: directory.path, payloadPrompt: payloadPrompt, payloadCmd: payloadCmd)
+
+        // 1. Mismatched server request must NOT approve an unclosed-fence or payload-fence dialog, and must log hold once (no spam).
+        verifier.item = ["id": "other-item", "type": "commandExecution", "status": "inProgress", "command": "echo unrelated-real-request"]
+        engine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-1")
+        try await waitForRecovery({ engine.snapshot.events.contains { $0.outcome.contains("요청에 코드 블록") } }, "Mismatched fenced prompt must log hold")
+        let holdCountAfterFirst = engine.snapshot.events.filter { $0.outcome.contains("요청에 코드 블록") }.count
+        engine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-1")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try expectEqual(engine.snapshot.events.filter { $0.outcome.contains("요청에 코드 블록") }.count, holdCountAfterFirst, "Repeated held fenced screen must not duplicate audit logs")
+        try expect(probe.inputs.isEmpty)
+
+        // 2. Quoted markdown examples wrapped in fences remain rejected even when server matches the inner command.
+        verifier.item = ["id": "item-fixture", "type": "commandExecution", "status": "inProgress", "command": "echo fixture"]
+        try expectNil(PromptDetector.detectServerVerifiedCodex(quotedExample))
+        engine.receiveScreen(sessionID: session.id, raw: quotedExample, generation: "fenced-2")
+        try await Task.sleep(nanoseconds: 120_000_000)
+        try expect(probe.inputs.isEmpty)
+
+        // 3. Dangerous commands with code fences remain blocked by SystemCommandRisk even when server matches the command.
+        verifier.item = ["id": "item-danger", "type": "commandExecution", "status": "inProgress", "command": dangerousCmd]
+        engine.receiveScreen(sessionID: session.id, raw: dangerousFence, generation: "fenced-3")
+        try await waitForRecovery({ engine.snapshot.sessions.first?.systemCommandRisk != nil }, "Dangerous fenced command must trigger SystemCommandRisk")
+        try await Task.sleep(nanoseconds: 120_000_000)
+        try expect(probe.inputs.isEmpty)
+
+        // 4. Server-verified safe payload-fence dialog approves and validates cleanly through TerminalAdapter.approvalScript.
+        verifier.item = ["id": "item-payload", "type": "commandExecution", "status": "inProgress", "command": payloadCmd]
+        engine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-4")
+        try await waitForRecovery({ probe.inputs.count == 1 }, "Server-verified payload-fence Codex approval should dispatch")
+        let script = try TerminalAdapter.approvalScript(tty: session.tty, expectedScreen: payloadFence, agent: .codex, permit: nil, serverVerifiedCodex: true)
+        let js = JSContext()!
+        js.setObject(payloadFence, forKeyedSubscript: "dialog" as NSString)
+        js.setObject(session.tty, forKeyedSubscript: "tty" as NSString)
+        js.evaluateScript("""
+        var writes = [];
+        const tab = {tty: () => tty, contents: () => dialog, processes: () => ['codex']};
+        const app = {running: () => true, frontmost: () => false, windows: () => [{tabs: () => [tab]}], doScript: (t, o) => { if (o.in !== tab) throw Error('wrong tab'); writes.push(t); }};
+        function Application() { return app; }
+        """)
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+        try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 1)
+
+        // 5. Server-verified preceding-fence dialog also approves cleanly when exact command matches.
+        verifier.item = ["id": "item-preceding", "type": "commandExecution", "status": "inProgress", "command": "echo fixture"]
+        engine.receiveScreen(sessionID: session.id, raw: precedingFence, generation: "fenced-5")
+        try await waitForRecovery({ probe.inputs.count == 2 }, "Server-verified preceding-fence Codex approval should dispatch")
+
+        // 6. Pause invalidates promoted fenced state so resume never dispatches without a fresh screen & fresh server verification.
+        verifier.item = ["id": "item-pause", "type": "commandExecution", "status": "inProgress", "command": otherPayloadCmd]
+        let keyboard = NativeTypingActivity(); keyboard.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
+        let pauseDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-fenced-pause-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: pauseDir) }
+        let pauseProbe = ApprovalRecoveryProbe()
+        let pauseAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try pauseProbe.approve(target, raw) }, reveal: { _ in nil })
+        let pauseEngine = try ApprovalEngine(paths: AppPaths(directory: pauseDir), questionTransport: transport,
+            processReader: { records }, screenAdapters: [.terminal: pauseAdapter], codexQueue: queue, nativeKeyboardActivity: keyboard.activity)
+        defer { pauseEngine.stop() }
+        pauseEngine.updateDiscovery([session], records: records)
+        try pauseEngine.setAutomatic(session.id, enabled: true)
+        pauseEngine.receiveScreen(sessionID: session.id, raw: otherPayloadFence, generation: "fenced-pause")
+        try await waitForRecovery({ pauseEngine.screens[session.id]?.prompt.serverVerifiedFence == true }, "Fenced prompt should promote while held by typing")
+        try pauseEngine.setPaused(true)
+        try expectNil(pauseEngine.screens[session.id], "Pause must clear unattempted server-verified fenced screen")
+        verifier.item = nil
+        keyboard.set(idle: 5, bundle: "com.apple.Safari")
+        try pauseEngine.setPaused(false)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try expect(pauseProbe.inputs.isEmpty, "Resume must never dispatch an invalidated fenced verification")
+
+        // 7. Switching A -> B -> A evicts A's verification so returning to A requires fresh server corroboration.
+        verifier.item = ["id": "item-a", "type": "commandExecution", "status": "inProgress", "command": payloadCmd]
+        keyboard.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-aba")
+        try await waitForRecovery({ pauseEngine.screens[session.id]?.prompt.serverVerifiedFence == true }, "Request A should verify while held")
+        verifier.item = nil
+        pauseEngine.receiveScreen(sessionID: session.id, raw: otherPayloadFence, generation: "fenced-aba")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        keyboard.set(idle: 5, bundle: "com.apple.Safari")
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-aba")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try expect(pauseProbe.inputs.isEmpty, "Returning from B to A must not reuse A's evicted verification")
+
+        // 8. Rebinding conversation thread during an in-flight verification discards the stale lookup result even before explicit clear.
+        verifier.item = ["id": "item-rebind", "type": "commandExecution", "status": "inProgress", "command": payloadCmd]
+        verifier.delayNanos = 180_000_000
+        let callsBeforeRebind = verifier.calls
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-rebind")
+        try await waitForRecovery({ verifier.calls > callsBeforeRebind }, "In-flight verification should start")
+        pauseEngine.questionThreadBySession[session.id] = threadB
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try expect(pauseProbe.inputs.isEmpty, "In-flight verification from old conversation binding must be rejected")
+        verifier.delayNanos = 0
+
+        // 9. Capacity stop clears promoted fenced verification cleanly.
+        pauseEngine.questionThreadBySession[session.id] = threadA
+        pauseEngine.clearFencedCodexVerification(session.id)
+        keyboard.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-cap")
+        try await waitForRecovery({ pauseEngine.screens[session.id]?.prompt.serverVerifiedFence == true }, "Fenced prompt should promote before capacity stop")
+        let capacityStopScreen = "■ You've hit your usage limit. Try again in 5 minutes.\n› \n"
+        pauseEngine.receiveScreen(sessionID: session.id, raw: capacityStopScreen, generation: "fenced-cap")
+        try expectNil(pauseEngine.screens[session.id], "Capacity stop must clear promoted fenced screen")
+        verifier.item = nil
+        keyboard.set(idle: 5, bundle: "com.apple.Safari")
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-cap")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try expect(pauseProbe.inputs.isEmpty, "After capacity stop, old fenced verification must not be reused")
+
+        // 10. Cross-source conversation binding conflict (codexApprovalBinding != groupConversationStarts) must hold.
+        verifier.item = ["id": "item-conflict", "type": "commandExecution", "status": "inProgress", "command": payloadCmd]
+        pauseEngine.clearFencedCodexVerification(session.id)
+        pauseEngine.sessions[session.id]?.codexApprovalBinding = CodexApprovalBinding(threadID: threadA, title: "old")
+        pauseEngine.questionThreadBySession[session.id] = threadB
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-conflict")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try expect(pauseProbe.inputs.isEmpty, "Conflicting conversation bindings must hold fenced verification")
+        pauseEngine.sessions[session.id]?.codexApprovalBinding = nil
+        pauseEngine.questionThreadBySession.removeValue(forKey: session.id)
+
+        // 11. FencedCodexApprovalLease revocation unlinks attached TerminalApprovalPermit during guardedApproval and expired lease blocks approvalScript.
+        let lease = FencedCodexApprovalLease(expiresAt: Date().addingTimeInterval(30))
+        var guardedTarget = ScreenTarget(tty: session.tty)
+        guardedTarget.fencedApprovalLease = lease
+        var guardedAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { _, _, _ in .sent }, reveal: { _ in nil })
+        guardedAdapter.guardedApproval = { target, screen, agent, permit in
+            let permitScript = try TerminalAdapter.approvalScript(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit, serverVerifiedCodex: true, fencedLease: lease)
+            lease.revoke()
+            try expectFalse(lease.isValid())
+            let jsPermit = JSContext()!
+            let unlinkFn: @convention(block) (String) -> Int32 = { path in Darwin.unlink(path) }
+            jsPermit.setObject(screen, forKeyedSubscript: "dialog" as NSString)
+            jsPermit.setObject(target.tty, forKeyedSubscript: "tty" as NSString)
+            jsPermit.setObject(unlinkFn, forKeyedSubscript: "nativeUnlink" as NSString)
+            jsPermit.evaluateScript("""
+            var writes = [];
+            const ObjC = {bindFunction: () => {}};
+            const $ = {unlink: p => nativeUnlink(p)};
+            const tab = {tty: () => tty, contents: () => dialog, processes: () => ['codex']};
+            const app = {running: () => true, frontmost: () => false, windows: () => [{tabs: () => [tab]}], doScript: (t, o) => { writes.push(t); }};
+            function Application() { return app; }
+            """)
+            let outcome = jsPermit.evaluateTerminalFixture(permitScript)?.toString()
+            try expectEqual(outcome, "missingTarget", "Revoking fenced lease must unlink its permit so in-flight osascript aborts before doScript")
+            try expectEqual(jsPermit.evaluateScript("writes.length")?.toInt32(), 0)
+            return .missingTarget
+        }
+        let revokedDelivery = try await guardedAdapter.dispatchApproval(.terminal, target: guardedTarget, screen: payloadFence, agent: .codex)
+        try expectEqual(revokedDelivery, .missingTarget)
+        let expiredLease = FencedCodexApprovalLease(expiresAt: Date().addingTimeInterval(-5))
+        var expiredTarget = ScreenTarget(tty: session.tty)
+        expiredTarget.fencedApprovalLease = expiredLease
+        let directAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { _, _, _ in .sent }, reveal: { _ in nil })
+        var invalidatedAtDispatch = false
+        do {
+            _ = try await directAdapter.dispatchApproval(.terminal, target: expiredTarget, screen: payloadFence, agent: .codex)
+        } catch is AutomationIPC.InputNotStarted {
+            invalidatedAtDispatch = true
+        }
+        try expect(invalidatedAtDispatch, "Expired fenced lease must block dispatchApproval right before write")
+        let soonLease = FencedCodexApprovalLease(expiresAt: Date().addingTimeInterval(0.05))
+        let expiringScript = try TerminalAdapter.approvalScript(tty: session.tty, expectedScreen: payloadFence, agent: .codex, permit: nil, serverVerifiedCodex: true, fencedLease: soonLease)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let expJS = JSContext()!
+        expJS.setObject(payloadFence, forKeyedSubscript: "dialog" as NSString)
+        expJS.setObject(session.tty, forKeyedSubscript: "tty" as NSString)
+        expJS.evaluateScript("""
+        var writes = [];
+        const tab = {tty: () => tty, contents: () => dialog, processes: () => ['codex']};
+        const app = {running: () => true, frontmost: () => false, windows: () => [{tabs: () => [tab]}], doScript: (t, o) => { writes.push(t); }};
+        function Application() { return app; }
+        """)
+        try expectEqual(expJS.evaluateTerminalFixture(expiringScript)?.toString(), "screenChanged", "JXA approvalScript must reject expired fenced lease before doScript")
+        try expectEqual(expJS.evaluateScript("writes.length")?.toInt32(), 0)
+    }
+
+    private static func verifyLiveFencedCodexCorroborationRPC(cwd: String, payloadPrompt: ApprovalPrompt, payloadCmd: String) async throws {
+        let rootID = "00000000-0000-4000-8000-000000000101"
+        let childA = "00000000-0000-4000-8000-000000000102"
+        let childB = "00000000-0000-4000-8000-000000000103"
+        let home = URL(fileURLWithPath: "/tmp/aa-fc-" + String(UUID().uuidString.prefix(8)))
+        let controlDir = home.appendingPathComponent("app-server-control")
+        let socketPath = controlDir.appendingPathComponent("app-server-control.sock").path
+        try FileManager.default.createDirectory(at: controlDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        final class MockRPCServer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _mode = "exact_root"
+            var mode: String {
+                get { lock.withLock { _mode } }
+                set { lock.withLock { _mode = newValue } }
+            }
+            private var listenFD: Int32 = -1
+            private var stopped = false
+            private let cwd: String
+            private let rootID: String
+            private let childA: String
+            private let childB: String
+            private let payloadCmd: String
+            private let queue = DispatchQueue(label: "aa.mock.fenced.rpc")
+
+            init(socketPath: String, cwd: String, rootID: String, childA: String, childB: String, payloadCmd: String) throws {
+                self.cwd = cwd; self.rootID = rootID; self.childA = childA; self.childB = childB; self.payloadCmd = payloadCmd
+                listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+                guard listenFD >= 0 else { throw AppError.message("socket failed") }
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+                let bytes = Array(socketPath.utf8) + [0]
+                withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                guard rc == 0, Darwin.listen(listenFD, 8) == 0 else {
+                    Darwin.close(listenFD); listenFD = -1; throw AppError.message("bind/listen failed")
+                }
+                queue.async { [weak self] in self?.acceptLoop() }
+            }
+
+            func stop() {
+                let fd = lock.withLock { () -> Int32 in
+                    stopped = true
+                    let current = listenFD
+                    listenFD = -1
+                    return current
+                }
+                if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR); Darwin.close(fd) }
+            }
+
+            private func acceptLoop() {
+                while true {
+                    let fd = lock.withLock { stopped ? -1 : listenFD }
+                    guard fd >= 0 else { return }
+                    let client = Darwin.accept(fd, nil, nil)
+                    if client < 0 { continue }
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        self?.handleClient(client)
+                    }
+                }
+            }
+
+            private func readExact(_ fd: Int32, _ count: Int) -> Data? {
+                var out = Data(); var buf = [UInt8](repeating: 0, count: min(4096, max(1, count)))
+                while out.count < count {
+                    let n = Darwin.recv(fd, &buf, min(buf.count, count - out.count), 0)
+                    if n <= 0 { return nil }
+                    out.append(contentsOf: buf.prefix(n))
+                }
+                return out
+            }
+
+            private func sendFrame(_ fd: Int32, _ json: JSONObject) {
+                guard let payload = try? JSONSerialization.data(withJSONObject: json) else { return }
+                var frame = Data([0x81])
+                if payload.count < 126 { frame.append(UInt8(payload.count)) }
+                else { frame.append(126); frame.append(UInt8(payload.count >> 8)); frame.append(UInt8(payload.count & 255)) }
+                frame.append(payload)
+                _ = frame.withUnsafeBytes { ptr in Darwin.send(fd, ptr.baseAddress, frame.count, 0) }
+            }
+
+            private func handleClient(_ fd: Int32) {
+                defer { Darwin.close(fd) }
+                var header = Data(); var byte: UInt8 = 0
+                let term = Data([13, 10, 13, 10])
+                while header.count < 8192 {
+                    if Darwin.recv(fd, &byte, 1, 0) <= 0 { return }
+                    header.append(byte)
+                    if header.count >= 4, header.suffix(4) == term { break }
+                }
+                let lines = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")
+                guard let keyLine = lines.first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }),
+                      let colon = keyLine.firstIndex(of: ":") else { return }
+                let key = keyLine[keyLine.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+                let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+                _ = Data(handshake.utf8).withUnsafeBytes { ptr in Darwin.send(fd, ptr.baseAddress, handshake.utf8.count, 0) }
+                while let head = readExact(fd, 2) {
+                    let opcode = head[0] & 0x0f
+                    if opcode == 8 { return }
+                    let masked = (head[1] & 0x80) != 0
+                    var len = Int(head[1] & 0x7f)
+                    if len == 126, let ext = readExact(fd, 2) { len = (Int(ext[0]) << 8) | Int(ext[1]) }
+                    else if len == 127, let ext = readExact(fd, 8) { len = ext.reduce(0) { ($0 << 8) | Int($1) } }
+                    let mask = masked ? readExact(fd, 4) : nil
+                    guard var payload = readExact(fd, len) else { return }
+                    if let mask {
+                        for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
+                    }
+                    guard let obj = try? JSONSerialization.jsonObject(with: payload) as? JSONObject,
+                          let method = obj["method"] as? String else { continue }
+                    guard let reqID = obj["id"] else { continue }
+                    let params = obj["params"] as? JSONObject ?? [:]
+                    sendFrame(fd, respond(id: reqID, method: method, params: params, mode: mode))
+                }
+            }
+
+            private func respond(id: Any, method: String, params: JSONObject, mode: String) -> JSONObject {
+                let waitingStatus: JSONObject = ["type": "active", "activeFlags": ["waitingOnApproval"]]
+                let idleStatus: JSONObject = ["type": "idle"]
+                let matchingItem: JSONObject = ["id": "item-1", "type": "commandExecution", "status": "inProgress", "command": payloadCmd, "cwd": cwd]
+                let parallelItem: JSONObject = ["id": "item-2", "type": "commandExecution", "status": "inProgress", "command": "echo other-running", "cwd": cwd]
+                let runningWithPIDItem: JSONObject = ["id": "item-3", "type": "commandExecution", "status": "inProgress", "command": "tail -f /dev/null", "processId": "75522", "cwd": cwd]
+                let turnItems: [JSONObject]
+                switch mode {
+                case "parallel_items": turnItems = [parallelItem, matchingItem]
+                case "running_pid_plus_item": turnItems = [runningWithPIDItem, matchingItem]
+                default: turnItems = [matchingItem]
+                }
+                let activeTurn: JSONObject = ["id": "turn-1", "status": "inProgress", "items": turnItems]
+                let childRowA: JSONObject = ["id": childA, "parentThreadId": rootID, "cwd": cwd,
+                    "status": waitingStatus, "agentNickname": "Scout", "agentRole": "explorer",
+                    "source": ["subAgent": ["thread_spawn": ["parent_thread_id": rootID, "agent_path": "/root/worker"]]]]
+                let childRowB: JSONObject = ["id": childB, "parentThreadId": rootID, "cwd": cwd,
+                    "status": waitingStatus, "agentNickname": "Scout", "agentRole": "explorer",
+                    "source": ["subAgent": ["thread_spawn": ["parent_thread_id": rootID, "agent_path": "/root/worker"]]]]
+                switch method {
+                case "initialize":
+                    return ["id": id, "result": ["userAgent": "codex-fixture", "codexHome": cwd]]
+                case "thread/loaded/list":
+                    let loaded: [String]
+                    switch mode {
+                    case "unloaded_child": loaded = [rootID]
+                    case "ambiguous_children": loaded = [rootID, childA, childB]
+                    case "legacy_child_32601": loaded = [rootID, childA]
+                    default: loaded = [rootID]
+                    }
+                    return ["id": id, "result": ["data": loaded]]
+                case "thread/list":
+                    if mode == "legacy_child_32601" {
+                        return ["id": id, "error": ["code": -32601, "message": "Method not found"]]
+                    }
+                    let children = mode == "ambiguous_children" ? [childRowA, childRowB] : (mode == "unloaded_child" ? [childRowA] : [])
+                    return ["id": id, "result": ["data": children]]
+                case "thread/read":
+                    let tid = params["threadId"] as? String ?? rootID
+                    let includeTurns = params["includeTurns"] as? Bool == true
+                    var row: JSONObject
+                    if tid == childA { row = childRowA }
+                    else if tid == childB { row = childRowB }
+                    else { row = ["id": rootID, "cwd": cwd, "status": (mode == "unloaded_child" || mode == "ambiguous_children" || mode == "legacy_child_32601") ? idleStatus : waitingStatus] }
+                    if includeTurns { row["turns"] = [activeTurn] }
+                    return ["id": id, "result": ["thread": row]]
+                case "thread/turns/list":
+                    if mode == "fallback_32601" {
+                        return ["id": id, "error": ["code": -32601, "message": "Method not found"]]
+                    }
+                    return ["id": id, "result": ["data": [activeTurn]]]
+                default:
+                    return ["id": id, "error": ["code": -32601, "message": "Unsupported"]]
+                }
+            }
+        }
+
+        let server = try MockRPCServer(socketPath: socketPath, cwd: cwd, rootID: rootID, childA: childA, childB: childB, payloadCmd: payloadCmd)
+        defer { server.stop() }
+        let target = CodexReplyTarget(executable: "", home: home.path, threadID: rootID, queueAvailable: true)
+        let childOverlayRaw = """
+        Would you like to run the following command?
+
+        Thread: /root/worker
+
+          $ \(payloadCmd)
+
+        › 1. Yes, proceed (y)
+          2. No, and tell Codex what to do differently (esc)
+
+        Press enter to confirm or esc to cancel or o to open thread
+        """
+        guard let childOverlayPrompt = PromptDetector.detectServerVerifiedCodex(childOverlayRaw) else {
+            throw AppError.message("Expected child overlay prompt")
+        }
+
+        // 1. Exact single loaded root item -> succeeds with full server command.
+        server.mode = "exact_root"
+        let verified = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: payloadPrompt) }.value
+        try expectEqual(verified?.threadID, rootID)
+        try expectEqual(verified?.serverCommand, payloadCmd)
+
+        // 2. Legacy server returning -32601 on thread/turns/list falls back to thread/read(includeTurns: true).
+        server.mode = "fallback_32601"
+        let fallbackVerified = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: payloadPrompt) }.value
+        try expectEqual(fallbackVerified?.threadID, rootID)
+        try expectEqual(fallbackVerified?.serverCommand, payloadCmd)
+
+        // 3. Parallel inProgress items (including an already-running command with processId) must fail closed.
+        server.mode = "parallel_items"
+        let parallelResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: payloadPrompt) }.value
+        try expectNil(parallelResult, "Parallel inProgress approval items must fail closed")
+        server.mode = "running_pid_plus_item"
+        let runningPlusResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: payloadPrompt) }.value
+        try expectNil(runningPlusResult, "Running command with processId alongside another inProgress item must fail closed")
+
+        // 4. Unloaded stored child row with stale waitingOnApproval -> must return nil.
+        server.mode = "unloaded_child"
+        let unloadedResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: childOverlayPrompt) }.value
+        try expectNil(unloadedResult, "Unloaded stored child rows must never corroborate approval")
+
+        // 5. Two loaded children sharing the same overlay label -> ambiguous, must return nil.
+        server.mode = "ambiguous_children"
+        let ambiguousResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: childOverlayPrompt) }.value
+        try expectNil(ambiguousResult, "Ambiguous duplicate child labels must fail closed")
+
+        // 6. Legacy server returning -32601 on thread/list falls back to loadedThreads and resolves a unique loaded child.
+        server.mode = "legacy_child_32601"
+        let legacyChildResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: childOverlayPrompt) }.value
+        try expectEqual(legacyChildResult?.threadID, childA)
+        try expectEqual(legacyChildResult?.serverCommand, payloadCmd)
+    }
+
+    func testTransientGuardFailureAndNonTerminalHostRescheduleApproval() async throws {
+        // 1. Transient process-reader failure must reschedule a static pending approval instead of silently dropping.
+        final class FlakyReader: @unchecked Sendable {
+            private let lock = NSLock()
+            private var attempts = 0
+            let records: [ProcessRecord]
+            init(_ records: [ProcessRecord]) { self.records = records }
+            func read() throws -> [ProcessRecord] {
+                lock.lock(); attempts += 1; let count = attempts; lock.unlock()
+                if count == 1 { throw AppError.message("Transient ps error") }
+                return records
+            }
+        }
+        let probe = ApprovalRecoveryProbe()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-transient-reschedule-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("82051 1 ttys895 82051 82051 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
+        let reader = FlakyReader(records)
+        var session = AgentSession(id: records[0].key, agent: .codex, pid: records[0].pid, started: records[0].started,
+            tty: "/dev/" + records[0].tty, cwd: "/tmp/approval-fixture", terminal: .orca)
+        session.channel = .orcaScreen
+        let typing = NativeTypingActivity()
+        typing.set(idle: 0, bundle: ScreenHost.orca.bundleID)
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try probe.approve(target, raw) }, reveal: { _ in nil })
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), processReader: { try reader.read() },
+            screenAdapters: [.orca: adapter], nativeKeyboardActivity: typing.activity)
+        defer { engine.stop() }
+        engine.updateDiscovery([session], records: records)
+        try engine.setAutomatic(session.id, enabled: true)
+
+        // Held initially on non-Terminal/iTerm (.orca) host while typing; must reschedule and then recover after transient reader failure.
+        engine.receiveScreen(sessionID: session.id, raw: recoveryPrompt("echo orca-reschedule"), generation: "orca-1")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try expect(probe.inputs.isEmpty)
+        typing.set(idle: 4, bundle: "com.apple.Safari")
+        try await waitForRecovery({ probe.inputs.count == 1 }, "Non-Terminal host held by typing and transient reader miss must reschedule and approve")
+    }
+
+    func testTerminalTypingGuardHandlesNonDocumentAndMinimizedWindows() throws {
+        let dialog = recoveryPrompt("echo window-guard")
+        let script = try TerminalAdapter.approvalScript(tty: "/dev/fixture", expectedScreen: dialog, agent: .codex)
+        let js = JSContext()!
+        js.setObject(dialog, forKeyedSubscript: "dialog" as NSString)
+        // Case 1: windows[0] is minimized while windows[1] is frontmost on /dev/other -> allowed ("sent").
+        js.evaluateScript("""
+        var writes = [], mode = 'minimized_other';
+        const ObjC = {import: () => {}};
+        const $ = {CGEventSourceSecondsSinceLastEventType: () => 0, CGEventSourceFlagsState: () => 0};
+        const targetTab = {tty: () => '/dev/fixture', contents: () => dialog, processes: () => ['codex']};
+        const otherTab = {tty: () => '/dev/other', contents: () => 'idle', processes: () => ['zsh']};
+        function makeWindows() {
+          if (mode === 'minimized_other') {
+            const minWin = {frontmost: () => false, miniaturized: () => true, tabs: () => [targetTab], selectedTab: () => targetTab};
+            const visWin = {frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
+            return Object.assign(() => [minWin, visWin], {0: minWin});
+          }
+          if (mode === 'minimized_target') {
+            const minWin = {frontmost: () => false, miniaturized: () => true, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const visWin = {frontmost: () => true, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [minWin, visWin], {0: minWin});
+          }
+          if (mode === 'settings_front') {
+            const settings = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+            const doc = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [settings, doc], {0: settings});
+          }
+          if (mode === 'all_minimized') {
+            const minA = {frontmost: () => false, miniaturized: () => true, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [minA], {0: minA});
+          }
+          if (mode === 'front_min_throws') {
+            const broken = {frontmost: () => true, miniaturized: () => { throw Error('-1728'); }, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const doc = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [broken, doc], {0: broken});
+          }
+          if (mode === 'front_tabs_throws') {
+            const doc = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            let checkedMin = false;
+            const broken = {frontmost: () => true, miniaturized: () => { checkedMin = true; return false; }, tabs: () => { if (checkedMin) throw Error('-1728'); return [otherTab]; }, selectedTab: () => otherTab};
+            return Object.assign(() => [broken, doc], {0: broken});
+          }
+          if (mode === 'scan_throws') {
+            const settings = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+            const broken = {frontmost: () => { throw Error('-1728'); }, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [settings, broken], {0: settings});
+          }
+          if (mode === 'no_frontmost_unminimized') {
+            const minWin = {frontmost: () => false, miniaturized: () => true, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const unminWin = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [minWin, unminWin], {0: minWin});
+          }
+          if (mode === 'doc_first_ambiguous_front') {
+            const docA = {frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const docB = {frontmost: () => true, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [docA, docB], {0: docA});
+          }
+          if (mode === 'doc_first_not_frontmost') {
+            const docA = {frontmost: () => false, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const docB = {frontmost: () => true, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [docA, docB], {0: docA});
+          }
+          if (mode === 'doc_and_settings_both_front') {
+            const docA = {frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
+            const settings = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+            const docB = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [docA, settings, docB], {0: docA});
+          }
+          if (mode === 'two_settings_front') {
+            const settingsA = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+            const settingsB = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+            const doc = {frontmost: () => false, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            return Object.assign(() => [settingsA, settingsB, doc], {0: settingsA});
+          }
+          const dupA = {frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
+          const dupB = {frontmost: () => true, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+          const settings = {frontmost: () => true, miniaturized: () => false, tabs: () => [], selectedTab: () => { throw Error('-1728'); }};
+          return Object.assign(() => [settings, dupA, dupB], {0: settings});
+        }
+        function Application() {
+          return {running: () => true, frontmost: () => true, windows: makeWindows(),
+            doScript: (text, opts) => { if (opts.in !== targetTab) throw Error('wrong tab'); writes.push(text); }};
+        }
+        """)
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+        js.evaluateScript("mode = 'minimized_target'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'settings_front'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+        js.evaluateScript("mode = 'all_minimized'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+        js.evaluateScript("mode = 'front_min_throws'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'front_tabs_throws'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'scan_throws'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'no_frontmost_unminimized'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'doc_first_ambiguous_front'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'doc_first_not_frontmost'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'doc_and_settings_both_front'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'two_settings_front'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        js.evaluateScript("mode = 'ambiguous_front'")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
+        try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 3)
+    }
+
+#if DEBUG
+    func testWakeReschedulesParkedScreenApproval() async throws {
+        let probe = ApprovalRecoveryProbe()
+        let directory = URL(fileURLWithPath: "/tmp/aa-wake-" + String(UUID().uuidString.prefix(8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("82061 1 ttys896 82061 82061 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
+        var session = AgentSession(id: records[0].key, agent: .codex, pid: records[0].pid, started: records[0].started,
+            tty: "/dev/" + records[0].tty, cwd: "/tmp/approval-fixture", terminal: .terminal)
+        session.channel = .terminalScreen
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in try probe.approve(target, raw) }, reveal: { _ in nil })
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), processReader: { records }, screenAdapters: [.terminal: adapter])
+        defer { engine.stop() }
+        engine.updateDiscovery([session], records: records)
+        try engine.setAutomatic(session.id, enabled: true)
+        try engine.start(poll: true)
+        let id = session.id
+        try engine.setPaused(true)
+        engine.receiveScreen(sessionID: id, raw: recoveryPrompt("echo wake-test"), generation: "wake-1")
+        try expect(engine.screens[id] != nil && engine.screens[id]?.scheduledID == nil)
+        engine.snapshot.paused = false
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await waitForRecovery({ probe.inputs.count == 1 }, "Wake notification must schedule parked screen approval")
+    }
+#endif
 }

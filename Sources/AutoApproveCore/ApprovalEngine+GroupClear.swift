@@ -351,6 +351,7 @@ extension ApprovalEngine {
                 groupStatusIdentities.removeValue(forKey: current.id)
                 groupConnectionObservation = nil
                 groupConversationStarts[current.id] = (nil, issued)
+                clearFencedCodexVerification(current.id)
                 // A call from the new thread may already have arrived during the terminal write.
                 groupMCPIdentities = groupMCPIdentities.filter {
                     $0.value.runtimeID != current.id || $0.value.receivedAt >= issued
@@ -459,6 +460,7 @@ extension ApprovalEngine {
         }
         try saveGroupOrchestration(state)
         groupConversationStarts[current.id] = (newID.lowercased(), Date())
+        clearFencedCodexVerification(current.id)
         groupConnectionObservation = nil
         if target.observedManualClear != true, target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
            let handoff = target.leaderHandoffPrompt() {

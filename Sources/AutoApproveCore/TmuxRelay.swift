@@ -96,9 +96,11 @@ public final class TmuxRelay: @unchecked Sendable {
             }
             return result
         }, approve: { [self] target, expected, agent in
-            guard let dialog = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expected, agent: agent)["dialog"] as? String else { return .screenChanged }
+            if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
+            guard let dialog = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expected, agent: agent, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)["dialog"] as? String else { return .screenChanged }
             let current = try screen(target, fresh: true).contents
             guard OrcaAdapter.activeDialog(current, dialog: dialog, agent: agent) == OrcaAdapter.normalize(dialog) else { return .screenChanged }
+            if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
             return try send(target, agent: agent, bytes: Data("1\r".utf8))
         }, reveal: { _ in nil }, resume: { [self] target, region, text in
             try VerifiedResumeInput.deliver(region:region,text:text,read:{ try screen(target,fresh:true).contents },write:{ expected,input in
@@ -244,7 +246,9 @@ public final class TmuxRelay: @unchecked Sendable {
         // Check broadcast/mode/pane identity atomically with the actual write.
         let rejected = UUID().uuidString
         try handle.validate()
-        let result = try connection.command("if-shell -F -t \(handle.pane) '\(guardFormat)' 'send-keys -H -t \(handle.pane) \(keys) ; display-message -p \(receipt)' 'display-message -p \(rejected)'", receipt: (receipt, rejected))
+        let lease = target.fencedApprovalLease
+        let result = try connection.command("if-shell -F -t \(handle.pane) '\(guardFormat)' 'send-keys -H -t \(handle.pane) \(keys) ; display-message -p \(receipt)' 'display-message -p \(rejected)'", receipt: (receipt, rejected), preWrite: lease.map { l in { l.isValid() } })
+        guard let result else { return .screenChanged }
         guard result.components(separatedBy: "\n").contains(receipt) else {
             throw AppError.message("tmux 창의 입력 상태가 바뀌었습니다. 다시 보내지 말고 원본 창을 확인해주세요.")
         }
@@ -336,15 +340,26 @@ fileprivate final class TmuxControlConnection: @unchecked Sendable {
     }
     func removeObserver(_ token: UUID) { condition.lock(); observers.removeValue(forKey: token); condition.unlock() }
     func command(_ text: String, responses: Int = 1, receipt: (String, String)? = nil) throws -> String {
+        guard let result = try command(text, responses: responses, receipt: receipt, preWrite: nil) else {
+            throw AppError.message("tmux 화면 응답을 확인하지 못했습니다.")
+        }
+        return result
+    }
+    func command(_ text: String, responses: Int = 1, receipt: (String, String)? = nil, preWrite: (() -> Bool)?) throws -> String? {
         commands.lock(); defer { commands.unlock() }
         condition.lock()
         let deadline = Date().addingTimeInterval(2)
         while !ready && !closed && condition.wait(until: deadline) {}
         guard ready && !closed else { condition.unlock(); throw AppError.message("tmux 원본 관찰 연결이 끊겼습니다.") }
+        if let preWrite, !preWrite() { condition.unlock(); return nil }
         requested = true; resolved = false; failure = nil; response = ""
         receivedResponses = 0; expectedResponses = responses
         self.receipt = receipt
         condition.unlock()
+        if let preWrite, !preWrite() {
+            condition.lock(); requested = false; condition.unlock()
+            return nil
+        }
         do { try input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8)) }
         catch { end(); throw error }
         condition.lock()

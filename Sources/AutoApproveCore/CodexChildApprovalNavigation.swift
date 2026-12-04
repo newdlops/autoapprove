@@ -22,13 +22,16 @@ package enum CodexChildApprovalNavigation {
     private static func rows(_ text: String) -> [String] {
         PromptDetector.normalizedLines(text).map { $0.trimmingCharacters(in: .whitespaces) }
     }
-    static func requiresNavigation(_ raw: String) -> Bool {
-        PromptDetector.detect(raw, agent: .codex).map {
+    private static func detectPrompt(_ raw: String, serverVerified: Bool) -> ApprovalPrompt? {
+        serverVerified ? PromptDetector.detectServerVerifiedCodex(raw) : PromptDetector.detect(raw, agent: .codex)
+    }
+    static func requiresNavigation(_ raw: String, serverVerified: Bool = false) -> Bool {
+        detectPrompt(raw, serverVerified: serverVerified).map {
             compact($0.dialog).hasSuffix("Pressentertoconfirmoresctocancelorotoopenthread")
         } == true
     }
-    static func request(_ raw: String) -> Request? {
-        guard let prompt = PromptDetector.detect(raw, agent: .codex),
+    static func request(_ raw: String, serverVerified: Bool = false) -> Request? {
+        guard let prompt = detectPrompt(raw, serverVerified: serverVerified),
               compact(prompt.dialog).hasSuffix("Pressentertoconfirmoresctocancelorotoopenthread") else { return nil }
         let lines = rows(prompt.dialog)
         guard let index = lines.firstIndex(where: { $0.hasPrefix("Thread: ") }),
@@ -54,12 +57,12 @@ package enum CodexChildApprovalNavigation {
         let contentHash: String
 
         init?(prompt: ApprovalPrompt) {
-            guard let original = request(prompt.dialog) else { return nil }
+            guard let original = request(prompt.dialog, serverVerified: prompt.serverVerifiedFence) else { return nil }
             overlay = prompt.requestIdentity
             contentHash = PromptDetector.fingerprint(compact(original.content))
         }
         func matches(_ prompt: ApprovalPrompt) -> Bool {
-            if request(prompt.dialog) != nil { return prompt.requestIdentity == overlay }
+            if request(prompt.dialog, serverVerified: prompt.serverVerifiedFence) != nil { return prompt.requestIdentity == overlay }
             guard let body = content(prompt) else { return false }
             return PromptDetector.fingerprint(compact(body)) == contentHash
         }
@@ -110,13 +113,18 @@ package enum CodexChildApprovalNavigation {
     }
     package static func approve(target: ScreenTarget, initial: String, parentThreadID: String?, adapter: ScreenHostAdapter, host: ScreenHost = .terminal,
                         valid: @escaping @Sendable () async -> Bool) async throws -> Outcome {
-        guard let original = request(initial) else { throw AppError.message("하위 요청의 화면 연결을 확인하지 못했습니다.") }
+        let lease = target.fencedApprovalLease
+        if let lease, !lease.isValid() { throw AutomationIPC.InputNotStarted(.invalidated) }
+        let serverVerified = lease != nil
+        guard let original = request(initial, serverVerified: serverVerified) else { throw AppError.message("하위 요청의 화면 연결을 확인하지 못했습니다.") }
         func check() async throws {
             try Task.checkCancellation()
+            guard lease?.isValid() != false else { throw AutomationIPC.InputNotStarted(.invalidated) }
             guard await valid() else { throw AppError.message("원본 세션 또는 입력 상태가 바뀌어 화면 조작을 멈췄습니다.") }
         }
         func work<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
             try Task.checkCancellation()
+            guard lease?.isValid() != false else { throw AutomationIPC.InputNotStarted(.invalidated) }
             guard await valid() else { throw AutomationIPC.InputNotStarted(.invalidated) }
             return try await operation()
         }
@@ -141,7 +149,12 @@ package enum CodexChildApprovalNavigation {
             throw AppError.message("하위 요청의 화면 이동 결과를 확인하지 못했습니다. 원래 터미널을 확인해주세요.")
         }
         func deliver(_ input: RemoteTerminalInput, frame: String) async throws -> TerminalDelivery {
-            try await work { try await adapter.dispatchInput(host) { try adapter.input(target, frame, .codex, input) } }
+            try await work {
+                try await adapter.dispatchInput(host) {
+                    guard lease?.isValid() != false else { throw AutomationIPC.InputNotStarted(.invalidated) }
+                    return try adapter.input(target, frame, .codex, input)
+                }
+            }
         }
         func send(_ input: RemoteTerminalInput, frame: String) async throws {
             guard try await deliver(input, frame: frame) == .sent else {
@@ -168,14 +181,14 @@ package enum CodexChildApprovalNavigation {
         guard opened == .sent else { return Outcome(delivery: opened, approved: false) }
         do {
             var frame = try await awaitFrame { raw in
-                request(raw).map { $0 != original } == true ||
-                (original.belongsToMain ? mainReady(raw) : childReady(raw, label: original.label)) || PromptDetector.detect(raw, agent: .codex).map {
+                request(raw, serverVerified: serverVerified).map { $0 != original } == true ||
+                (original.belongsToMain ? mainReady(raw) : childReady(raw, label: original.label)) || detectPrompt(raw, serverVerified: serverVerified).map {
                     !compact($0.dialog).contains("orotoopenthread") && content($0) == original.content
                 } == true
             }
-            if request(frame) != nil { return Outcome(delivery: .sent, approved: false, nextRequestVisible: true) }
+            if request(frame, serverVerified: serverVerified) != nil { return Outcome(delivery: .sent, approved: false, nextRequestVisible: true) }
             var approved = false
-            if let prompt = PromptDetector.detect(frame, agent: .codex) {
+            if let prompt = detectPrompt(frame, serverVerified: serverVerified) {
                 guard content(prompt) == original.content else { throw AppError.message("하위 요청이 바뀌었습니다.") }
                 let expected = frame
                 let delivery = try await work { try await adapter.dispatchApproval(host, target: target, screen: expected, agent: .codex) }
@@ -183,15 +196,15 @@ package enum CodexChildApprovalNavigation {
                 approved = true
                 if original.belongsToMain {
                     frame = try await awaitFrame { raw in
-                        guard let current = PromptDetector.detect(raw, agent: .codex) else { return true }
-                        return request(raw).map { $0 != original } ?? (content(current) != original.content)
+                        guard let current = detectPrompt(raw, serverVerified: serverVerified) else { return true }
+                        return request(raw, serverVerified: serverVerified).map { $0 != original } ?? (content(current) != original.content)
                     }
-                    return Outcome(delivery: .sent, approved: true, nextRequestVisible: PromptDetector.detect(frame, agent: .codex) != nil)
+                    return Outcome(delivery: .sent, approved: true, nextRequestVisible: detectPrompt(frame, serverVerified: serverVerified) != nil)
                 }
                 frame = try await awaitFrame { raw in
-                    childReady(raw, label: original.label) || request(raw).map { $0 != original } == true
+                    childReady(raw, label: original.label) || request(raw, serverVerified: serverVerified).map { $0 != original } == true
                 }
-                if request(frame) != nil { return Outcome(delivery: .sent, approved: true, nextRequestVisible: true) }
+                if request(frame, serverVerified: serverVerified) != nil { return Outcome(delivery: .sent, approved: true, nextRequestVisible: true) }
             }
             if original.belongsToMain { return Outcome(delivery: .sent, approved: false) }
             try await send(.init(kind: .characters, text: "/subagents"), frame: frame)

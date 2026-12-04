@@ -154,7 +154,7 @@ public struct NativeKeyboardActivity:Sendable {
 
     func waitForSample(_ terminal:TerminalKind) async {
         guard let sampler, ![.pty,.claudeBackground,.unknown].contains(terminal) else { return }
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.1
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
         while sampler.sample() == nil && ProcessInfo.processInfo.systemUptime < deadline && !Task.isCancelled {
             try? await Task.sleep(for:.milliseconds(8))
         }
@@ -215,7 +215,7 @@ public struct NativeKeyboardActivity:Sendable {
     public func hasPriority(terminal:TerminalKind) -> Bool {
         guard ![.pty,.claudeBackground,.unknown].contains(terminal) else {return false}
         if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) { return true }
-        let sample = sampler?.sample()
+        let sample = sampler?.sampleForInput()
         if sampler != nil && sample == nil { return true }
         if let sample { return Self.hasPriority(sample: sample, terminal: terminal) }
         guard let bundle = frontmostBundle(), Self.keyboardHost(bundle, matches: terminal) else { return false }

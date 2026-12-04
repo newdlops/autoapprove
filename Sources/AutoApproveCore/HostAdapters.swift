@@ -118,7 +118,10 @@ public enum ITermAdapter {
         try approve(target: target, expectedScreen: expectedScreen, agent: agent, permit: nil)
     }
     static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> TerminalDelivery {
-        let result = try javascript(approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: permit))
+        if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
+        let script = try approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: permit)
+        if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
+        let result = try javascript(script)
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
         return delivery
     }
@@ -126,7 +129,7 @@ public enum ITermAdapter {
         try approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: nil)
     }
     package static func approvalScript(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> String {
-        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, permit: permit)
+        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)
         data["jobPIDs"] = target.jobPIDs.map(Int.init)
         let literal = try AutomationScript.literal(data)
         return """
@@ -344,13 +347,15 @@ public enum OrcaAdapter {
     /// Orca has no atomic compare-and-write, so the frame is re-read immediately before the write.
     public static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
         guard let handle = target.handle else { return .missingTarget }
+        if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
         if NativeKeyboardActivity.live.hasPriority(terminal:.orca) {return .screenChanged}
-        let data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent)
+        let data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)
         let dialog = data["dialog"] as? String ?? ""
         let current: String
         do { current = try readScreen(handle: handle) }
         catch let error as OrcaAdapterError where error.isStaleHandle { return .missingTarget }
         guard activeDialog(current, dialog: dialog, agent: agent) == normalize(dialog) else { return .screenChanged }
+        if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
         // A plain write: `--enter` with text would take Orca's agent-prompt delivery path.
         let result: JSONObject
         do { result = try call(["terminal", "send", "--terminal", handle, "--text", "1\r"]) }

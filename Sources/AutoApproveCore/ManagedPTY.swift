@@ -351,21 +351,34 @@ public final class ManagedPTY: @unchecked Sendable {
         }
     }
     public func approve(expected: String, agent: AgentKind, jobPIDs: [Int32]) throws -> TerminalDelivery {
+        try approve(expected: expected, agent: agent, jobPIDs: jobPIDs, fencedLease: nil)
+    }
+    package func approve(expected: String, agent: AgentKind, jobPIDs: [Int32], fencedLease: FencedCodexApprovalLease?) throws -> TerminalDelivery {
         lock.lock(); defer { lock.unlock() }
         guard master >= 0, !closing else { return .missingTarget }
+        if let fencedLease, !fencedLease.isValid() { return .screenChanged }
         guard Date().timeIntervalSince(lastUserInput) >= 0.8, screen() == expected else { return .screenChanged }
         let group = tcgetpgrp(master)
         guard group > 0, jobPIDs.contains(group) else { return .agentMissing }
-        guard let prompt = PromptDetector.detect(expected, agent: agent) else { return .screenChanged }
+        let prompt = (fencedLease != nil && agent == .codex)
+            ? PromptDetector.detectServerVerifiedCodex(expected)
+            : PromptDetector.detect(expected, agent: agent)
+        guard let prompt else { return .screenChanged }
+        if let fencedLease, !fencedLease.isValid() { return .screenChanged }
         try writeBytes(Data((prompt.answer + "\r").utf8)); return .sent
     }
     public func recoveryInput(expected: String, input: RemoteTerminalInput, jobPIDs: [Int32], agent: AgentKind = .shell) throws -> TerminalDelivery {
+        try recoveryInput(expected: expected, input: input, jobPIDs: jobPIDs, agent: agent, fencedLease: nil)
+    }
+    package func recoveryInput(expected: String, input: RemoteTerminalInput, jobPIDs: [Int32], agent: AgentKind = .shell, fencedLease: FencedCodexApprovalLease?) throws -> TerminalDelivery {
         try input.validate()
         lock.lock(); defer { lock.unlock() }
         guard master >= 0, !closing, info.exitCode == nil else { return .missingTarget }
+        if let fencedLease, !fencedLease.isValid() { return .screenChanged }
         guard Date().timeIntervalSince(lastUserInput) >= 0.8, Date() >= writerUntil, screen() == expected else { return .screenChanged }
         let group = tcgetpgrp(master)
         guard group > 0, jobPIDs.contains(group) else { return .agentMissing }
+        if let fencedLease, !fencedLease.isValid() { return .screenChanged }
         try writeBytes(Data(input.bytes(for: agent).utf8)); return .sent
     }
 }
@@ -417,7 +430,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
             return TerminalScreen(tty: target.tty, contents: terminal.screen(), title: "PTY · " + terminal.descriptor.program)
         }) }, approve: { [self] target, expected, agent in
             guard let terminal = owned(tty: target.tty) else { return .missingTarget }
-            return try terminal.approve(expected: expected, agent: agent, jobPIDs: target.jobPIDs)
+            return try terminal.approve(expected: expected, agent: agent, jobPIDs: target.jobPIDs, fencedLease: target.fencedApprovalLease)
         }, reveal: { _ in nil }, resume: { [self] target,region,text in
             guard let terminal = owned(tty:target.tty) else { return .missingTarget }
             return try VerifiedResumeInput.deliver(region:region,text:text,read:{ terminal.screen() },write:{ expected,input in
@@ -433,7 +446,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
             return try terminal.recoveryInput(expected:expected,input:RemoteTerminalInput(kind:.submit,text:command),jobPIDs:target.jobPIDs)
         }, input: { [self] target,expected,agent,input in
             guard let terminal = owned(tty: target.tty) else { return .missingTarget }
-            return try terminal.recoveryInput(expected: expected, input: input, jobPIDs: target.jobPIDs, agent: agent)
+            return try terminal.recoveryInput(expected: expected, input: input, jobPIDs: target.jobPIDs, agent: agent, fencedLease: target.fencedApprovalLease)
         })
     }
 }

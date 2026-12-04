@@ -259,6 +259,31 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     private var childParentLookup: [String: Date] = [:]
     private var codexApprovalEpochs:[String:UUID]=[:]
+    private enum FencedCodexThreadBinding: Equatable {
+        case bound(String)
+        case unbound
+        case conflicted
+    }
+    private struct VerifiedFencedCodexApproval {
+        let token: UUID
+        let generation: String
+        let dialogIdentity: String
+        let requestIdentity: String
+        let verifiedAt: Date
+        let rootThreadID: String
+        let boundThreadID: String?
+        let verification: FencedCodexVerification
+        let lease: FencedCodexApprovalLease
+    }
+    private static let fencedCodexVerificationTTL: TimeInterval = 30
+    private var verifiedFencedCodexApprovals: [String: VerifiedFencedCodexApproval] = [:]
+    private var fencedCodexVerificationTasks: [String: (token: UUID, generation: String, dialogIdentity: String, task: Task<Void, Never>)] = [:]
+    private var fencedCodexCheckCooldown: [String: (generation: String, dialogIdentity: String, until: Date)] = [:]
+    private var loggedFencedCodexHold: [String: String] = [:]
+    private var canVerifyFencedCodex: Bool {
+        guard codexQueue.corroborateFencedApproval != nil else { return false }
+        return usesLiveDiagnosticTargets || !codexQueue.isLiveFencedApprovalCheck
+    }
     private let codexConversation:CodexConversationTransport
     let codexGoals:CodexGoalTransport
     private let codexSubagentGoals:CodexSubagentGoalServices
@@ -837,6 +862,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var isCurrent = true
         var scheduledID: UUID?
         var validationFailures = 0
+        var transientRetryCount = 0
         var retryAfter: Date?
         var dispatchID: UUID?
         var reviewDetail: String?
@@ -1171,6 +1197,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             for host in ScreenHost.allCases { self.requestScreenRefresh(host) }
                             self.historyPollSignal.notify()
                             self.claudeHookSignals.values.forEach { $0.notify() }
+                            let fencedIDs = Set(self.verifiedFencedCodexApprovals.keys)
+                                .union(self.fencedCodexVerificationTasks.keys)
+                                .union(self.screens.compactMap { $0.value.prompt.serverVerifiedFence ? $0.key : nil })
+                            for id in fencedIDs { self.clearFencedCodexVerification(id) }
+                            for id in self.screens.keys { self.scheduleScreenApproval(id) }
                         }
                     }
                 }
@@ -1245,6 +1276,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessionRestartTasks.values.forEach { $0.cancel() }; sessionRestartTasks.removeAll()
         exitLaunchReads.values.forEach { $0.cancel() }; exitLaunchReads.removeAll()
         for task in codexApprovalTasks.values { task.cancel() };codexApprovalTasks.removeAll();codexApprovalEpochs.removeAll()
+        for entry in fencedCodexVerificationTasks.values { entry.task.cancel() }
+        fencedCodexVerificationTasks.removeAll()
+        for verified in verifiedFencedCodexApprovals.values { verified.lease.revoke() }
+        verifiedFencedCodexApprovals.removeAll()
+        fencedCodexCheckCooldown.removeAll()
+        loggedFencedCodexHold.removeAll()
         childParentLookup.removeAll()
         codexAccountTransitionEpoch = UUID()
         for entry in codexAccountInspectionTasks.values {entry.task.cancel()};codexAccountInspectionTasks.removeAll()
@@ -3759,6 +3796,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if threadChanged {
                     restoredQuestionIDs.formUnion(questions.map(\.id))
                     questionThreadBySession[session.id] = threadID
+                    clearFencedCodexVerification(session.id)
                     needsPublish = true
                 }
                 var previousByID: [String: QueuedQuestion] = [:]
@@ -4622,6 +4660,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if !enabled {
             for member in groupIDs(target) {
                 automationRuntime.cancelScreenApprovals(member)
+                clearFencedCodexVerification(member)
                 cancelCodexProgressCheck(member);codexProgressTrackers.removeValue(forKey:member)
                 if sessions[member]?.codexProgressRecovery?.phase != .review {sessions[member]?.codexProgressRecovery=nil}
                 cancelTerminalChoice(member)
@@ -4651,7 +4690,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     public func setPaused(_ paused: Bool) throws {
         if paused {
-            for id in sessions.keys { automationRuntime.cancelScreenApprovals(id) }
+            for id in sessions.keys {
+                automationRuntime.cancelScreenApprovals(id)
+                clearFencedCodexVerification(id)
+            }
             invalidateHostIPC()
             cohortExecutionTasks.values.forEach{$0.cancel()}
             exitRecoveryTasks.values.forEach { $0.cancel() }
@@ -5518,6 +5560,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     func clearScreen(_ id: String, keepRemote: Bool, preserveSummary:Bool = false) {
         textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
         groupReadScreens.removeValue(forKey: id)
+        clearFencedCodexVerification(id)
         cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
             manuallyChangedTerminalChoices.removeValue(forKey: id); answeredTerminalChoices.removeValue(forKey: id)
@@ -5618,6 +5661,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 groupStatusIdentities.removeValue(forKey: sessionID)
                 groupConversationStarts[sessionID] = (nil, now)
+                clearFencedCodexVerification(sessionID)
                 groupConnectionObservation = nil
             }
             discardGroupMCPIdentities(for: sessionID)
@@ -5695,6 +5739,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
         }
         if analysis.capacityStop != nil {
+            clearFencedCodexVerification(sessionID)
             sessions[sessionID]?.systemCommandRisk = nil
             // An error's empty composer accepts text, not the numeric permission answer.
             // Retire a previously queued approval before its asynchronous process check returns.
@@ -5705,7 +5750,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
             presentPhase(sessionID,analysis.activity,at:now)
             return
         }
-        let prompt = analysis.prompt
+        var prompt = analysis.prompt
+        var fencedVerificationPending = false
+        if prompt == nil, session.agent == .codex, ScreenHost(channel: session.channel) != nil, var fenced = analysis.fencedCodexPrompt {
+            if let verified = validFencedCodexVerification(for: sessionID, generation: generation, dialogIdentity: fenced.identity, now: now) {
+                fenced.verifiedServerCommand = verified.verification.serverCommand
+                fenced.verifiedServerCommandCWD = verified.verification.serverCommandCWD
+                fenced.verifiedServerItemKey = "\(verified.verification.threadID):\(verified.verification.turnID):\(verified.verification.itemID)"
+                prompt = fenced
+            } else {
+                verifiedFencedCodexApprovals.removeValue(forKey: sessionID)?.lease.revoke()
+                invalidatePromotedFencedScreen(sessionID)
+                if canVerifyFencedCodex, session.automatic, !snapshot.paused, !remoteInputStopped {
+                    fencedVerificationPending = scheduleFencedCodexVerification(session: session, generation: generation, prompt: fenced)
+                }
+            }
+        } else if analysis.fencedCodexPrompt == nil {
+            clearFencedCodexVerification(sessionID)
+        }
         if let receipt = resetApprovalReceipts[sessionID],
            receipt.generation != generation || prompt.map({ $0.requestIdentity != receipt.requestIdentity && $0.hasRequestBoundary }) == true ||
            (prompt == nil && [.working, .idle, .input].contains(analysis.activity.phase)) {
@@ -5751,7 +5813,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 sessions[sessionID]?.pendingSummary = reason.map { request.choicesOnly ? $0 : $0 + "\n" + request.summary } ?? request.summary
                 sessions[sessionID]?.pendingInTerminal = true
                 sessions[sessionID]?.pendingRequestID = requestID
-                if let reason, sessionBeforeScreen.pendingRequestID != requestID || sessionBeforeScreen.activityDetail != reason {
+                if let reason, !fencedVerificationPending,
+                   loggedFencedCodexHold[sessionID] != requestID,
+                   sessionBeforeScreen.pendingRequestID != requestID || sessionBeforeScreen.activityDetail != reason {
+                    loggedFencedCodexHold[sessionID] = requestID
                     log(AuditEvent(sessionID: sessionID, summary: "Codex 승인 화면 확인 필요", outcome: reason, source: "터미널 화면"))
                 }
                 return
@@ -5796,9 +5861,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // A CLI can replace one permission dialog with the next between screen polls.
         // A new command must not inherit the preceding command's single-use reservation.
         // Formatting or choice-hint changes alone still cannot replay a sent input.
-        let previous = screens[sessionID].flatMap {
-            $0.generation == generation && ($0.prompt.requestIdentity == prompt.requestIdentity
-                || !($0.prompt.hasRequestBoundary && prompt.hasRequestBoundary)) ? $0 : nil
+        let previous = screens[sessionID].flatMap { prior -> ScreenState? in
+            guard prior.generation == generation else { return nil }
+            if prior.prompt.serverVerifiedFence || prompt.serverVerifiedFence {
+                if let a = prior.prompt.verifiedServerItemKey, let b = prompt.verifiedServerItemKey {
+                    return a == b ? prior : nil
+                }
+                return prior.prompt.identity == prompt.identity ? prior : nil
+            }
+            return (prior.prompt.requestIdentity == prompt.requestIdentity
+                || !(prior.prompt.hasRequestBoundary && prompt.hasRequestBoundary)) ? prior : nil
         }
         var current = previous ?? ScreenState(raw: raw, prompt: prompt, generation: generation)
         if let receipt = resetApprovalReceipts[sessionID], receipt.generation == generation,
@@ -5808,7 +5880,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         // Coalesce render changes while process validation is in flight. The adapter
         // still receives the latest complete original dialog for its final check.
-        if current.prompt.requestIdentity != prompt.requestIdentity { current.scheduledID = nil }
+        if current.prompt.requestIdentity != prompt.requestIdentity { current.scheduledID = nil; current.transientRetryCount = 0 }
         current.raw = raw; current.prompt = prompt; current.isCurrent = true
         screens[sessionID] = current
         sessions[sessionID]?.setPhase(.approval, detail: risk?.detail ?? current.reviewDetail ?? "터미널에서 실행 권한에 대한 응답을 기다리고 있습니다.", at: now)
@@ -5817,6 +5889,183 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessions[sessionID]?.pendingRequestID = "screen:\(generation):\(prompt.requestIdentity)"
         sessions[sessionID]?.lastActivity = Date()
         scheduleScreenApproval(sessionID)
+    }
+
+    private func invalidatePromotedFencedScreen(_ id: String) {
+        guard screens[id]?.prompt.serverVerifiedFence == true else { return }
+        if screens[id]?.attempted == true {
+            screens[id]?.isCurrent = false
+            screens[id]?.scheduledID = nil
+        } else {
+            screens.removeValue(forKey: id)
+        }
+    }
+
+    func clearFencedCodexVerification(_ id: String) {
+        fencedCodexVerificationTasks.removeValue(forKey: id)?.task.cancel()
+        verifiedFencedCodexApprovals.removeValue(forKey: id)?.lease.revoke()
+        fencedCodexCheckCooldown.removeValue(forKey: id)
+        loggedFencedCodexHold.removeValue(forKey: id)
+        invalidatePromotedFencedScreen(id)
+    }
+
+    private func fencedCodexThreadBinding(for session: AgentSession) -> FencedCodexThreadBinding {
+        let id = session.id
+        // While a group clear or welcome reset is awaiting confirmation of the new
+        // conversation ID, hold fenced verification rather than falling back to stale IDs.
+        if let start = groupConversationStarts[id], start.id == nil, start.since > .distantPast {
+            return .conflicted
+        }
+        let sources: [String?] = [
+            session.codexApprovalBinding?.threadID,
+            questionThreadBySession[id],
+            groupConversationStarts[id]?.id,
+            groupStatusIdentities[id]?.conversationID
+        ]
+        let validIDs = Set(sources.compactMap { raw -> String? in
+            guard let raw, UUID(uuidString: raw) != nil else { return nil }
+            return raw.lowercased()
+        })
+        if validIDs.count > 1 { return .conflicted }
+        if let only = validIDs.first { return .bound(only) }
+        return .unbound
+    }
+
+    private func validFencedCodexVerification(for sessionID: String, generation: String, dialogIdentity: String, now: Date = Date()) -> VerifiedFencedCodexApproval? {
+        guard let verified = verifiedFencedCodexApprovals[sessionID],
+              verified.generation == generation,
+              verified.dialogIdentity == dialogIdentity,
+              verified.lease.isValid(now: now),
+              now.timeIntervalSince(verified.verifiedAt) < Self.fencedCodexVerificationTTL,
+              let current = sessions[sessionID],
+              current.agent == .codex,
+              current.phase != .ended else {
+            return nil
+        }
+        switch fencedCodexThreadBinding(for: current) {
+        case .conflicted:
+            return nil
+        case .bound(let currentBound):
+            if let initialBound = verified.boundThreadID {
+                guard currentBound == initialBound, verified.rootThreadID == initialBound else { return nil }
+            } else {
+                guard currentBound == verified.rootThreadID else { return nil }
+            }
+        case .unbound:
+            if verified.boundThreadID != nil { return nil }
+        }
+        return verified
+    }
+
+    @discardableResult
+    private func scheduleFencedCodexVerification(session: AgentSession, generation: String, prompt: ApprovalPrompt) -> Bool {
+        let id = session.id, dialogIdentity = prompt.identity, requestIdentity = prompt.requestIdentity
+        guard let checker = codexQueue.corroborateFencedApproval else { return false }
+        if let pending = fencedCodexVerificationTasks[id],
+           pending.generation == generation, pending.dialogIdentity == dialogIdentity {
+            return true
+        }
+        // Cancel any in-flight lookup for a previous request BEFORE checking cooldown
+        // so switching A -> B (in cooldown) -> A cannot leave A's old lookup alive.
+        fencedCodexVerificationTasks.removeValue(forKey: id)?.task.cancel()
+        let initialBinding = fencedCodexThreadBinding(for: session)
+        guard initialBinding != .conflicted else { return false }
+        if let cooldown = fencedCodexCheckCooldown[id],
+           cooldown.generation == generation, cooldown.dialogIdentity == dialogIdentity,
+           cooldown.until > Date() {
+            return false
+        }
+        let token = UUID()
+        let epoch = automationRuntime.epoch(id)
+        let transport = questionTransport
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.fencedCodexVerificationTasks[id]?.token == token {
+                    self.fencedCodexVerificationTasks.removeValue(forKey: id)
+                }
+            }
+            var resolvedTarget: CodexReplyTarget?
+            var verification: FencedCodexVerification?
+            do {
+                let target: CodexReplyTarget
+                switch initialBinding {
+                case .bound(let knownThread):
+                    target = try await transport.prepareQueue(session, knownThread)
+                case .unbound:
+                    target = try await transport.prepareMessage(session)
+                case .conflicted:
+                    return
+                }
+                resolvedTarget = target
+                if target.queueAvailable {
+                    verification = try await checker(target, session.cwd, prompt)
+                }
+            } catch {
+                verification = nil
+            }
+            guard !Task.isCancelled,
+                  self.fencedCodexVerificationTasks[id]?.token == token,
+                  self.automationRuntime.epoch(id) == epoch,
+                  !self.remoteInputStopped, !self.snapshot.paused,
+                  let current = self.sessions[id], current.phase != .ended, current.automatic,
+                  current.pid == session.pid, current.started == session.started,
+                  current.tty == session.tty, current.cwd == session.cwd,
+                  current.channel == session.channel else { return }
+            let currentBinding = self.fencedCodexThreadBinding(for: current)
+            let recordedBoundThread: String?
+            switch (initialBinding, currentBinding) {
+            case (_, .conflicted), (.conflicted, _):
+                return
+            case (.bound(let initialThread), .bound(let currentThread)):
+                guard currentThread == initialThread,
+                      resolvedTarget.map({ $0.threadID.lowercased() == initialThread }) ?? true else { return }
+                recordedBoundThread = currentThread
+            case (.bound, .unbound):
+                return
+            case (.unbound, .bound(let currentThread)):
+                guard let resolvedTarget, currentThread == resolvedTarget.threadID.lowercased() else { return }
+                recordedBoundThread = currentThread
+            case (.unbound, .unbound):
+                recordedBoundThread = nil
+            }
+            guard let observed = self.remoteObservedScreens[id], observed.generation == generation,
+                  let rechecked = PromptDetector.detectServerVerifiedCodex(observed.raw),
+                  rechecked.identity == dialogIdentity, rechecked.requestIdentity == requestIdentity else { return }
+            if let verification, let resolvedTarget {
+                let verifiedAt = Date()
+                let lease = FencedCodexApprovalLease(expiresAt: verifiedAt.addingTimeInterval(Self.fencedCodexVerificationTTL))
+                self.verifiedFencedCodexApprovals.removeValue(forKey: id)?.lease.revoke()
+                self.verifiedFencedCodexApprovals[id] = VerifiedFencedCodexApproval(
+                    token: token,
+                    generation: generation,
+                    dialogIdentity: dialogIdentity,
+                    requestIdentity: requestIdentity,
+                    verifiedAt: verifiedAt,
+                    rootThreadID: resolvedTarget.threadID.lowercased(),
+                    boundThreadID: recordedBoundThread,
+                    verification: verification,
+                    lease: lease
+                )
+                self.fencedCodexCheckCooldown.removeValue(forKey: id)
+                self.loggedFencedCodexHold.removeValue(forKey: id)
+                self.receiveScreen(sessionID: id, raw: observed.raw, generation: generation, source: current.channel,
+                    at: verifiedAt, appearance: observed.appearance, cursor: observed.cursor, display: observed.display,
+                    precomputed: nil, screenContentsUnchanged: false)
+            } else {
+                self.fencedCodexCheckCooldown[id] = (generation, dialogIdentity, Date().addingTimeInterval(5))
+                let hold = PromptDetector.codexPermissionHold(DetectionLines(observed.raw))
+                let requestID = "screen:\(generation):\(hold.fingerprint)"
+                if current.phase == .approval, current.pendingInTerminal, current.pendingRequestID == requestID,
+                   self.loggedFencedCodexHold[id] != requestID {
+                    self.loggedFencedCodexHold[id] = requestID
+                    self.log(AuditEvent(sessionID: id, summary: "Codex 승인 화면 확인 필요", outcome: hold.reason, source: "터미널 화면"))
+                    self.publish()
+                }
+            }
+        }
+        fencedCodexVerificationTasks[id] = (token, generation, dialogIdentity, task)
+        return true
     }
 
     private func scheduleClaudeFeedbackDismissal(_ session: AgentSession, feedback: String, generation: String) {
@@ -6039,27 +6288,34 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     /// This path does not impersonate a user input or reopen a CLI. Every write
     /// rechecks the original foreground job and the exact current screen.
-    private func safetyWrite(_ original: AgentSession, noticeID: String, automationEpoch: UInt64, expected: String, input: RemoteTerminalInput) async throws -> TerminalDelivery {
+    private func safetyWrite(_ original: AgentSession, noticeID: String, automationEpoch: UInt64, expected: String, input: RemoteTerminalInput, fencedLease: FencedCodexApprovalLease? = nil) async throws -> TerminalDelivery {
+        guard fencedLease?.isValid() != false else { return .screenChanged }
         let reader = processReader, live = try await Task.detached { try reader() }.value
-        guard safetyInputAllowed(original, noticeID: noticeID, automationEpoch: automationEpoch),
+        guard fencedLease?.isValid() != false,
+              safetyInputAllowed(original, noticeID: noticeID, automationEpoch: automationEpoch),
               let process = live.first(where: { $0.pid == original.pid && $0.started == original.started && $0.agent == original.agent
                 && "/dev/" + $0.tty == original.tty && $0.isForeground }) else { return .agentMissing }
         if let host = ScreenHost(channel: original.channel), let adapter = screenAdapters[host] {
             let job = live.filter { $0.tty == process.tty && $0.processGroup == process.processGroup }.map(\.pid)
-            let target = ScreenTarget(tty: original.tty, handle: original.screenHandle, jobPIDs: job, sourcePID: original.pid,
+            var target = ScreenTarget(tty: original.tty, handle: original.screenHandle, jobPIDs: job, sourcePID: original.pid,
                 sourceStarted: original.started, sourceIdentity: original.terminal == .terminal ? terminalInputIdentity(original.pid) : nil)
+            target.fencedApprovalLease = fencedLease
             guard original.terminal != .terminal || target.sourceIdentity != nil else { return .missingTarget }
             let fresh = try await safetyRead(original)
-            guard fresh == expected, safetyInputAllowed(original, noticeID: noticeID, automationEpoch: automationEpoch) else { return .screenChanged }
+            guard fresh == expected, fencedLease?.isValid() != false,
+                  safetyInputAllowed(original, noticeID: noticeID, automationEpoch: automationEpoch) else { return .screenChanged }
             return try await Task.detached {
                 // Relay keys ordinarily tolerate output changes; safety actions don't.
+                guard fencedLease?.isValid() != false else { return TerminalDelivery.screenChanged }
                 guard try adapter.readForValidation([target]).screens.first(where: { $0.tty == target.tty })?.contents == expected else { return TerminalDelivery.screenChanged }
                 guard try reader().contains(where: { $0.pid == original.pid && $0.started == original.started && $0.agent == original.agent
                     && "/dev/" + $0.tty == original.tty && $0.isForeground }) else { return .agentMissing }
+                guard fencedLease?.isValid() != false else { return TerminalDelivery.screenChanged }
                 return try adapter.input(target, expected, original.agent, input)
             }.value
         }
-        guard let observed = remoteObservedScreens[original.id], observed.raw == expected,
+        guard fencedLease == nil,
+              let observed = remoteObservedScreens[original.id], observed.raw == expected,
               observed.generation == systemSafetyStates[original.id]?.generation,
               let peerID = original.bridgeID, let peer = peers[peerID], let terminalID = original.terminalID else { return .screenChanged }
         let actionID = UUID().uuidString
@@ -6099,13 +6355,28 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     try update(.uncertain, "시스템 변경은 승인하지 않았습니다. 거절 결과를 확인하지 못해 입력을 반복하지 않습니다."); return
                 case .detected,
                      .unavailable where state.cancelledAt == nil:
-                    guard let prompt = PromptDetector.detect(raw, agent: original.agent), prompt.requestIdentity == state.promptIdentity,
+                    var fencedLease: FencedCodexApprovalLease? = nil
+                    let prompt: ApprovalPrompt?
+                    if let direct = PromptDetector.detect(raw, agent: original.agent) {
+                        prompt = direct
+                    } else if original.agent == .codex,
+                              var fenced = PromptDetector.detectServerVerifiedCodex(raw),
+                              let gen = state.generation,
+                              let verified = validFencedCodexVerification(for: id, generation: gen, dialogIdentity: fenced.identity) {
+                        fenced.verifiedServerCommand = verified.verification.serverCommand
+                        fenced.verifiedServerCommandCWD = verified.verification.serverCommandCWD
+                        fencedLease = verified.lease
+                        prompt = fenced
+                    } else {
+                        prompt = nil
+                    }
+                    guard let prompt, prompt.requestIdentity == state.promptIdentity,
                           self.screenApprovalRisk(prompt, agent: original.agent, cwd: original.cwd)?.blocksAutomatically == true else {
                         try update(.uncertain, "원본 요청이 바뀌어 입력하지 않았습니다. 현재 대화에서 안전하게 진행해주세요."); return
                     }
                     try update(.cancelling, "이 시스템 변경 요청을 거절하고 있습니다…")
                     wrote = true
-                    let result = try await safetyWrite(original, noticeID: noticeID, automationEpoch: automationEpoch, expected: raw, input: RemoteTerminalInput(kind: .escape))
+                    let result = try await safetyWrite(original, noticeID: noticeID, automationEpoch: automationEpoch, expected: raw, input: RemoteTerminalInput(kind: .escape), fencedLease: fencedLease)
                     wrote = false
                     guard safetyInputAllowed(original, noticeID: noticeID, automationEpoch: automationEpoch) else { return }
                     guard result == .sent else {
@@ -7713,6 +7984,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try store.set("codexApprovalBinding:" + sessionID, binding.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "")
         codexApprovalTasks.removeValue(forKey: sessionID)?.cancel()
         codexApprovalEpochs.removeValue(forKey: sessionID)
+        clearFencedCodexVerification(sessionID)
         screens.removeValue(forKey: sessionID)
         sessions[sessionID]?.codexApprovalBinding = binding
         sessions[sessionID]?.codexActivity = nil
@@ -7936,6 +8208,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         if agent == .codex {
             let body = CodexScreenCommand.read(prompt.dialog)
+            if prompt.serverVerifiedFence {
+                if case .command = body {
+                    guard let serverCmd = prompt.verifiedServerCommand, !serverCmd.isEmpty else {
+                        return SystemCommandRisk(.screenIncomplete, target: "Codex 실행 승인창", unresolved: true)
+                    }
+                    let serverCWD = prompt.verifiedServerCommandCWD ?? cwd
+                    let rawRisk = SystemCommandRisk.detect(serverCmd, cwd: serverCWD, inspectOperands: true, verifiedCommand: serverCmd)
+                    let unwrappedRisk = CodexSubagentApprovals.unwrapShellCommand(serverCmd).flatMap {
+                        SystemCommandRisk.detect($0, cwd: serverCWD, inspectOperands: true, verifiedCommand: $0)
+                    }
+                    let screenRisk = body.risk(cwd: cwd)
+                    let risks = [rawRisk, unwrappedRisk, screenRisk].compactMap { $0 }
+                    return risks.first(where: \.blocksAutomatically) ?? risks.first
+                }
+            }
             switch body {
             case .incomplete, .command: return body.risk(cwd: cwd)
             case .other:
@@ -7958,13 +8245,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
         catch { snapshot.health.auditError = error.localizedDescription }
     }
 
-    private func rescheduleHeldScreenApproval(_ id: String, scheduledID: UUID) {
+    private func rescheduleHeldScreenApproval(_ id: String, scheduledID: UUID, delay suppliedDelay: TimeInterval? = nil) {
         guard screens[id]?.scheduledID == scheduledID else { return }
         screens[id]?.scheduledID = nil
-        guard !Task.isCancelled, let host = sessions[id]?.terminal, host == .terminal || host == .iterm else { return }
+        guard !Task.isCancelled, let session = sessions[id], session.channel.isScreen, session.phase != .ended else { return }
         // A pending dialog can stay completely still after both apps are hidden.
         // Re-enter the normal validation path even if no new frame arrives.
-        let delay = max(1, AutomationIPC.shared.readRetryDelay(host.title))
+        let hostDelay = ScreenHost(channel: session.channel).map { AutomationIPC.shared.readRetryDelay($0.title) } ?? 1
+        let delay = max(suppliedDelay ?? 1, hostDelay)
         screens[id]?.retryAfter = Date().addingTimeInterval(delay)
         scheduleScreenApproval(id)
     }
@@ -7977,6 +8265,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
               session.channel.isScreen, !snapshot.paused,
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
               groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
+        if state.prompt.serverVerifiedFence,
+           validFencedCodexVerification(for: id, generation: state.generation, dialogIdentity: state.prompt.identity) == nil {
+            clearFencedCodexVerification(id)
+            requestApprovalScreen(session)
+            return
+        }
         if let receipt = childApprovalReceipts[id] {
             if receipt.matches(state.prompt) || !state.prompt.hasRequestBoundary {
                 let detail = "이 승인 요청은 이미 입력을 시도했습니다. 원래 터미널에서 결과를 확인해주세요."
@@ -8023,12 +8317,50 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   current.scheduledID == scheduledID,
                   current.generation == state.generation,
                   current.prompt.requestIdentity == state.prompt.requestIdentity,
+                  (!current.prompt.serverVerifiedFence || self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity) != nil),
                   self.groupHookRisk[id] == nil, self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
                   live?.contains(where: { $0.pid == session.pid && $0.started == session.started && $0.agent == session.agent
                       && "/dev/" + $0.tty == session.tty && $0.isForeground }) == true else {
+                if !Task.isCancelled, self.automationRuntime.epoch(id) == epoch,
+                   !self.remoteInputStopped, !self.snapshot.paused, !self.hasOSPermissionWait(id),
+                   let currentSession = self.sessions[id], currentSession.phase != .ended,
+                   currentSession.automatic, currentSession.channel == session.channel,
+                   let current = self.screens[id], current.isCurrent, !current.attempted,
+                   current.scheduledID == scheduledID,
+                   current.generation == state.generation,
+                   current.prompt.requestIdentity == state.prompt.requestIdentity,
+                   self.groupHookRisk[id] == nil,
+                   self.screenApprovalRisk(current.prompt, agent: currentSession.agent, cwd: currentSession.cwd) == nil {
+                    if current.prompt.serverVerifiedFence,
+                       self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity) == nil {
+                        self.clearFencedCodexVerification(id)
+                        self.requestApprovalScreen(currentSession)
+                    } else if self.automationNeedsFreshScreen.contains(id) {
+                        self.requestApprovalScreen(currentSession)
+                    } else if self.automaticInputBusy(id) {
+                        self.requestApprovalScreen(currentSession)
+                    } else if self.revision != scheduledRevision || live == nil {
+                        let attempts = (self.screens[id]?.transientRetryCount ?? 0) + 1
+                        self.screens[id]?.transientRetryCount = attempts
+                        let backoff = min(16.0, 0.5 * pow(2.0, Double(min(attempts - 1, 5))))
+                        self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID, delay: backoff)
+                    }
+                }
                 return
             }
+            let activeFencedVerification: VerifiedFencedCodexApproval?
+            if current.prompt.serverVerifiedFence {
+                guard let verified = self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity) else {
+                    self.clearFencedCodexVerification(id)
+                    self.requestApprovalScreen(session)
+                    return
+                }
+                activeFencedVerification = verified
+            } else {
+                activeFencedVerification = nil
+            }
             self.screens[id]?.attempted = true; self.screens[id]?.scheduledID = nil; self.screens[id]?.dispatchID = scheduledID
+            self.screens[id]?.transientRetryCount = 0
             let host = ScreenHost(channel: session.channel)
             var event = AuditEvent(sessionID: id, summary: current.prompt.summary, outcome: "승인 시도 · 결과 미확인", source: "\(host?.title ?? "VS Code") 화면",
                 context: AuditContext(session: session), request: session.agent == .codex ? current.prompt.dialog : current.prompt.summary)
@@ -8045,10 +8377,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     (live ?? []).filter { $0.tty == agent.tty && $0.processGroup == agent.processGroup }.map(\.pid)
                 } ?? []
                 let raw = current.raw, kind = session.agent
-                let childDialog = kind == .codex && CodexChildApprovalNavigation.requiresNavigation(raw)
-                let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: job,
+                let childDialog = kind == .codex && CodexChildApprovalNavigation.requiresNavigation(raw, serverVerified: current.prompt.serverVerifiedFence)
+                var target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: job,
                     sourcePID: session.pid, sourceStarted: session.started,
                     sourceIdentity: childDialog && host == .terminal ? self.terminalInputIdentity(session.pid) : nil)
+                target.fencedApprovalLease = activeFencedVerification?.lease
                 do {
                     let delivery: TerminalDelivery
                     var navigatedChild: CodexChildApprovalNavigation.Outcome?
@@ -8056,11 +8389,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         if let receipt = CodexChildApprovalNavigation.Receipt(prompt: current.prompt) {
                             try self.setChildApprovalReceipt(receipt, for: id)
                         }
+                        let requiredFencedToken = activeFencedVerification?.token
+                        let requiredDialogIdentity = current.prompt.identity
+                        let requiredGeneration = current.generation
                         let navigation = try await CodexChildApprovalNavigation.approve(target: target, initial: raw,
                             parentThreadID: session.codexApprovalBinding?.threadID, adapter: adapter, host: host, valid: { [weak self] in
                                 guard let self else { return false }
                                 let records = try? await Task.detached { try reader(session.tty, session.pid) }.value
-                                return await self.codexChildNavigationValid(session, epoch: epoch, records: records)
+                                return await self.codexChildNavigationValid(session, epoch: epoch, records: records,
+                                    fencedToken: requiredFencedToken, fencedGeneration: requiredGeneration, fencedDialogIdentity: requiredDialogIdentity)
                             })
                         delivery = navigation.delivery; navigatedChild = navigation
                         if self.automationRuntime.epoch(id) == epoch { self.clearChildApprovalReceipt(id) }
@@ -8124,7 +8461,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
-    private func codexChildNavigationValid(_ original: AgentSession, epoch: UInt64, records: [ProcessRecord]?) async -> Bool {
+    private func codexChildNavigationValid(_ original: AgentSession, epoch: UInt64, records: [ProcessRecord]?,
+                                           fencedToken: UUID? = nil, fencedGeneration: String? = nil, fencedDialogIdentity: String? = nil) async -> Bool {
         let held = await userInputHasPriority(original.id, backgroundOnly: original.channel == .terminalScreen)
         guard !remoteInputStopped, !snapshot.paused, !held, !automationNeedsFreshScreen.contains(original.id),
               !hasOSPermissionWait(original.id), !codexAccountInputHeld(original.id),
@@ -8133,6 +8471,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
               current.pid == original.pid, current.started == original.started, current.tty == original.tty,
               current.channel == original.channel, current.screenHandle == original.screenHandle,
               current.cwd == original.cwd, current.codexApprovalBinding?.threadID == original.codexApprovalBinding?.threadID else { return false }
+        if let fencedToken {
+            guard let fencedGeneration, let fencedDialogIdentity,
+                  let verified = validFencedCodexVerification(for: original.id, generation: fencedGeneration, dialogIdentity: fencedDialogIdentity),
+                  verified.token == fencedToken else { return false }
+        }
         return records?.contains { $0.pid == original.pid && $0.started == original.started && $0.agent == .codex
             && "/dev/" + $0.tty == original.tty && $0.isForeground } == true
     }

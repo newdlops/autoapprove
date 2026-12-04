@@ -8,6 +8,7 @@ struct ScreenAnalysis: Sendable {
     let sourceByteCount: Int
     let agent: AgentKind
     let prompt: ApprovalPrompt?
+    let fencedCodexPrompt: ApprovalPrompt?
     let request: PendingScreenRequest?
     let permissionHold: (reason: String, fingerprint: String)?
     let claudeFeedback: String?
@@ -29,6 +30,8 @@ struct ScreenAnalysis: Sendable {
         self.activity = activity
         let stop = CodexCapacityStop.detect(raw, agent: agent, activity: activity, prepared: lines)
         capacityStop = stop
+        fencedCodexPrompt = (agent == .codex && prompt == nil && stop == nil && mayHaveInteractiveRows)
+            ? PromptDetector.detectServerVerifiedCodex(raw, prepared: lines) : nil
         if agent == .codex, activityTail.contains(where: { $0.contains("Goal") }),
            CodexResumeCheck.goalStalled(lines.trimmed), let composer = lines.trimmed.lastIndex(where: CodexResumeCheck.isComposer) {
             let paragraph = lines.trimmed[..<composer].reversed().drop(while: { $0.isEmpty }).prefix(while: { !$0.isEmpty }).reversed()

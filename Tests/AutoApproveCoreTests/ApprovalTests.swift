@@ -792,6 +792,9 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Web interaction: explicit single/multiple/free-text answers and bounds", tests.testWebQuestionAnswersAreExplicitAndBounded),
             ("Web interaction: MCP ownership, expiry and no default answer", tests.testWebQuestionOwnershipExpiryAndNoDefaultAnswer),
             ("Codex approval: fenced terminal requests explain manual review", tests.testCodexFenceHoldsPreserveReasonAndAudit),
+            ("Codex approval: server-verified fenced dialogs approve safely and keep risk guards", tests.testServerVerifiedFencedCodexApprovalAndRiskGuards),
+            ("Screen scheduler: transient guard failure and non-Terminal hosts reschedule approval", tests.testTransientGuardFailureAndNonTerminalHostRescheduleApproval),
+            ("Terminal typing guard: minimized and non-document front windows preserve background approval", tests.testTerminalTypingGuardHandlesNonDocumentAndMinimizedWindows),
             ("Automation IPC: background monitoring covers engine lifetime and wake",tests.testMonitoringActivityFollowsEngineLifetime),
             ("Native typing: cold input worker obtains fresh focus and modifier state",tests.testColdKeyboardSampleOnInputWorker),
             ("Automation IPC: verified connection recovers after a monitor timeout",tests.testMonitorRecoversVerifiedConnectionAfterTimeout),
@@ -1073,6 +1076,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
 #if DEBUG
         cases.insert(contentsOf: [
             ("Screen scheduler: cancellation releases only the owned reservation", tests.testCancelledScreenReservationReleasesOnlyItsToken),
+            ("Screen scheduler: system wake reschedules parked approvals", tests.testWakeReschedulesParkedScreenApproval),
             ("Automation IPC: focus read waits for a monitor and reuses the input slot", tests.testKeyboardTargetReadWaitsForMonitor),
             ("Optimization follow-up: 302 response preserves Location", tests.testRelayRedirectHeaders),
             ("Optimization follow-up: WAL replacement wakes an existing watcher", tests.testMailboxWALReplacement),

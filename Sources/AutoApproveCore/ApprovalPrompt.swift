@@ -30,6 +30,10 @@ public struct ApprovalPrompt: Equatable, Sendable {
     /// A known request boundary lets a consecutive dialog retire the preceding reservation.
     public var hasRequestBoundary: Bool = true
     var fileEditDestination: String? = nil
+    var serverVerifiedFence: Bool = false
+    var verifiedServerCommand: String? = nil
+    var verifiedServerCommandCWD: String? = nil
+    var verifiedServerItemKey: String? = nil
 }
 
 public enum PromptDetector {
@@ -46,12 +50,23 @@ public enum PromptDetector {
         detect(screen, agent: agent, prepared: DetectionLines(screen))
     }
 
-    static func detect(_ screen: String, agent: AgentKind, prepared: DetectionLines) -> ApprovalPrompt? {
+    /// Parses a Codex permission dialog when preceding scrollback or the request body
+    /// contains triple backticks. Callers must corroborate an active `waitingOnApproval`
+    /// state from the owning Codex server before treating the screen as actionable.
+    package static func detectServerVerifiedCodex(_ screen: String) -> ApprovalPrompt? {
+        detectServerVerifiedCodex(screen, prepared: DetectionLines(screen))
+    }
+
+    static func detectServerVerifiedCodex(_ screen: String, prepared: DetectionLines) -> ApprovalPrompt? {
+        detect(screen, agent: .codex, prepared: prepared, allowFencedCodex: true)
+    }
+
+    static func detect(_ screen: String, agent: AgentKind, prepared: DetectionLines, allowFencedCodex: Bool = false) -> ApprovalPrompt? {
         guard agent != .agy, agent != .shell else { return nil }
         // Ordinary frames inspect only a bounded tail. A complete current Codex
         // menu may need its heading above that tail when the request is long.
         let rawLines: [String], lines: [String]
-        if agent == .codex, let native = prepared.nativeCodexDialog() {
+        if agent == .codex, !allowFencedCodex, let native = prepared.nativeCodexDialog() {
             switch native {
             case .absent: return nil
             case .rows(let rows):
@@ -95,8 +110,14 @@ public enum PromptDetector {
         let permissionLabels=agent == .codex ? labels.map(YesNoConfirmation.codexTerminalLabel):labels
         guard YesNoConfirmation.singleApprovalIndex(permissionLabels) == 0 else { return nil }
         let summary = dialog.prefix(selectedYes).filter { !$0.isEmpty }.joined(separator: "\n")
-        guard !dialog.contains(where: { $0.contains("```") }), !summary.isEmpty,
-              lines[..<promptIndex].filter({ $0.hasPrefix("```") }).count % 2 == 0 else { return nil }
+        if allowFencedCodex && agent == .codex {
+            // Even with server corroboration, reject menus whose choices or footer contain code fences.
+            guard !summary.isEmpty,
+                  !dialog[selectedYes...].contains(where: { $0.contains("```") }) else { return nil }
+        } else {
+            guard !dialog.contains(where: { $0.contains("```") }), !summary.isEmpty,
+                  lines[..<promptIndex].filter({ $0.hasPrefix("```") }).count % 2 == 0 else { return nil }
+        }
         // Claude prints the command/edit before its confirmation heading. Keep that context in validation.
         let start = agent == .claude ? 0 : promptIndex
         let context = rawLines[start..<(promptIndex + selectedYes)].joined(separator: "\n")
@@ -113,7 +134,8 @@ public enum PromptDetector {
         return ApprovalPrompt(summary: String(context.suffix(4000)), answer: "1", fingerprint: fingerprint(screen),
             dialog: rawLines[start...].joined(separator: "\n"), requestIdentity: fingerprint(compactIdentity),
             hasRequestBoundary: requestStart != nil,
-            fileEditDestination: agent == .claude ? claudeEditDestination(lines, start: requestStart, heading: promptIndex, selected: promptIndex + selectedYes) : nil)
+            fileEditDestination: agent == .claude ? claudeEditDestination(lines, start: requestStart, heading: promptIndex, selected: promptIndex + selectedYes) : nil,
+            serverVerifiedFence: allowFencedCodex && agent == .codex)
     }
 
     public static func normalizedLines(_ screen: String) -> [String] {

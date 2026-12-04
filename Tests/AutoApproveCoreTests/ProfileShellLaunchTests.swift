@@ -44,9 +44,11 @@ extension ApprovalTests {
             const tab={tty:()=>tty,processes:()=>['login','zsh'],busy:()=>false,contents:()=>'$ '};
             const $={CGEventSourceSecondsSinceLastEventType:()=>0, CGEventSourceFlagsState:()=>0};
             let front=22,active=true,writes=0;
-            const windows={id:()=>front===31?[31,22]:[22,31],tabs:{tty:()=>windows.id().map(id=>[id===22?tty:'/dev/ttys931'])},
+            const win22={frontmost:()=>front===22,miniaturized:()=>false,tabs:()=>[tab],selectedTab:()=>({tty:()=>tty})};
+            const win31={frontmost:()=>front===31,miniaturized:()=>false,tabs:()=>[{tty:()=>'/dev/ttys931'}],selectedTab:()=>({tty:()=>'/dev/ttys931'})};
+            const windows=Object.assign(()=>front===31?[win31,win22]:[win22,win31],{id:()=>front===31?[31,22]:[22,31],tabs:{tty:()=>windows.id().map(id=>[id===22?tty:'/dev/ttys931'])},
               byId:id=>({id:()=>id,exists:()=>[22,31].includes(id),set index(value){if(value===1)front=id;},
-                         tabs:{whose:query=>()=>id===22&&query.tty===tty?[tab]:[]}})};
+                         tabs:{whose:query=>()=>id===22&&query.tty===tty?[tab]:[]}})});
             windows[0]={exists:()=>true,miniaturized:()=>false,selectedTab:()=>({tty:()=>front===22?tty:'/dev/ttys931'})};
             function Application(){return {windows,frontmost:()=>active,doScript:(line,options)=>{
               if(options.in!==tab || !deliver(line))throw Error('Fixture shell failed');
