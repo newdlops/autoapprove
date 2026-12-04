@@ -55,7 +55,15 @@ public struct CodexProgressTracker:Sendable {
 public enum CodexProgressScreen {
     private static let elapsedTime = try! NSRegularExpression(pattern: #"\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|m|mins?|h|hrs?)\b"#)
     private static let busyHint = try! NSRegularExpression(pattern: #"\([^\n]*(?:esc to interrupt|tab to queue)[^\n]*\)"#, options: .caseInsensitive)
-    private static let placeholder = try! NSRegularExpression(pattern: #"^(?:Ask Codex to do anything|Ask anything|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Implement \{feature\}|Use /skills to list available skills)$"#)
+
+    /// Keep the complete revision for keyboard delivery. Only the spinner and clock on the CLI's busy hint can move.
+    static func normalizedWorkingScreen(_ text: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            guard line.localizedCaseInsensitiveContains("esc to interrupt") || line.localizedCaseInsensitiveContains("tab to queue") else { return line }
+            let content = String(line.unicodeScalars.drop(while: { (0x2800...0x28ff).contains($0.value) || CharacterSet.whitespaces.contains($0) }))
+            return elapsedTime.replacingMatches(in: busyHint.replacingMatches(in: content, with: "(busy)"), with: "time")
+        }.joined(separator: "\n")
+    }
 
     /// The empty composer must be visible even while Working is displayed.
     public static func workingFingerprint(_ raw:String)->String? {
@@ -75,9 +83,9 @@ public enum CodexProgressScreen {
     }
     public static func emptyComposer(_ raw:String)->Bool {
         let rows=ActivityDetector.nonemptyTail(raw)
-        guard let line=rows.last(where:{$0.hasPrefix("›")||$0.hasPrefix("»")}) else {return false}
-        let text=String(line.dropFirst()).trimmingCharacters(in:.whitespaces)
-        return text.isEmpty || placeholder.matchesScreenText(text)
+        guard let index = rows.lastIndex(where: { $0.hasPrefix("›") || $0.hasPrefix("»") }) else { return false }
+        let prompt = ActivityDetector.codexComposer(rows, at: index)
+        return prompt.text.isEmpty || ActivityDetector.isPlaceholder(prompt.text, agent: .codex)
     }
     public static func ready(_ raw:String)->Bool {
         ActivityDetector.detect(raw,agent:.codex).phase == .idle && emptyComposer(raw) && !RemoteMessageReadiness.hasMenu(raw,agent:.codex)

@@ -4,6 +4,7 @@ import AppKit
 import CoreGraphics
 
 public enum TerminalKeyboard {
+    @TaskLocal static var dispatchEpoch: UInt64?
     public struct PasteboardLease: Sendable {
         public var isCurrent: @Sendable () -> Bool
         public var restore: @Sendable () -> Void
@@ -18,7 +19,7 @@ public enum TerminalKeyboard {
     }
 
     public struct Environment: Sendable {
-        fileprivate var usesHostIPC = false
+        package var nativePreparation: (@Sendable (ScreenTarget, TerminalWindowMetadata, AgentKind, String?, Bool) throws -> TerminalDelivery)?
         public var trusted: @Sendable () -> Bool
         public var postingAllowed: @Sendable () -> Bool
         public var run: @Sendable (String) throws -> String
@@ -55,7 +56,7 @@ public enum TerminalKeyboard {
                     try AutomationScript.run(script, app: "Terminal", denied: .permissionDenied, timeout: 3, readOnly: true)
                 } },
                 metadata: { tty in try RemoteTerminalPerformance.shared.measure(.inputWindowCheck) {
-                    try TerminalAppleEvents.profileWindowMetadata(tty:tty)
+                    try TerminalAppleEvents.profileWindowMetadata(tty:tty,admissionWait:1.5)
                 } },
                 ownerBundle: { TerminalProcessLookup.ownerBundle(pid:$0) }, focused: { window in
                     RemoteTerminalPerformance.shared.measure(.inputFocusCheck) { TerminalKeyboard.isFocused(window) }
@@ -63,12 +64,19 @@ public enum TerminalKeyboard {
                 processes: { try RemoteTerminalPerformance.shared.measure(.inputProcessCheck) { try ProcessDiscovery.read() } }, postPair: { pid, down, up in
                     RemoteTerminalPerformance.shared.measure(.inputEventPost) { down.postToPid(pid); up.postToPid(pid) }
                 }, preparePasteboard: { try TerminalKeyboard.preparePasteboard($0) }, pasteReady: { target, text, before in
-                    let latest = try TerminalAdapter.screens(ttys:[target.tty],includeCursor:false,includeTitles:false,purpose:.validation)
+                    let latest = try AutomationIPC.shared.run(host: "Terminal", readOnly: true, budget: 2, admissionWait: 0.25) {
+                        try TerminalAdapter.screens(ttys: [target.tty], includeCursor: false, includeTitles: false, purpose: .validation)
+                    }
                     guard let screen = latest.screens.first(where:{$0.tty == target.tty})?.contents,screen != before else { return false }
                     func compact(_ value:String)->String {String(value.precomposedStringWithCanonicalMapping.filter{!$0.isWhitespace})}
                     return compact(screen).contains(compact(text))
                 }, frontmost: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Terminal" })
-            environment.usesHostIPC = true
+            environment.nativePreparation = { target, window, agent, expected, working in
+                try RemoteTerminalPerformance.shared.measure(.inputPreparation) {
+                    try TerminalAppleEvents.prepareKeyboardInput(tty: target.tty, window: window, agent: agent,
+                                                                  expected: expected, goalWorkingComparison: working)
+                }
+            }
             return environment
         }
         public static func live(sourcePID: Int32) throws -> Self {
@@ -86,7 +94,7 @@ public enum TerminalKeyboard {
             }
             value.metadata = { tty in
                 try RemoteTerminalPerformance.shared.measure(.inputWindowCheck) {
-                    try TerminalAppleEvents.profileWindowMetadata(tty:tty,owner:owner)
+                    try TerminalAppleEvents.profileWindowMetadata(tty:tty,owner:owner,admissionWait:1.5)
                 }
             }
             return value
@@ -161,18 +169,12 @@ public enum TerminalKeyboard {
                                environment: Environment = .live, timeout: TimeInterval = 8, goalWorkingComparison: Bool = false) throws -> TerminalDelivery {
         try input.validate()
         guard agent != .shell, timeout.isFinite, timeout > 0 else { throw RemoteHTTPError(400, "이 직접 입력 방식은 지원하지 않습니다.") }
-        let write = {
-            try deliverSequence(target:target, expected:expected, agent:agent, input:input, environment:environment,
-                                timeout:timeout, goalWorkingComparison:goalWorkingComparison)
+        if goalWorkingComparison {
+            guard agent == .codex, input.kind == .escape, !input.isRelay, CodexGoalScreen.workingReady(expected) else {
+                return .screenChanged
+            }
         }
-        if environment.usesHostIPC {
-            return try AutomationIPC.shared.runInput(host:"Terminal",budget:min(timeout,8)+2,admissionWait:2,body:write)
-        }
-        return try write()
-    }
-
-    private static func deliverSequence(target: ScreenTarget, expected: String, agent: AgentKind, input: RemoteTerminalInput,
-                                        environment: Environment, timeout: TimeInterval, goalWorkingComparison: Bool) throws -> TerminalDelivery {
+        let hostEpoch = environment.nativePreparation == nil ? nil : (dispatchEpoch ?? AutomationIPC.shared.inputEpoch("Terminal"))
         let deadline = environment.clock() + min(timeout, 8)
         guard deliveryLock.lock(before: Date().addingTimeInterval(min(timeout, 8))) else {
             throw RemoteHTTPError(409, "다른 Terminal 입력이 끝나지 않아 입력하지 않았습니다. 화면을 확인해주세요.")
@@ -184,6 +186,9 @@ public enum TerminalKeyboard {
         defer { if attemptedPairs == 0 || pasteVerified { pasteboard?.restore() } }
         func checkPermissionAndTime() throws {
             if environment.cancelled() { throw CancellationError() }
+            if let hostEpoch, AutomationIPC.shared.inputEpoch("Terminal") != hostEpoch {
+                throw AutomationIPC.InputNotStarted(.invalidated)
+            }
             guard environment.clock() < deadline else { throw RemoteHTTPError(409, "입력 준비 시간이 지나 입력하지 않았습니다. 원래 터미널을 확인해주세요.") }
             guard environment.trusted(), environment.postingAllowed() else {
                 throw RemoteHTTPError(409, "Mac의 손쉬운 사용에서 실행 중인 AutoApprove의 직접 입력 권한을 허용해주세요.")
@@ -198,6 +203,11 @@ public enum TerminalKeyboard {
                   window.ownerBundleID == "com.apple.Terminal", window.selected, !window.minimized,
                   environment.focused(window) else { return .missingTarget }
             if input.isRelay && ![.message, .choice].contains(input.kind) {
+                RemoteTerminalPerformance.shared.increment(.nativeInputPreparations)
+            } else if let nativePreparation = environment.nativePreparation {
+                let ready = try nativePreparation(target, window, agent, input.isRelay ? nil : expected, goalWorkingComparison)
+                guard ready == .sent else { return ready }
+                guard environment.frontmost(), environment.focused(window) else { return .missingTarget }
                 RemoteTerminalPerformance.shared.increment(.nativeInputPreparations)
             } else {
                 let script = try RemoteTerminalAdapter.script(host: .terminal, target: target, expected: expected,
@@ -277,6 +287,7 @@ public enum TerminalKeyboard {
             if attemptedPairs > 0 {
                 throw RemoteHTTPError(409, "일부 키가 원래 터미널에 전달되었을 수 있습니다. 전달 결과를 확인하지 못했으므로 다시 보내지 말고 Mac 화면을 확인해주세요.")
             }
+            if let failure = error as? AutomationIPC.Failure { throw AutomationIPC.InputNotStarted(failure) }
             throw error
         }
     }

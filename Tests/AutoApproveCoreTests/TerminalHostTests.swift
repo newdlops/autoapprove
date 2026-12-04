@@ -19,6 +19,50 @@ private func host(_ environment: [String: String], ancestry: String = """
 }
 
 extension ApprovalTests {
+    func testNativeWindowMetadataFollowsStableLayout() throws {
+        typealias AE = NSAppleEventDescriptor
+        func list(_ items: [AE]) -> AE {
+            let result = AE.list()
+            for (index, item) in items.enumerated() { result.insert(item, at: index + 1) }
+            return result
+        }
+        let ids = list([.init(int32: 12), .null(), .init(int32: 25)])
+        let ttys = list([list([.init(string: "/dev/a"), .init(string: "/dev/b")]), list([.init(string: "/dev/c")])])
+        let changed = list([list([.init(string: "/dev/b"), .init(string: "/dev/a")]), list([.init(string: "/dev/c")])])
+        let titles = list([list([.init(string: "A"), .init(string: "B")]), list([.init(string: "C")])])
+        let names = list([.init(string: "First"), .null(), .init(string: "Second")])
+        func reader(_ replies: [AE]) -> TerminalAppleEventReader {
+            var index = 0
+            return TerminalAppleEventReader { _, remaining in
+                guard index < replies.count, remaining > 0 else { throw AppError.message("Unexpected metadata request") }
+                defer { index += 1 }
+                return replies[index]
+            }
+        }
+        let rows = try reader([ids, ttys, titles, names, ids, ttys]).positionRows()
+        try expectEqual(rows.map(\.tty), ["/dev/a", "/dev/b", "/dev/c"])
+        try expectEqual(rows.map(\.windowID), [12, 12, 25])
+        try expectEqual(rows.map(\.tabOrder), [0, 1, 0])
+        try expectEqual(rows.map(\.tabLabel), ["A", "B", "C"])
+        try expectThrows(try reader([ids, ttys, titles, names, ids, changed]).positionRows())
+
+        let duplicate = list([list([.init(string: "/dev/a"), .init(string: "/dev/b")]), list([.init(string: "/dev/a")])])
+        try expectEqual(try reader([ids, duplicate, titles, names, ids, duplicate]).positionRows().map(\.tty),
+                        ["/dev/a", "/dev/b", "/dev/a"])
+        try expectNil(try reader([list([]), ids, duplicate, ids, duplicate]).windowSelection(tty: "/dev/a"))
+        let visible = try reader([list([.init(int32: 25)])]).windowSelection(tty: "/dev/c")
+        try expectEqual(visible?.id, 25)
+        try expectEqual(visible?.selected, true)
+        try expectEqual(visible?.minimized, false)
+        for (activeTab, minimized) in [("/dev/b", false), ("/dev/a", true)] {
+            let hidden = try reader([list([]), ids, ttys, ids, ttys, .init(boolean: minimized),
+                                     .init(string: activeTab), list([.init(string: "/dev/a")])]).windowSelection(tty: "/dev/a")
+            try expectEqual(hidden?.id, 12)
+            try expectEqual(hidden?.selected, activeTab == "/dev/a")
+            try expectEqual(hidden?.minimized, minimized)
+        }
+    }
+
     func testLaunchEnvironmentKeepsOnlyTerminalIdentity() throws {
         let bytes = procargs(argv: ["codex", "TERM_PROGRAM=argument"], environment: [
             "HOME=/Users/fixture", "TERM_PROGRAM=iTerm.app", "ORCA_AGENT_HOOK_TOKEN=secret", "ORCA_TERMINAL_HANDLE=term_1", "ITERM_SESSION_ID=w0t0p0:ABC"

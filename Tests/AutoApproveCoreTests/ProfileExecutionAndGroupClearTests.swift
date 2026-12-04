@@ -23,6 +23,9 @@ private final class GroupClearFixture: @unchecked Sendable {
     private var statusReads = [0, 0, 0]
     private var labels: [String: String] = [:]
     private var labelWrites = 0
+    private var labelBusy: AutomationIPC.Failure?
+    func deferLabels(_ reason: AutomationIPC.Failure?) { lock.withLock { labelBusy = reason } }
+    func label(on tty: String) -> String? { lock.withLock { labels[tty] } }
     private var activeTTY: String?
     private var keyboardOnMain=false
     private var lost = false
@@ -40,8 +43,13 @@ private final class GroupClearFixture: @unchecked Sendable {
     func id(_ index: Int) -> String { lock.lock(); defer { lock.unlock() }; return ids[index] }
     func counts() -> [Int] { lock.lock(); defer { lock.unlock() }; return clears }
     func queries() -> Int { lock.lock(); defer { lock.unlock() }; return statusReads.reduce(0,+) }
-    func setLabel(_ target: ScreenTarget, _ label: TerminalTabLabel) -> String {
-        lock.lock(); defer { lock.unlock() }; labels[target.tty] = label.rendered; labelWrites += 1; return label.rendered
+    func setLabel(_ target: ScreenTarget, _ label: TerminalTabLabel) throws -> String {
+        try lock.withLock {
+            if let labelBusy { throw labelBusy }
+            labels[target.tty] = label.rendered
+            labelWrites += 1
+            return label.rendered
+        }
     }
     func labelCount() -> Int { lock.lock(); defer { lock.unlock() }; return labelWrites }
     func setActiveTTY(_ tty:String?) {lock.lock();defer {lock.unlock()};activeTTY=tty}
@@ -242,6 +250,22 @@ extension ApprovalTests {
             }
             try expectEqual(try reader.keyboardTargetTTY(),values.count == 1 ? values[0]:nil)
             try expectEqual(reads,values.count == 1 ? 2:1)
+        }
+        for (values, delivery): ([String], TerminalDelivery) in [
+            (["/dev/one", "codex", "same", "/dev/one"], .sent),
+            (["/dev/two"], .missingTarget),
+            (["/dev/one", "zsh"], .agentMissing),
+            (["/dev/one", "codex", "different"], .screenChanged),
+            (["/dev/one", "codex", "same", "/dev/two"], .missingTarget)
+        ] {
+            var replies = values[...]
+            let reader = TerminalAppleEventReader(timeout: 2) { _, _ in
+                guard let value = replies.popFirst() else { throw AppError.message("Unexpected keyboard preparation read") }
+                return .init(string: value)
+            }
+            try expectEqual(try reader.keyboardPreparation(tty: "/dev/one", windowID: 42, agent: .codex,
+                                                           expected: "same", goalWorkingComparison: false), delivery)
+            try expect(replies.isEmpty)
         }
         var reads=0
         let changing=TerminalAppleEventReader(timeout:0.4) {_,_ in
@@ -822,7 +846,7 @@ extension ApprovalTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         var sessions = fixture.records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid, started: $0.started, tty: "/dev/" + $0.tty, cwd: "/project", terminal: .iterm) }
         sessions[1].terminalTitle="🔴 원래 이름"
-        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) }) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) }, setTabLabel: { fixture.setLabel($0,$1) })
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) }) }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) }, setTabLabel: { try fixture.setLabel($0,$1) })
         let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { records in records.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(1), status: "working") } }, processReader: { fixture.records }, screenAdapters: [.iterm: adapter], codexGroupReader: { record in
             guard record.agent == .codex, let index = fixture.records.firstIndex(where: { $0.key == record.key }) else { return nil }
             return .init(threadID: fixture.id(index), database: "/fixture/home/thread_history_1.sqlite")
@@ -876,6 +900,83 @@ extension ApprovalTests {
         do { _ = try await call("set_group_member_title", ["title":"revoked"], caller: 1, member: 0); throw AppError.message("Removed leader retained role") }
         catch let error as RemoteHTTPError { try expectEqual(error.status, 403) }
 
+        let originalCount = fixture.labelCount()
+        for (reason, title) in [(AutomationIPC.Failure.busy, "first"), (.open, "second"), (.timeout, "last")] {
+            fixture.deferLabels(reason)
+            let result = try await call("set_group_member_title", ["title": title, "role": "보류 중"])
+            try expectEqual(result["title"] as? String, title)
+            try expectEqual(result["groupApplied"] as? Bool, true)
+            try expectEqual(result["nativeApplied"] as? Bool, false)
+            try expectEqual(result["nativePending"] as? Bool, true)
+            try expectEqual(try SessionGroupStore(directory: directory).load()[0].members[1].nickname, title)
+        }
+        try expectEqual(fixture.labelCount(), originalCount)
+        fixture.deferLabels(nil)
+        let until = Date().addingTimeInterval(5)
+        while fixture.label(on: sessions[1].tty) != "last", Date() < until {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try expectEqual(fixture.label(on: sessions[1].tty), "last")
+        try expectEqual(fixture.labelCount(), originalCount + 1)
+
+        fixture.deferLabels(.busy)
+        _ = try await call("set_group_member_title", ["title": "stale"])
+        engine.updateDiscovery([sessions[0]], records: [fixture.records[0]])
+        fixture.deferLabels(nil)
+        try await Task.sleep(for: .milliseconds(1200))
+        try expectEqual(fixture.labelCount(), originalCount + 1, "Do not write a queued title after the target exits")
+        try expectEqual(fixture.counts(), [0,0,0])
+    }
+
+    func testNativeTitleDescriptorsPreserveIdentity() throws {
+        let tty = "/dev/owned", title = "🔵 개발 탭"
+        func code(_ text: String) -> UInt32 { text.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
+        func field(_ subject: NSAppleEventDescriptor?, _ key: String) -> NSAppleEventDescriptor? {
+            subject?.coerce(toDescriptorType: code("reco"))?.forKeyword(code(key))
+        }
+        func property(_ subject: NSAppleEventDescriptor) throws -> UInt32 {
+            let tab = field(subject, "from"), compare = field(tab, "seld")
+            try expectEqual(field(tab, "want")?.typeCodeValue, code("ttab"))
+            try expectEqual(field(tab, "form")?.enumCodeValue, code("test"))
+            try expectEqual(field(compare, "relo")?.enumCodeValue, code("=   "))
+            try expectEqual(field(field(compare, "obj1"), "seld")?.typeCodeValue, code("ttty"))
+            try expectEqual(field(compare, "obj2")?.stringValue, tty)
+            try expectEqual(field(field(tab, "from"), "want")?.typeCodeValue, code("cwin"))
+            return field(subject, "seld")?.typeCodeValue ?? 0
+        }
+        var reads = [UInt32](), writes = [UInt32]()
+        for rows in [[tty], [tty, tty], ["/dev/neighbor"]] {
+            reads.removeAll(); writes.removeAll()
+            let reader = TerminalAppleEventReader { subject, _ in
+                let name = try property(subject)
+                reads.append(name)
+                if name == code("titl") { return .init(string: title) }
+                if name == code("tdct") {
+                    let list = NSAppleEventDescriptor.list()
+                    list.insert(.init(boolean: true), at: 1)
+                    return list
+                }
+                let list = NSAppleEventDescriptor.list()
+                for (index, text) in rows.enumerated() { list.insert(.init(string: text), at: index + 1) }
+                return list
+            }
+            func apply() throws -> String {
+                try reader.applyTitle(title, tty: tty) { subject, value, _ in
+                    let name = try property(subject)
+                    writes.append(name)
+                    if name == code("titl") { try expectEqual(value.stringValue, title) }
+                    else { try expectEqual(name, code("tdct")); try expect(value.booleanValue) }
+                }
+            }
+            if rows == [tty] {
+                try expectEqual(try apply(), title)
+                try expectEqual(reads, ["ttty","tdct","titl","ttty"].map(code))
+                try expectEqual(writes, ["titl","tdct"].map(code))
+            } else {
+                try expectThrows(try apply())
+                try expect(writes.isEmpty)
+            }
+        }
     }
 
     func testNativeTabLabelScriptsDoNotWriteInputOrChangeAppearance() throws {

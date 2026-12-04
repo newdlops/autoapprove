@@ -118,8 +118,14 @@ package final class AutomationIPC: @unchecked Sendable {
         samples.append(duration)
     }
     private let cooldown: TimeInterval
-    private var permissions: [String:(key:String,status:OSStatus,until:TimeInterval)] = [:]
-    private var probes: [String:(key:String,flight:ResultFlight<OSStatus>)] = [:]
+    private struct PermissionKey: Hashable {
+        let host: String
+        let target: String
+    }
+    private let permissionQueue = DispatchQueue(label: "AutoApprove.automation-permission", qos: .userInitiated)
+    private let permissionChanges = RemoteTerminalChangeSignal()
+    private var permissions: [PermissionKey: (status: OSStatus, until: TimeInterval)] = [:]
+    private var probes: [PermissionKey: ResultFlight<OSStatus>] = [:]
     private let healthProbe: (@Sendable (String) throws -> Void)?
     package init(cooldown: TimeInterval = 15, healthProbe: (@Sendable (String) throws -> Void)? = nil) {
         self.cooldown = cooldown
@@ -135,7 +141,6 @@ package final class AutomationIPC: @unchecked Sendable {
         flight.failed = reason
         changes.notify()
         if reason == .timeout { deferRecovery(host, readOnly:flight.readOnly) }
-        permissions.removeValue(forKey:host)
         if reason == .timeout { metrics.timeouts += 1; record(\.timeouts, host:host, purpose:flight.purpose) } else { metrics.cancelled += 1 }
     }
     private func reserve<T>(_ host:String, readOnly:Bool, budget:TimeInterval, ticket:UUID? = nil, purpose requested:Purpose? = nil, requestedAt:TimeInterval? = nil, body:@escaping () throws -> T) throws -> ResultFlight<T> {
@@ -165,6 +170,10 @@ package final class AutomationIPC: @unchecked Sendable {
                 }
             }
             lock.withLock {
+                if case .failure(let error) = result,
+                   error is TerminalAdapterError || [-1743, -1744].contains((error as NSError).code) {
+                    invalidatePermissionsLocked(host)
+                }
                 if now >= flight.deadline { expire(host,flight,.timeout) }
                 if let failure = flight.failed {
                     flight.result = .failure(failure); metrics.late += 1
@@ -177,7 +186,7 @@ package final class AutomationIPC: @unchecked Sendable {
                 else {
                     flight.result = result
                     switch result {
-                    case .success: if probes[host]?.flight.id != flight.id { reopen.removeValue(forKey:host) }
+                    case .success: reopen.removeValue(forKey:host)
                     case .failure(let error):
                         let timedOut = flight.readOnly ? TerminalAppleEvents.isTransientReadFailure(error) : (error as NSError).code == -1712
                         if timedOut {
@@ -187,17 +196,12 @@ package final class AutomationIPC: @unchecked Sendable {
                         if timedOut || reopen[host] != nil {
                             deferRecovery(host, readOnly: flight.readOnly)
                         }
-                        permissions.removeValue(forKey:host)
                     }
                 }
                 let elapsed = (now - (requestedAt ?? flight.start)) * 1000
                 Self.append(elapsed, to: &durations)
                 Self.append(elapsed, to: &durationsByHost[host, default: [:]][purpose.rawValue, default: []])
                 active.removeValue(forKey:host)
-                if let probe = probes[host], probe.flight.id == flight.id {
-                    if case .success(let status) = probe.flight.result { permissions[host] = (probe.key,status,now+0.5) }
-                    probes.removeValue(forKey:host)
-                }
                 flight.finished.leave()
                 changes.notify()
             }
@@ -380,7 +384,7 @@ package final class AutomationIPC: @unchecked Sendable {
         }
     }
 
-    fileprivate func observeChanges() -> RemoteTerminalObservation { changes.observe(initiallyPending: false) }
+    fileprivate func observePermissions() -> RemoteTerminalObservation { permissionChanges.observe(initiallyPending: false) }
 
     package func cooldownRemaining(_ host: String) -> TimeInterval {
         lock.withLock { max(0, (reopen[host]?.retryAt ?? 0) - now) }
@@ -397,50 +401,79 @@ package final class AutomationIPC: @unchecked Sendable {
     }
     package func permission(host:String,key:String,cacheOnly:Bool,query:@escaping () -> OSStatus) throws -> OSStatus? {
         try Task.checkCancellation()
+        let target = PermissionKey(host: host, target: key)
         lock.lock()
-        if let value = permissions[host], value.key == key, now < value.until, now >= (reopen[host]?.retryAt ?? 0) {
-            metrics.permissionHits += 1; lock.unlock(); return value.status
-        }
-        if let parent = Thread.current.threadDictionary[threadKey] as? Flight, active[host] === parent {
+        if let cached = permissions[target], now < cached.until {
+            metrics.permissionHits += 1
             lock.unlock()
-            let status = try run(host:host,readOnly:true,budget:2,body:query)
-            lock.withLock {
-                if parent.failed == nil && now < parent.deadline { permissions[host] = (key,status,now+0.5) }
-                metrics.permissions += 1
-            }
-            return status
-        }
-        if let existing = probes[host], existing.key == key {
-            if now >= existing.flight.deadline { expire(host,existing.flight,.timeout) }
-            metrics.permissionJoined += 1
-            let failure = existing.flight.failed
-            lock.unlock()
-            if let failure { throw failure }
-            return nil
+            return cached.status
         }
         let flight: ResultFlight<OSStatus>
-        do {
-            flight = try reserve(host,readOnly:true,budget:2,body:query)
-            probes[host] = (key,flight)
+        if let existing = probes[target] {
+            guard now < existing.deadline else {
+                lock.unlock()
+                throw Failure.timeout
+            }
+            metrics.permissionJoined += 1
+            flight = existing
+        } else {
+            flight = ResultFlight(budget: 2)
+            probes[target] = flight
             metrics.permissions += 1
-        } catch {
-            reject(host,purpose:.validation)
-            lock.unlock()
-            throw error
+            permissionQueue.async { [self] in
+                // A TCC call itself cannot be cancelled. A revoked or expired
+                // queued probe must never run or publish an old grant.
+                let canStart = lock.withLock { probes[target] === flight && now < flight.deadline }
+                let status = canStart ? query() : nil
+                lock.withLock {
+                    guard probes[target] === flight else { return }
+                    probes.removeValue(forKey: target)
+                    if let status, now < flight.deadline {
+                        permissions = permissions.filter { $0.value.until > now }
+                        permissions[target] = (status, now + 5)
+                        flight.result = .success(status)
+                    } else {
+                        flight.result = .failure(Failure.timeout)
+                    }
+                    flight.finished.leave()
+                    permissionChanges.notify()
+                }
+            }
         }
         lock.unlock()
         if cacheOnly { return nil }
-        return try wait(flight,host:host)
+        guard flight.finished.wait(timeout: .now() + max(0, flight.deadline - now)) == .success else { throw Failure.timeout }
+        try Task.checkCancellation()
+        return try lock.withLock {
+            let status = try flight.result?.get()
+            guard let current = permissions[target], current.until > now, current.status == status else { throw Failure.invalidated }
+            return current.status
+        }
     }
+
+    private func invalidatePermissionsLocked(_ host: String) {
+        permissions = permissions.filter { $0.key.host != host }
+        for (key, flight) in probes where key.host == host {
+            probes.removeValue(forKey: key)
+            flight.result = .failure(Failure.invalidated)
+            flight.finished.leave()
+        }
+        permissionChanges.notify()
+    }
+
+    private var inputEpochs: [String: UInt64] = [:]
+    func inputEpoch(_ host: String) -> UInt64 { lock.withLock { inputEpochs[host, default: 0] } }
+
     package func invalidate(_ host:String) {
         lock.withLock {
-            permissions.removeValue(forKey:host)
+            inputEpochs[host, default: 0] &+= 1
+            invalidatePermissionsLocked(host)
             waiters.removeValue(forKey:host)
             changes.notify()
             if let flight = active[host] { expire(host,flight,.invalidated) }
         }
     }
-    func revokePermission(_ host:String) { lock.withLock { _ = permissions.removeValue(forKey:host) } }
+    func revokePermission(_ host:String) { lock.withLock { invalidatePermissionsLocked(host) } }
     package func snapshot() -> Metrics {
         lock.withLock {
             for (host,flight) in active where now >= flight.deadline { expire(host,flight,.timeout) }
@@ -496,16 +529,14 @@ enum HostAutomationPermission {
     }
     static func check(gate: AutomationIPC, probe: () throws -> OSStatus?) async throws -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
-        let observation = gate.observeChanges()
+        let observation = gate.observePermissions()
         repeat {
             try Task.checkCancellation()
-            do {
-                if let status = try probe() {
-                    if status == noErr { return true }
-                    if [errAEEventNotPermitted,errAEEventWouldRequireUserConsent].contains(Int(status)) { return false }
-                    throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))
-                }
-            } catch AutomationIPC.Failure.busy {}
+            if let status = try probe() {
+                if status == noErr { return true }
+                if [errAEEventNotPermitted,errAEEventWouldRequireUserConsent].contains(Int(status)) { return false }
+                throw NSError(domain:NSOSStatusErrorDomain,code:Int(status))
+            }
             await observation.waitForChange(timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
         } while ProcessInfo.processInfo.systemUptime < deadline
         throw AutomationIPC.Failure.timeout

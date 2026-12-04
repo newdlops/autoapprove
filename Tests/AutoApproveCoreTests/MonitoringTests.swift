@@ -27,6 +27,77 @@ extension ApprovalTests {
         try expectFalse(ActivityDetector.detect(codexMonitoringScreen, agent: .shell).monitoring)
     }
 
+    func testSoftWrappedTerminalComposers() throws {
+        func wrap(_ text: String, width: Int) -> String {
+            text.components(separatedBy: "\n").flatMap { line -> [String] in
+                var rows: [String] = [], remaining = line[...]
+                while remaining.count > width {
+                    rows.append(String(remaining.prefix(width)))
+                    remaining = remaining.dropFirst(width)
+                }
+                return rows + [String(remaining)]
+            }.joined(separator: "\n")
+        }
+
+        let wrapped = """
+        › Ask Codex to do anything
+        GPT-6.2-Astra high · ~/project · main · Ready · Context 54% left · Main
+        [default]
+        ← for agents · ? for shortcuts                               ⚠ 6 warnings · f2 to view
+        """
+        for continuation in ["[default]", "Main · [개발]", "weekly 81% left\n1.41B in · 2.34M out"] {
+            let screen = wrapped.replacingOccurrences(of: "[default]", with: continuation)
+            try expectEqual(ActivityDetector.detect(screen, agent: .codex).phase, .idle)
+            try expect(CodexGoalScreen.ready(screen))
+        }
+        try expectFalse(ApprovalEngine.composerHoldReason(wrapped, agent: .codex, inputReason: nil).contains("작성 중"))
+        for text in ["x", "hello", "onetouch"] {
+            let draft = wrapped.replacingOccurrences(of: "Ask Codex to do anything", with: text)
+            try expectEqual(ActivityDetector.detect(draft, agent: .codex).phase, .input)
+            try expect(ApprovalEngine.composerHoldReason(draft, agent: .codex, inputReason: nil).contains("작성 중"))
+        }
+        for unready in [wrapped.replacingOccurrences(of: "[default]", with: "arbitrary text"),
+                        wrapped.replacingOccurrences(of: "Ask Codex to do anything", with: "1. option"), wrapped + "\n```"] {
+            try expectFalse(CodexGoalScreen.ready(unready))
+        }
+
+        let codex = """
+        › Ask Codex to do anything
+
+          GPT-6.2-Astra high · ~/Desktop/project/autoapprove · autoapprove · Ready · Context 54% left · Context 46% used · weekly 81% left · 1.41B in · 2.34M out · Main [default]
+          ← for agents · ? for shortcuts                                                              ⚠ 6 warnings · f2 to view
+        """
+        let claude = """
+        ────────────
+        ❯
+        ────────────
+        ki-young@mac project autoapprove | feature/stall-fixes | Fable 5.2 | ctx 32% | 5h 20% 7d 53%
+        ⏵⏵ auto mode on (shift+tab to cycle)
+        """
+        let agy = "────────────\n>\n────────────\nproject | Gemini"
+        for width in [80, 100, 120, 140, 160, 200] {
+            for (agent, screen) in [(AgentKind.codex, codex), (.claude, claude)] {
+                let wrapped = wrap(screen, width: width)
+                try expectEqual(ActivityDetector.detect(wrapped, agent: agent).phase, .idle, "idle at \(width) columns: \(wrapped)")
+                try expect(ApprovalEngine.emptyGroupComposer(wrapped, agent: agent))
+                try expect(!ApprovalEngine.composerHoldReason(wrapped, agent: agent, inputReason: nil).contains("작성 중인 글이 있음"))
+                let prompt = agent == .claude ? "❯" : "› Ask Codex to do anything"
+                let draft = wrap(screen.replacingOccurrences(of: prompt, with: agent == .claude ? "❯ x" : "› x"), width: width)
+                try expectEqual(ActivityDetector.detect(draft, agent: agent).phase, .input)
+                try expect(!ApprovalEngine.emptyGroupComposer(draft, agent: agent))
+                try expect(ApprovalEngine.composerHoldReason(draft, agent: agent, inputReason: nil).contains("작성 중인 글이 있음"))
+            }
+            try expect(AgyComposerReadiness.isEmpty(wrap(agy, width: width)))
+            try expect(!AgyComposerReadiness.isEmpty(wrap(agy.replacingOccurrences(of: ">", with: "> x"), width: width)))
+        }
+        for prompt in ["Find and fix a bug in @file\nname", "Find and fix a bug in\n@filename"] {
+            let ready = codex.replacingOccurrences(of: "Ask Codex to do anything", with: prompt)
+            try expect(CodexStatusIdentity.canQuery(ready))
+            try expect(!ApprovalEngine.composerHoldReason(ready, agent: .codex, inputReason: nil).contains("작성 중인 글이 있음"))
+            try expect(!CodexStatusIdentity.canQuery(ready.replacingOccurrences(of: prompt, with: prompt + "x")))
+        }
+    }
+
     func testMonitoringTracksReadinessAcrossOutputChanges() throws {
         var tracker = ActivityTracker()
         let now = Date(timeIntervalSince1970: 1_000)

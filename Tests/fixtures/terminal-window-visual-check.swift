@@ -15,6 +15,7 @@ private final class VisualProbe: @unchecked Sendable {
     var permissions = TerminalWindowPermissions(screen: false, keyboard: false, automation: false)
     var metadata = TerminalWindowMetadata(tty: "/dev/ttys085", windowID: 91, ownerPID: 900, ownerBundleID: "com.apple.Terminal", selected: true, minimized: false)
     var records = ProcessDiscovery.parse("85001 1 ttys085 85001 85001 Mon Oct 5 09:00:01 2026 /private/fixture/codex")
+    var metadataReads = 0, selectionChecks = 0
     var captures = 0, permissionRequests = 0, reveals = 0, screenReads = 0
     var pixel: UInt8 = 0
     var changeWindowDuringCapture = false, loseIdentityDuringCapture = false, changeProcessDuringPermission = false
@@ -35,7 +36,13 @@ private final class VisualProbe: @unchecked Sendable {
         TerminalWindowCapture(permissions: { [self] in read { $0.permissions } }, requestPermissions: { [self] in
             mutate { $0.permissionRequests += 1; $0.permissions = TerminalWindowPermissions(screen: true, keyboard: true, automation: true)
                 if $0.changeProcessDuringPermission { $0.records[0].started = "different original process" } }
-        }, metadata: { [self] tty in read { $0.metadata.tty == tty ? $0.metadata : nil } }, capture: { [self] _ in
+        }, metadata: { [self] tty in
+            mutate { $0.metadataReads += 1 }
+            return read { $0.metadata.tty == tty ? $0.metadata : nil }
+        }, confirmSelection: { [self] expected in
+            mutate { $0.selectionChecks += 1 }
+            return read { $0.metadata == expected }
+        }, capture: { [self] _ in
             mutate { $0.captures += 1 }
             try await Task.sleep(nanoseconds: 40_000_000)
             let image = try self.image()
@@ -139,12 +146,15 @@ private final class VisualProbe: @unchecked Sendable {
 
         probe.mutate { $0.invalidDimensions = false }; capture.invalidate()
         let baseline = probe.read { $0.captures }
+        let (metadata, checksBefore) = probe.read { ($0.metadataReads, $0.selectionChecks) }
         async let a = capture.read(target, validateIdentity: identity)
         async let b = capture.read(target, validateIdentity: identity)
         let (firstImage, secondImage) = try await (a, b)
         try require(firstImage.state == .live && firstImage.image == secondImage.image, "Concurrent reads must return one exact native image")
         try require(probe.read { $0.captures } == baseline + 1, "Concurrent browsers must share an in-flight image capture")
+        try require(probe.read { $0.metadataReads == metadata + 1 && $0.selectionChecks == checksBefore + 1 }, "One full metadata query per uncached frame with an exact post-capture check")
         _ = try await capture.read(target, validateIdentity: identity)
+        try require(probe.read { $0.selectionChecks == checksBefore + 2 && $0.metadataReads == metadata + 1 }, "Cached pixels need a fresh selection check")
         try require(probe.read { $0.captures } == baseline + 1, "A short cache must reuse the actual captured pixels")
         checks.append("concurrent viewers share one bounded in-flight capture and its short cache")
 

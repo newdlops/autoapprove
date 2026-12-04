@@ -1,4 +1,5 @@
 import Foundation
+import TerminalInputSupport
 
 /// Absolute tab label, separate from command input and terminal text colors.
 public struct TerminalTabLabel: Codable, Equatable, Sendable {
@@ -26,11 +27,36 @@ public struct TerminalTabLabel: Codable, Equatable, Sendable {
 public enum TerminalTabLabelAdapter {
     public static func apply(host: ScreenHost, target: ScreenTarget, label: TerminalTabLabel) throws -> String {
         let label = try label.validated()
-        let output = try AutomationScript.run(script(host: host, tty: target.tty, label: label),
-            app: host == .terminal ? "Terminal" : "iTerm2", denied: host == .terminal ? .permissionDenied : .automationDenied("iTerm2"))
-        guard let data = output.data(using: .utf8), let result = try JSONSerialization.jsonObject(with: data) as? JSONObject,
-              result["tty"] as? String == target.tty, result["title"] as? String == label.rendered else { throw AppError.message("원래 탭에 적용된 이름을 확인하지 못했습니다.") }
-        return label.rendered
+        guard [.terminal, .iterm].contains(host), target.tty.hasPrefix("/dev/") else {
+            throw AppError.message("탭 이름을 변경할 원래 터미널 연결을 확인해주세요.")
+        }
+        let identity: TTYInputIdentity?
+        if let pid = target.sourcePID {
+            let process = try TTYInputIdentity.capture(pid: pid)
+            guard target.jobPIDs.contains(pid), process.processStart == target.sourceStarted,
+                  NativeTerminalDevice.matches(target.tty, device: dev_t(bitPattern: process.device)) else {
+                throw AppError.message("원래 프로세스와 탭의 연결이 바뀌었습니다.")
+            }
+            identity = process
+        } else { identity = nil }
+        // Slot admission can outlive the requesting process. A kernel identity check
+        // here catches TTY reuse without running process discovery inside the slot.
+        return try AutomationIPC.shared.run(host: host.title, readOnly: false, budget: 8, admissionWait: 2.5) {
+            if let identity {
+                let current = try TTYInputIdentity.capture(pid: identity.pid)
+                guard current.sameProcess(as: identity), current.processGroup == current.foregroundGroup else {
+                    throw AppError.message("원래 프로세스와 탭의 연결이 바뀌었습니다.")
+                }
+            }
+            if host == .terminal { return try TerminalAppleEvents.applyTitle(label.rendered, tty: target.tty) }
+            let output = try AutomationScript.run(script(host: host, tty: target.tty, label: label),
+                                                  app: host.title, denied: .automationDenied(host.title), admissionWait: 2.5)
+            guard let result = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? JSONObject,
+                  result["tty"] as? String == target.tty, result["title"] as? String == label.rendered else {
+                throw AppError.message("원래 탭에 적용된 이름을 확인하지 못했습니다.")
+            }
+            return label.rendered
+        }
     }
     public static func script(host: ScreenHost, tty: String, label: TerminalTabLabel) throws -> String {
         guard [.terminal, .iterm].contains(host), tty.hasPrefix("/dev/"), !tty.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {

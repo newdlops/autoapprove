@@ -1171,6 +1171,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
     public func stop() {
+        for task in tabLabelRetries.values { task.cancel() }
+        tabLabelRetries.removeAll()
+        pendingTabLabels.removeAll()
         exitRecoveryTasks.values.forEach { $0.cancel() }
         invalidateHostIPC()
         backgroundJobMonitor?.cancel(); backgroundJobMonitor = nil; jobSnapshots.removeAll(); jobExitObservers.removeAll()
@@ -2385,6 +2388,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupClearTask: Task<Void, Never>?
     var groupClearDiscoveryReady = false
     var tabLabelChanges: Set<String> = []
+    var pendingTabLabels: [String: (token: UUID, write: @MainActor () async throws -> String)] = [:]
+    var tabLabelRetries: [String: Task<Void, Never>] = [:]
     package var applyClearedCodexModel: @Sendable (AgentSession, CodexReplyTarget, String) async throws -> Void = { session, target, model in
         try await Task.detached(priority: .userInitiated) {
             let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)

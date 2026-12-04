@@ -1110,6 +1110,39 @@ extension ApprovalEngine {
         return requests.count
     }
 
+    private func applyPendingTabLabel(_ id: String, token: UUID) async throws -> String? {
+        guard let job = pendingTabLabels[id], job.token == token, tabLabelChanges.insert(id).inserted else { return nil }
+        defer {
+            tabLabelChanges.remove(id)
+            if pendingTabLabels[id] != nil, tabLabelRetries[id] == nil {
+                tabLabelRetries[id] = Task { [weak self] in
+                    var delay: UInt64 = 1
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                        guard let self, let latest = self.pendingTabLabels[id] else { break }
+                        do { _ = try await self.applyPendingTabLabel(id, token: latest.token) }
+                        catch {
+                            self.log(AuditEvent(sessionID: id, summary: "그룹 탭 이름 적용", outcome: error.localizedDescription, source: "세션 그룹"), session: self.sessions[id])
+                        }
+                        if self.pendingTabLabels[id] == nil { break }
+                        delay = min(15, delay * 2)
+                    }
+                    self?.tabLabelRetries.removeValue(forKey: id)
+                }
+            }
+        }
+        do {
+            let result = try await job.write()
+            guard pendingTabLabels[id]?.token == token else { return nil }
+            pendingTabLabels.removeValue(forKey: id)
+            return result
+        } catch {
+            if TerminalAppleEvents.isTransientReadFailure(error) || (error as? AutomationIPC.Failure) == .busy { return nil }
+            if pendingTabLabels[id]?.token == token { pendingTabLabels.removeValue(forKey: id) }
+            throw error
+        }
+    }
+
     private func setGroupMemberIdentity(groupID: UUID, memberID: UUID, nickname: String, role: String?) throws {
         let store = SessionGroupStore(directory: paths.directory)
         for _ in 0..<3 {
@@ -1846,7 +1879,7 @@ extension ApprovalEngine {
             }
             if let live, let frame {
                 let screen = frame.raw, agent = live.session.agent
-                let empty = agent == .agy ? AgyComposerReadiness.isEmpty(screen) : agent == .claude ? ClaudeComposerReadiness.isEmpty(screen) : CodexStatusIdentity.canQuery(screen)
+                let empty = Self.emptyGroupComposer(screen, agent: agent)
                 let reason = Self.composerHoldReason(screen, agent: agent, inputReason: nil)
                 row["composer"] = empty ? "empty" : reason == "입력창에 작성 중인 글이 있음" ? "draft" :
                     RemoteMessageReadiness.hasMenu(screen, agent: agent) ? "menu" : "unknown"
@@ -1870,7 +1903,7 @@ extension ApprovalEngine {
         return ["id": group.id.uuidString, "name": group.name, "members": rows]
     }
 
-    static func emptyGroupComposer(_ screen: String, agent: AgentKind) -> Bool {
+    nonisolated package static func emptyGroupComposer(_ screen: String, agent: AgentKind) -> Bool {
         switch agent {
         case .agy: return AgyComposerReadiness.isEmpty(screen)
         case .claude: return ClaudeComposerReadiness.isEmpty(screen)
@@ -2722,20 +2755,37 @@ extension ApprovalEngine {
                 }
                 throw RemoteHTTPError(409, "탭 색상을 적용할 연결된 터미널을 확인해주세요.")
             }
-            guard tabLabelChanges.insert(session.id).inserted else { throw RemoteHTTPError(409, "이 세션의 탭 표시를 변경 중입니다. 잠시 뒤 다시 시도해주세요.") }
-            defer { tabLabelChanges.remove(session.id) }
+            customization.title = label.title
+            try setCustomization(session.id, value: customization)
             let validate = nativeIdentity(session)
             let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: [session.pid], sourcePID: session.pid, sourceStarted: session.started)
-            let actual = try await Task.detached(priority: .utility) {
-                guard try validate() else { throw AppError.message("원래 터미널 프로세스가 바뀌어 표시를 변경하지 않았습니다.") }
-                let actual = try write(target, label)
-                guard try validate(), actual == label.rendered else { throw AppError.message("원래 세션에 적용된 탭 이름을 확인하지 못했습니다.") }
-                return actual
-            }.value
-            guard let current = sessions[session.id], current.pid == session.pid, current.started == session.started, current.phase != .ended else { throw RemoteHTTPError(409, "탭 변경 중 세션이 종료되거나 교체되었습니다.") }
-            customization.title = label.title
-            do { try setCustomization(session.id, value: customization) }
-            catch { throw RemoteHTTPError(500, "원래 탭 이름은 변경했지만 표시 설정을 저장하지 못했습니다. " + error.localizedDescription, diagnostics: ["nativeApplied": "true"]) }
+            let token = UUID()
+            pendingTabLabels[session.id] = (token, { [weak self] in
+                guard let self, let current = self.sessions[session.id], current.pid == session.pid, current.started == session.started,
+                      current.tty == target.tty, current.terminal == session.terminal, current.phase != .ended,
+                      current.customization?.title == label.title, current.customization?.color?.rawValue == label.color else {
+                    throw AppError.message("원래 터미널 세션이 바뀌었습니다.")
+                }
+                let currentGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == groupID }
+                guard let currentGroup, currentGroup.members.contains(where: { $0.id == callerMember.id }),
+                      let currentMember = currentGroup.members.first(where: { $0.id == memberID }),
+                      currentMember.runtimeID == member.runtimeID, currentMember.conversationID == member.conversationID,
+                      currentGroup.leaderMemberID == nil || currentGroup.canManage(callerMember.id, member: memberID)
+                        || (tool == "set_group_member_title" && callerMember.id == memberID) else {
+                    throw AppError.message("그룹 구성이나 탭 표시 변경 권한이 바뀌었습니다.")
+                }
+                return try await Task.detached(priority: .utility) {
+                    guard try validate() else { throw AppError.message("원래 터미널 프로세스가 바뀌었습니다.") }
+                    let actual = try write(target, label)
+                    guard try validate(), actual == label.rendered else { throw AppError.message("원래 탭의 제목을 확인하지 못했습니다.") }
+                    return actual
+                }.value
+            })
+            guard let actual = try await applyPendingTabLabel(session.id, token: token) else {
+                return ["groupID": groupID.uuidString, "memberID": memberID.uuidString, "title": label.title,
+                        "role": role as Any? ?? NSNull(), "tabTitle": NSNull(), "applied": false, "groupApplied": tool == "set_group_member_title",
+                        "nativeApplied": false, "nativePending": true, "verified": false]
+            }
             return ["groupID": groupID.uuidString, "memberID": memberID.uuidString, "conversationID": live.conversationID as Any? ?? NSNull(),
                     "applied": true, "verified": true, "title": label.title, "role": role as Any? ?? NSNull(), "tabTitle": actual,
                     "color": label.color as Any? ?? NSNull(), "colorMode": "title_marker", "transport": "local_terminal", "networkRequired": false]

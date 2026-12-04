@@ -196,11 +196,37 @@ public struct TerminalAppleEventReader {
         }
     }
 
-    private func allWindows() throws -> NSAppleEventDescriptor {
+    package func applyTitle(_ title: String, tty: String,
+                    write: (NSAppleEventDescriptor, NSAppleEventDescriptor, TimeInterval) throws -> Void) throws -> String {
+        let tab = try matching("ttab", property: ["ttty"], tty: tty, container: allWindows())
+        let deadline = clock() + timeout
+        func remaining() throws -> TimeInterval {
+            guard clock() < deadline else { throw AutomationIPC.Failure.timeout }
+            return deadline - clock()
+        }
+        func read(_ key: String) throws -> NSAppleEventDescriptor { try send(property(key, of: tab), remaining()) }
+        guard try strings(read("ttty")) == [tty] else { throw TerminalReadEventError.ambiguous }
+        try write(property("titl", of: tab), .init(string: title), remaining())
+        try write(property("tdct", of: tab), .init(boolean: true), remaining())
+        var displayed = try read("tdct")
+        while displayed.descriptorType == aeCode("list"), displayed.numberOfItems == 1, let item = displayed.atIndex(1) {
+            displayed = item
+        }
+        guard displayed.booleanValue, try strings(read("titl")) == [title], try strings(read("ttty")) == [tty] else {
+            throw AppError.message("원래 탭의 제목 표시를 확인하지 못했습니다.")
+        }
+        return title
+    }
+
+    private func allOrdinal() throws -> NSAppleEventDescriptor {
         guard let all = NSAppleEventDescriptor(descriptorType: aeCode("abso"), data: NSAppleEventDescriptor(enumCode: aeCode("all ")).data) else {
             throw TerminalReadEventError.incompatible
         }
-        return try object("cwin", form: "indx", selector: all)
+        return all
+    }
+
+    private func allWindows() throws -> NSAppleEventDescriptor {
+        try object("cwin", form: "indx", selector: allOrdinal())
     }
 
     private func readTitles(_ ttys: [String], in windows: NSAppleEventDescriptor,
@@ -488,12 +514,20 @@ enum TerminalAppleEvents {
     private static var cacheOwner: TerminalProcessIdentity?
     private static var titles = TerminalMonitorTitles()
 
-    static func profileWindowMetadata(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil) throws -> TerminalWindowMetadata? {
+    static func profileWindowMetadata(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil, admissionWait:TimeInterval = 0) throws -> TerminalWindowMetadata? {
         let owner=try suppliedOwner ?? TerminalProcessLookup.running()
         guard TerminalProcessLookup.identity(pid:owner.pid)==owner else {return nil}
         let reader=TerminalAppleEventReader(timeout:3) {try inputEvent(owner:owner,subject:$0,timeout:$1)}
-        guard let windowID=try reader.selectedWindow(tty:tty) else {return nil}
+        guard let windowID=try AutomationIPC.shared.run(host:"Terminal",readOnly:true,budget:3,admissionWait:admissionWait,body:{try reader.selectedWindow(tty:tty)}) else {return nil}
         return try inputMetadata(tty:tty,windowID:windowID,owner:owner)
+    }
+
+    static func applyTitle(_ title: String, tty: String) throws -> String {
+        let owner = try TerminalProcessLookup.running()
+        let reader = TerminalAppleEventReader(timeout: 5) { try inputEvent(owner: owner, subject: $0, timeout: $1) }
+        return try reader.applyTitle(title, tty: tty) { subject, value, timeout in
+            _ = try inputEvent(owner: owner, subject: subject, value: value, timeout: timeout)
+        }
     }
 
     static func profileTitles(_ ttys: [String]) throws -> [String: String] {
@@ -553,9 +587,8 @@ enum TerminalAppleEvents {
 
     private static func inputMetadata(tty:String,windowID:UInt32,owner:TerminalProcessIdentity) throws -> TerminalWindowMetadata? {
         guard TerminalProcessLookup.identity(pid:owner.pid)==owner else {return nil}
-        let output=try AutomationScript.literal(["tty":tty,"windowID":windowID,"selected":true,"minimized":false] as JSONObject)
-        guard let metadata=try TerminalAdapter.windowMetadata(output:output,tty:tty),metadata.ownerPID==owner.pid else {return nil}
-        return metadata
+        return TerminalAdapter.windowMetadata(tty: tty, windowID: windowID, selected: true, minimized: false,
+                                              host: .terminal, expectedOwnerPID: owner.pid)
     }
 
     static func isTransientReadFailure(_ error: Error) -> Bool {
@@ -678,5 +711,153 @@ enum TerminalAppleEvents {
             return value
         }
         return try reader.history(tty:tty)
+    }
+}
+
+extension TerminalAppleEventReader {
+    private func listItems(_ list: NSAppleEventDescriptor, limit: Int) throws -> [NSAppleEventDescriptor] {
+        guard list.descriptorType == aeCode("list"), list.numberOfItems <= limit else { throw TerminalReadEventError.incompatible }
+        return try (0..<list.numberOfItems).map { index in
+            guard let value = list.atIndex(index + 1) else { throw TerminalReadEventError.incompatible }
+            return value
+        }
+    }
+
+    /// Keep window and tab arrays nested until the complete address map has been rechecked.
+    /// Non-document Terminal windows can have a missing ID and no scriptable tabs.
+    package func positionRows(includeTitles: Bool = true) throws -> [TerminalProfileTabSnapshot] {
+        let deadline = clock() + timeout
+        let windows = try allWindows()
+        let tabs = try object("ttab", form: "indx", selector: allOrdinal(), container: windows)
+        func get(_ name: String, of subject: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+            try Task.checkCancellation()
+            let remaining = deadline - clock()
+            guard remaining > 0 else { throw TerminalReadEventError.timedOut }
+            return try send(property(name, of: subject), remaining)
+        }
+        let ids = try get("ID  ", of: windows)
+        let addresses = try get("ttty", of: tabs)
+        let windowIDs = try listItems(ids, limit: 512)
+        let tabGroups = try listItems(addresses, limit: 512)
+        let titleGroups = includeTitles ? try listItems(get("titl", of: tabs), limit: 512) : []
+        let names = includeTitles ? try listItems(get("pnam", of: windows), limit: 512) : []
+        func isMissing(_ item: NSAppleEventDescriptor) -> Bool {
+            item.descriptorType == aeCode("null") || (item.descriptorType == aeCode("type") && item.typeCodeValue == aeCode("msng"))
+        }
+        let validWindowCount = windowIDs.filter { !isMissing($0) }.count
+        guard [windowIDs.count, validWindowCount].contains(tabGroups.count),
+              !includeTitles || (tabGroups.count == titleGroups.count && [windowIDs.count, validWindowCount].contains(names.count)) else {
+            throw TerminalReadEventError.ambiguous
+        }
+        var rows: [TerminalProfileTabSnapshot] = [], seenWindows = Set<UInt32>()
+        for (i, raw) in windowIDs.enumerated() where !isMissing(raw) {
+            guard raw.descriptorType == aeCode("long"), raw.int32Value > 0 else { throw TerminalReadEventError.incompatible }
+            let id = UInt32(raw.int32Value), order = seenWindows.count
+            guard seenWindows.insert(id).inserted else { throw TerminalReadEventError.ambiguous }
+            let groupIndex = tabGroups.count == windowIDs.count ? i : order
+            let ttys = try strings(tabGroups[groupIndex])
+            let titles = includeTitles ? try listItems(titleGroups[groupIndex], limit: 4096) : []
+            guard !includeTitles || titles.count == ttys.count else { throw TerminalReadEventError.ambiguous }
+            for (tabOrder, tty) in ttys.enumerated() {
+                guard tty.hasPrefix("/dev/") else { throw TerminalReadEventError.incompatible }
+                var row = TerminalProfileTabSnapshot(tty: tty, windowID: id, windowOrder: order, tabOrder: tabOrder)
+                if includeTitles {
+                    let name = names[names.count == windowIDs.count ? i : order]
+                    row.windowTitle = isMissing(name) ? nil : name.stringValue
+                    let title = titles[tabOrder]
+                    if !isMissing(title), let value = title.stringValue, !value.isEmpty { row.tabLabel = value }
+                }
+                rows.append(row)
+            }
+        }
+        guard try get("ID  ", of: windows).data == ids.data,
+              try get("ttty", of: tabs).data == addresses.data else { throw TerminalReadEventError.ambiguous }
+        return rows
+    }
+
+    package func windowSelection(tty: String) throws -> (id: UInt32, selected: Bool, minimized: Bool)? {
+        // The common case is one predicate on the selected, visible tab. Hidden
+        // tabs still resolve to their owner window and report an inactive state.
+        if let id = try selectedWindow(tty: tty) { return (id, true, false) }
+        let candidates = try positionRows(includeTitles: false).filter { $0.tty == tty }
+        guard candidates.count == 1, let row = candidates.first else { return nil }
+        let window = try object("cwin", form: "ID  ", selector: .init(int32: Int32(row.windowID)))
+        let tab = try matching("ttab", property: ["ttty"], tty: tty, container: window)
+        let minimized = try send(property("pmnd", of: window), timeout)
+        guard [aeCode("bool"),aeCode("true"),aeCode("fals")].contains(minimized.descriptorType) else { throw TerminalReadEventError.incompatible }
+        let selected = try strings(send(property("ttty", of: property("tcnt", of: window)), timeout)) == [tty]
+        guard try strings(send(property("ttty", of: tab), timeout)) == [tty] else { return nil }
+        if selected && !minimized.booleanValue { return try selectedWindow(tty: tty).map { ($0, true, false) } }
+        return (row.windowID, selected, minimized.booleanValue)
+    }
+}
+
+extension TerminalAppleEvents {
+    static func windowMetadata(tty: String) throws -> TerminalWindowMetadata? {
+        let owner = try TerminalProcessLookup.running()
+        let selection = try AutomationIPC.shared.run(host: "Terminal", readOnly: true, budget: 3, admissionWait: 1.5) {
+            try TerminalAppleEventReader(timeout: 3) { try inputEvent(owner: owner, subject: $0, timeout: $1) }.windowSelection(tty: tty)
+        }
+        guard let selection else { return nil }
+        return TerminalAdapter.windowMetadata(tty: tty, windowID: selection.id, selected: selection.selected,
+                                              minimized: selection.minimized, host: .terminal, expectedOwnerPID: owner.pid)
+    }
+
+    static func confirmsCapture(_ expected: TerminalWindowMetadata) throws -> Bool {
+        guard expected.ownerBundleID == ScreenHost.terminal.bundleID,
+              let owner = TerminalProcessLookup.identity(pid: expected.ownerPID) else { return false }
+        let id = try AutomationIPC.shared.run(host: "Terminal", readOnly: true, budget: 2, admissionWait: 1.5) {
+            try TerminalAppleEventReader(timeout: 2) { try inputEvent(owner: owner, subject: $0, timeout: $1) }.selectedWindow(tty: expected.tty)
+        }
+        guard id == expected.windowID else { return false }
+        return TerminalAdapter.windowMetadata(tty: expected.tty, windowID: expected.windowID, selected: true, minimized: false,
+                                              host: .terminal, expectedOwnerPID: owner.pid) == expected
+    }
+
+    static func positionRows(owner: TerminalProcessIdentity) throws -> [TerminalProfileTabSnapshot] {
+        try AutomationIPC.shared.run(host: "Terminal", readOnly: true, budget: 5, admissionWait: 1.5) {
+            try TerminalAppleEventReader(timeout: 5) { try inputEvent(owner: owner, subject: $0, timeout: $1) }.positionRows()
+        }
+    }
+}
+
+extension TerminalAppleEventReader {
+    /// Every property is scoped to the selected, non-minimized window containing the exact TTY.
+    /// A concurrent tab switch makes the predicate empty instead of reading the new selection.
+    package func keyboardPreparation(tty: String, windowID: UInt32, agent: AgentKind, expected: String?,
+                                     goalWorkingComparison: Bool) throws -> TerminalDelivery {
+        let window = try inputWindows(tty: tty, ready: true, windowID: windowID)
+        let tab = try property("tcnt", of: window)
+        let end = clock() + timeout
+        func read(_ name: String) throws -> [String] {
+            try Task.checkCancellation()
+            let remaining = end - clock()
+            guard remaining > 0 else { throw AutomationIPC.Failure.timeout }
+            return try strings(send(property(name, of: tab), remaining))
+        }
+        guard try read("ttty") == [tty] else { return .missingTarget }
+        guard try read("prcs").contains(where: { $0.lowercased().contains(agent.rawValue) }) else { return .agentMissing }
+        if let expected {
+            let rows = try read("pcnt")
+            guard rows.count == 1 else { return .missingTarget }
+            func normalize(_ value: String) -> String {
+                let text = value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                return goalWorkingComparison ? CodexProgressScreen.normalizedWorkingScreen(text) : text
+            }
+            guard normalize(rows[0]) == normalize(expected) else { return .screenChanged }
+        }
+        return try read("ttty") == [tty] ? .sent : .missingTarget
+    }
+}
+
+extension TerminalAppleEvents {
+    static func prepareKeyboardInput(tty: String, window: TerminalWindowMetadata, agent: AgentKind,
+                                     expected: String?, goalWorkingComparison: Bool) throws -> TerminalDelivery {
+        guard let owner = TerminalProcessLookup.identity(pid: window.ownerPID) else { return .missingTarget }
+        return try AutomationIPC.shared.runInput(host: "Terminal", budget: 3, admissionWait: 2) {
+            let reader = TerminalAppleEventReader(timeout: 3) { try inputEvent(owner: owner, subject: $0, timeout: $1) }
+            return try reader.keyboardPreparation(tty: tty, windowID: window.windowID, agent: agent,
+                                                  expected: expected, goalWorkingComparison: goalWorkingComparison)
+        }
     }
 }

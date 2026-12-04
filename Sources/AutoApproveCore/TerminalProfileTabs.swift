@@ -188,7 +188,12 @@ public enum TerminalProfileTopology {
 
     static func readRows(_ ttys:[String]?, timeout:TimeInterval) throws -> [TerminalProfileTabSnapshot] {
         let text=try AutomationScript.run(script(ttys:ttys ?? [],includeAll:true),app:"Terminal",denied:.permissionDenied,timeout:timeout,readOnly:true)
-        var all = try JSONDecoder().decode([TerminalProfileTabSnapshot].self,from:Data(text.utf8))
+        let all = try JSONDecoder().decode([TerminalProfileTabSnapshot].self,from:Data(text.utf8))
+        return try normalizedRows(all, ttys: ttys)
+    }
+
+    static func normalizedRows(_ source: [TerminalProfileTabSnapshot], ttys: [String]?) throws -> [TerminalProfileTabSnapshot] {
+        var all = source
         var windowsByTitle: [String: Set<UInt32>] = [:], counts: [String: Int] = [:]
         for index in all.indices {
             if let title = all[index].windowTitle {

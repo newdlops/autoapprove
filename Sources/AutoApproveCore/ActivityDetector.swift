@@ -3,7 +3,16 @@ import Foundation
 private enum ActivityPattern {
     static let interruptHint = try! NSRegularExpression(pattern: #"(?i)(?:esc|ctrl\+c) to (?:interrupt|stop)|tab to queue"#)
     static let backgroundActivity = try! NSRegularExpression(pattern: #"(?i)\b[1-9][0-9]* (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b|running in (?:the )?background"#)
-    static let tokenTotals = try! NSRegularExpression(pattern: #"(?i)^[0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out)(?: · [0-9]+(?:\.[0-9]+)?[KMB]? (?:in|out))*$"#)
+    // The terminal drops spaces at physical row boundaries. Only the suffix
+    // after the model/path/state fields is matched with whitespace elided.
+    static let reflowedCodexUsage: NSRegularExpression = {
+        let usage = #"(?:Context|weekly|5h)(?:100|[0-9]{1,2})%(?:left|used)"#
+        let total = #"[0-9]+(?:\.[0-9]+)?[KMB]?(?:in|out)"#
+        let field = #"(?:Main|Fast|Ultrafast|\[[\p{L}\p{N}_.-]{1,64}\])"#
+        let hints = #"(?:·?(?:←foragents·)?\?forshortcuts)?(?:·?⚠[1-9][0-9]{0,2}warnings?·f2toview)?"#
+        return try! NSRegularExpression(pattern: "^" + usage + "(?:·?(?:" + total + "|" + usage + "|" + field + ")){0,16}" + hints + "$", options: .caseInsensitive)
+    }()
+    static let reflowedCodexHints = try! NSRegularExpression(pattern: #"^(?:←foragents·)?\?forshortcuts(?:·?⚠[1-9][0-9]{0,2}warnings?·f2toview)?$"#)
     static let shortcutHint = try! NSRegularExpression(pattern: #"\?\s*for shortcuts|shift\+tab to cycle"#)
     static let contextFooter = try! NSRegularExpression(pattern: #"[0-9]{1,3}% (?:context )?left|^[^·]+ · [~/]"#)
     static let numberedPrompt = try! NSRegularExpression(pattern: #"^[0-9]+\."#)
@@ -15,7 +24,7 @@ private enum ActivityPattern {
     static let backgroundTasks = try! NSRegularExpression(pattern: #"(?i)^[•·⏵▶↳\s]*[0-9]+ (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?)\b"#)
     static let autoMode = try! NSRegularExpression(pattern: #"^⏵⏵ auto mode on · (?:[1-9][0-9]{0,2} shells?(?: · [1-9][0-9]{0,2} feedback drafts?)?|[1-9][0-9]{0,2} feedback drafts?)$"#)
     static let compactShellCount = try! NSRegularExpression(pattern: #" · [1-9][0-9]{0,2} shells?(?: ·|$)"#)
-    static let usageSummary = try! NSRegularExpression(pattern: #"^[^|\r\n]{1,200}\|[^|\r\n]{1,200}\|\s*(?:Opus|Sonnet|Haiku) [0-9]+(?:\.[0-9]+){0,2}(?:\s*\|\s*ctx (?:100|[0-9]{1,2})%(?:\s*\|\s*(?:5h (?:100|[0-9]{1,2})%\s+)?7d (?:100|[0-9]{1,2})%)?)?\s*$"#)
+    static let usageSummary = try! NSRegularExpression(pattern: #"^[^|\r\n]{1,200}\|[^|\r\n]{1,200}\|\s*[A-Z][A-Za-z]{1,32} [0-9]+(?:\.[0-9]+){0,2}(?:\s*\|\s*ctx (?:100|[0-9]{1,2})%(?:\s*\|\s*(?:5h (?:100|[0-9]{1,2})%\s+)?7d (?:100|[0-9]{1,2})%)?)?\s*$"#)
     static let warnings = try! NSRegularExpression(pattern: #"^⚠\s*[1-9][0-9]{0,2} warnings? · f2 to view$"#)
     static let contextUsage = try! NSRegularExpression(pattern: #"(?i)^(?:Context|weekly|5h) [0-9]{1,3}% (?:left|used)\b"#)
     static let backgroundCount = try! NSRegularExpression(pattern: #"(?i)\b\d{1,4}(?= (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?|shells?)\b)"#)
@@ -101,36 +110,35 @@ public enum ActivityDetector {
         let unresolved = background ? ActivityObservation(phase: .working, detail: "백그라운드 작업이 보이지만 다음 지시를 받을 준비가 됐는지 아직 확인하지 못했습니다.") : unknown
         let glyphs = agent == .claude ? "❯" : "›»"
         guard let index = tail.lastIndex(where: { line in line.first.map { glyphs.contains($0) } == true }) else { return unresolved }
-        let prompt = String(tail[index].dropFirst()).trimmingCharacters(in: .whitespaces)
+        let codexPrompt = agent == .codex ? codexComposer(tail, at: index) : nil
+        let prompt = codexPrompt?.text ?? String(tail[index].dropFirst()).trimmingCharacters(in: .whitespaces)
         // The CLI replaces its shortcut hint with activity counts when space is
         // tight. Rejoin only this fixed suffix, never freeform project/body rows.
         let footer = compact.map { value in
             value.start > index ? Array(tail[(index+1)..<value.start])+[value.text] : Array(tail.dropFirst(index+1))
-        } ?? Array(tail.dropFirst(index+1))
+        } ?? Array(tail.dropFirst((codexPrompt?.lastRow ?? index) + 1))
         let codexFooter = agent == .codex ? footer.first.flatMap(CodexComposerStatusLine.init) : nil
-        if codexFooter?.status == "Working" {
+        let reflow = agent == .codex ? reflowedCodexFooter(footer) : nil
+        let codexState = reflow ?? codexFooter?.status
+        if codexState == "Working" {
             return ActivityObservation(phase: .working, detail: "Codex 상태줄에 작업 중으로 표시되어 있습니다.")
         }
-        if codexFooter?.status == "Waiting" { return unresolved }
-        let wrappedUsage = codexFooter?.status == "Ready" && footer.count > 1 &&
-            ActivityPattern.tokenTotals.matchesScreenText(footer[1])
+        if codexState == "Waiting" { return unresolved }
         let isHint: (String) -> Bool = { line in
             ActivityPattern.shortcutHint.matchesScreenText(line)
                 || isRemainingShellHint(line) || (agent == .claude && (isCompactClaudeFooter(line) || isManagedShellFooter(line)))
                 || (agent == .codex && ActivityPattern.contextFooter.matchesScreenText(line))
         }
-        let isDecoration: (String) -> Bool = { isHint($0) || (wrappedUsage && $0 == footer[1]) || isBackgroundHint($0) || $0.allSatisfy { "─━╌- ".contains($0) } }
-        guard !footer.isEmpty, footer.count <= 6, !bottom.contains("```"),
-              footer.contains(where: isHint),
-              (footer.allSatisfy({ isDecoration($0) || isStatusFooter($0,agent:agent) })
-                || (agent == .claude && isWrappedClaudeStatusFooter(footer,decoration:isDecoration))
-                || (agent == .codex && CodexResumeCheck.goalStalled(tail))) else { return unresolved }
+        let isDecoration: (String) -> Bool = { isHint($0) || isBackgroundHint($0) || $0.allSatisfy { "─━╌- ".contains($0) } }
+        guard !footer.isEmpty, footer.count <= 10, !tail.suffix(max(8, footer.count + 2)).contains(where: { $0.contains("```") }) else { return unresolved }
+        let knownFooter = reflow != nil || (footer.count <= 6 && footer.contains(where: isHint) &&
+            (footer.allSatisfy { isDecoration($0) || isStatusFooter($0, agent: agent) }
+                || (agent == .claude && isWrappedClaudeStatusFooter(footer, decoration: isDecoration))
+                || (agent == .codex && CodexResumeCheck.goalStalled(tail))))
+        guard knownFooter else { return unresolved }
         // Option menus and questions also use prompt glyphs; they are never idle composers.
         if ActivityPattern.numberedPrompt.matchesScreenText(prompt) { return unknown }
-        let placeholder = agent == .codex
-            ? ActivityPattern.codexPlaceholder.matchesScreenText(prompt)
-            : ActivityPattern.claudePlaceholder.matchesScreenText(prompt)
-        guard prompt.isEmpty || placeholder else {
+        guard prompt.isEmpty || isPlaceholder(prompt, agent: agent) else {
             return ActivityObservation(phase: .input, detail: "CLI 입력창에 내용이 있습니다. 터미널에서 확인해주세요.")
         }
         // The card's numeric shortcuts own an empty composer. Terminal reflow
@@ -141,6 +149,45 @@ public enum ActivityDetector {
         return ActivityObservation(phase: .idle,
             detail: background ? "다음 지시를 받을 수 있습니다. 백그라운드 작업이 남아 있어 모니터링 중으로 표시합니다." : "CLI의 입력 대기 화면을 반복 확인했습니다. 새 지시를 기다리고 있습니다.",
             monitoring: background)
+    }
+
+    static func isPlaceholder(_ text: String, agent: AgentKind) -> Bool {
+        switch agent {
+        case .codex: return ActivityPattern.codexPlaceholder.matchesScreenText(text)
+        case .claude: return ActivityPattern.claudePlaceholder.matchesScreenText(text)
+        default: return false
+        }
+    }
+
+    /// Join two physical rows only when the entire result is a known prompt.
+    static func codexComposer(_ rows: [String], at index: Int) -> (text: String, lastRow: Int) {
+        let text = String(rows[index].dropFirst()).trimmingCharacters(in: .whitespaces)
+        if !text.isEmpty, text.utf16.count < 64, index + 1 < rows.count, rows[index + 1].utf16.count < 64 {
+            let next = rows[index + 1]
+            for candidate in [text + next, text + " " + next] where isPlaceholder(candidate, agent: .codex) {
+                return (candidate, index + 1)
+            }
+        }
+        return (text, index)
+    }
+
+    private static func reflowedCodexFooter(_ rows: [String]) -> String? {
+        guard (2...10).contains(rows.count), let first = rows.first,
+              rows.allSatisfy({ $0.utf16.count <= 512 }), rows.reduce(0, { $0 + $1.utf16.count }) <= 1400 else { return nil }
+        if first.hasPrefix("?") || first.hasPrefix("←") {
+            return ActivityPattern.reflowedCodexHints.matchesScreenText(rows.joined().filter { !$0.isWhitespace }) ? "Ready" : nil
+        }
+        // Require the first physical row to establish the model and directory.
+        // Free-form body or branch lines cannot supply a missing header.
+        guard CodexComposerStatusLine(first) != nil else { return nil }
+        let columns = rows.joined().split(separator: "·", omittingEmptySubsequences: false)
+        for index in [2, 3] where index + 1 < columns.count {
+            let state = columns[index].trimmingCharacters(in: .whitespaces)
+            guard ["Working", "Ready", "Waiting"].contains(state) else { continue }
+            let data = columns[(index + 1)...].joined(separator: "·").filter { !$0.isWhitespace }
+            if ActivityPattern.reflowedCodexUsage.matchesScreenText(data) { return state }
+        }
+        return nil
     }
 
     package static func backgroundCount(_ screen:String,agent:AgentKind) -> Int? {

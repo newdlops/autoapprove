@@ -19,8 +19,9 @@ public struct TerminalListPosition: Codable, Comparable, Sendable {
         switch host {
         case .terminal:
             guard AXIsProcessTrusted(), try TerminalAppleEvents.readPermission() else { return [:] }
-            let reader = try TerminalNativeTabReader.terminal()
-            let rows = try TerminalProfileTopology.readRows(nil, timeout: 5)
+            let owner = try TerminalProcessLookup.running()
+            let reader = try TerminalNativeTabReader.terminal(owner: owner)
+            let rows = try TerminalProfileTopology.normalizedRows(TerminalAppleEvents.positionRows(owner: owner), ttys: nil)
             let layout = try reader.layoutWindows()
             let hidden = rows.contains { layout.groups[$0.windowID] == nil && !layout.standalone.contains($0.windowID) }
             let labels = hidden ? try reader.tabLabels(in: layout) : [:]
@@ -64,7 +65,8 @@ public struct TerminalListPosition: Codable, Comparable, Sendable {
         }
         var positions: [String: Self] = [:]
         var hiddenMatches: [Int: [String]] = [:]
-        for row in rows {
+        let ttyCounts = rows.reduce(into: [String: Int]()) { $0[$1.tty, default: 0] += 1 }
+        for row in rows where ttyCounts[row.tty] == 1 {
             if let window = numbers[row.windowID] {
                 var tab = row.tabOrder
                 if let group = layout.groups[row.windowID], group.tabs.count > 1 {

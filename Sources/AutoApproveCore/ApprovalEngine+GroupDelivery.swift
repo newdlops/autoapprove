@@ -263,10 +263,12 @@ extension ApprovalEngine {
         if agent == .claude, ClaudeComposerReadiness.framedCandidate(screen) != nil {
             return "Claude 추천 문구와 작성 중인 글을 구분할 수 없음"
         }
-        let marker: Character = agent == .codex ? "›" : "❯"
-        if let line = ActivityDetector.nonemptyTail(screen).last(where: { $0.first == marker }),
-           !String(line.dropFirst()).trimmingCharacters(in: .whitespaces).isEmpty {
-            return "입력창에 작성 중인 글이 있음"
+        let markers = agent == .codex ? "›»" : "❯"
+        let rows = ActivityDetector.nonemptyTail(screen)
+        if let index = rows.lastIndex(where: { $0.first.map(markers.contains) == true }) {
+            let text = agent == .codex ? ActivityDetector.codexComposer(rows, at: index).text :
+                String(rows[index].dropFirst()).trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty && !ActivityDetector.isPlaceholder(text, agent: agent) { return "입력창에 작성 중인 글이 있음" }
         }
         return "입력창 모양을 판독하지 못함"
     }
@@ -898,7 +900,7 @@ extension ApprovalEngine {
             let target = ScreenTarget(tty: original.tty, handle: original.screenHandle, jobPIDs: job, sourcePID: process.pid, sourceStarted: process.started)
             updateRestart(id, .waiting, "원래 CLI에 Esc로 중단을 요청하고 같은 대화로 다시 시작합니다.")
             do {
-                _ = try await adapter.restartInput(host) {
+                let _: TerminalDelivery = try await adapter.dispatchKeyboardInput(host, admissionWait: 5) {
                     guard try reader().contains(where: { $0.key == id && $0.tty == process.tty && $0.isForeground }) else { return .agentMissing }
                     if host == .terminal && adapter.usesHostIPC {
                         return try TerminalDeviceInput.restartEscape(target: target, agent: original.agent)

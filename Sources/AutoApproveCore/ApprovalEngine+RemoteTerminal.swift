@@ -552,7 +552,13 @@ extension ApprovalEngine {
                 let adapterInput = codexStatusQuery && kind == .submit && host != .terminal
                     ? RemoteTerminalInput(kind: .message, text: input.text)
                     : input
-                let result = try await adapter.dispatchInput(host) { try write(target, observed.raw, session.agent, adapterInput) }
+                let send: @Sendable () throws -> TerminalDelivery = { try write(target, observed.raw, session.agent, adapterInput) }
+                let result: TerminalDelivery
+                if host == .terminal && ((!backgroundOnly && kind != .choice) || [.eraseLine, .escape].contains(kind)) {
+                    result = try await adapter.dispatchKeyboardInput(host, send)
+                } else {
+                    result = try await adapter.dispatchInput(host, send)
+                }
                 sent = result == .sent
             } else if let peerID = session.bridgeID, let peer = peers[peerID], let terminalID = session.terminalID {
                 let actionID = UUID().uuidString

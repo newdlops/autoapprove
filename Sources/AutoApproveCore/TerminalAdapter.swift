@@ -107,6 +107,19 @@ public struct ScreenHostAdapter: Sendable {
         return try await withTaskCancellationHandler(operation:{ try await work.value },onCancel:{ work.cancel() })
     }
 
+    /// Terminal's keyboard sender reserves individual Apple events. Keep process discovery,
+    /// focus checks, paste verification waits and CoreGraphics posts outside the host slot.
+    package func dispatchKeyboardInput<T>(_ host: ScreenHost, admissionWait: TimeInterval = 0.8, _ body: @escaping @Sendable () throws -> T) async throws -> T {
+        guard host == .terminal, usesHostIPC else { return try await dispatchInput(host, admissionWait: admissionWait, body) }
+        let epoch = AutomationIPC.shared.inputEpoch(host.title)
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            guard AutomationIPC.shared.inputEpoch(host.title) == epoch else { throw AutomationIPC.InputNotStarted(.invalidated) }
+            return try TerminalKeyboard.$dispatchEpoch.withValue(epoch, operation: body)
+        }
+        return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+    }
+
     func restartInput(_ host: ScreenHost, _ write: @escaping @Sendable () throws -> TerminalDelivery) async throws -> TerminalDelivery {
         try await dispatchInput(host,admissionWait:5,write)
     }
@@ -327,8 +340,8 @@ enum AutomationScript {
     }
     """
 
-    static func run(_ body: String, app: String, denied: TerminalAdapterError, timeout: TimeInterval = 8, readOnly: Bool = false) throws -> String {
-        let result = try AutomationIPC.shared.run(host:app,readOnly:readOnly,budget:timeout) {
+    static func run(_ body: String, app: String, denied: TerminalAdapterError, timeout: TimeInterval = 8, readOnly: Bool = false, admissionWait: TimeInterval = 1.5) throws -> String {
+        let result = try AutomationIPC.shared.run(host:app,readOnly:readOnly,budget:timeout,admissionWait:admissionWait) {
             try CommandRunner.run("/usr/bin/osascript", ["-l", "JavaScript"], timeout: timeout, input: Data(body.utf8))
         }
         guard result.status == 0 else {
@@ -528,7 +541,8 @@ public enum TerminalAdapter {
         """
     }
     public static func windowMetadata(tty: String, host: ScreenHost = .terminal) throws -> TerminalWindowMetadata? {
-        guard [.terminal, .iterm].contains(host) else { return nil }
+        if host == .terminal { return try TerminalAppleEvents.windowMetadata(tty: tty) }
+        guard host == .iterm else { return nil }
         let output = try AutomationScript.run(windowMetadataScript(tty: tty, host: host), app: host.title,
             denied: host == .terminal ? .permissionDenied : .automationDenied(host.title), timeout: 3, readOnly: true)
         return try windowMetadata(output:output,tty:tty,host:host)
@@ -539,16 +553,22 @@ public enum TerminalAdapter {
         if output == "null" { return nil }
         struct Selection: Decodable { var tty: String; var windowID: UInt32; var selected: Bool; var minimized: Bool }
         let selection = try JSONDecoder().decode(Selection.self, from: Data(output.utf8))
-        guard selection.tty == tty, selection.windowID > 0,
-              let window = TerminalCursorReader.windowInfo(windowID: selection.windowID).first(where: {
-                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == selection.windowID }),
+        guard selection.tty == tty else { return nil }
+        return windowMetadata(tty: tty, windowID: selection.windowID, selected: selection.selected, minimized: selection.minimized, host: host)
+    }
+
+    static func windowMetadata(tty: String, windowID: UInt32, selected: Bool, minimized: Bool,
+                               host: ScreenHost, expectedOwnerPID: Int32? = nil) -> TerminalWindowMetadata? {
+        guard windowID > 0, let window = TerminalCursorReader.windowInfo(windowID: windowID).first(where: {
+                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }),
               let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              expectedOwnerPID == nil || expectedOwnerPID == ownerPID,
               let owner = TerminalProcessLookup.ownerBundle(pid:ownerPID), owner == host.bundleID else { return nil }
         let bounds = TerminalCursorReader.windowBounds(window).map {
             TerminalWindowBounds(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height)
         }
-        return TerminalWindowMetadata(tty: tty, windowID: selection.windowID, ownerPID: ownerPID, ownerBundleID: owner,
-            selected: selection.selected, minimized: selection.minimized, bounds: bounds)
+        return TerminalWindowMetadata(tty: tty, windowID: windowID, ownerPID: ownerPID, ownerBundleID: owner,
+            selected: selected, minimized: minimized, bounds: bounds)
     }
     public static func windowMetadataScript(tty: String, host: ScreenHost = .terminal) throws -> String {
         guard [.terminal, .iterm].contains(host) else { throw RemoteHTTPError(400, "이 앱은 정확한 원본 창 주소를 제공하지 않습니다.") }

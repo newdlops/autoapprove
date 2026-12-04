@@ -79,6 +79,7 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
     private let keyboardPermission: @MainActor @Sendable () -> Bool
     private let request: @MainActor @Sendable () -> Void
     private let metadata: @Sendable (String) async throws -> TerminalWindowMetadata?
+    private let confirmSelection: @Sendable (TerminalWindowMetadata) async throws -> Bool
     private let captureImage: @Sendable (TerminalWindowMetadata) async throws -> TerminalNativeImage
     private struct Pending {
         var token: UUID
@@ -99,6 +100,7 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
                 keyboardPermission: (@MainActor @Sendable () -> Bool)? = nil,
                 requestPermissions: (@MainActor @Sendable () -> Void)? = nil,
                 metadata: (@Sendable (String) async throws -> TerminalWindowMetadata?)? = nil,
+                confirmSelection: (@Sendable (TerminalWindowMetadata) async throws -> Bool)? = nil,
                 capture: (@Sendable (TerminalWindowMetadata) async throws -> TerminalNativeImage)? = nil) {
         self.host = host
         let expectedOwner = ownerBundleID ?? host.bundleID
@@ -116,10 +118,22 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
             if requiresAccessibilityForMetadata { _ = TerminalKeyboard.requestPermission() }
             _ = Self.requestScreenPermission()
         }
-        self.metadata = metadata ?? { tty in
-            try await AutomationIPC.shared.read(host: host.title, budget: 4, waitForSlot: true) {
+        let readMetadata: @Sendable (String) async throws -> TerminalWindowMetadata? = metadata ?? { tty in
+            if host == .terminal {
+                return try await Task.detached { try TerminalAdapter.windowMetadata(tty: tty, host: host) }.value
+            }
+            return try await AutomationIPC.shared.read(host: host.title, budget: 4, waitForSlot: true) {
                 try TerminalAdapter.windowMetadata(tty: tty, host: host)
             }
+        }
+        self.metadata = readMetadata
+        if let confirmSelection { self.confirmSelection = confirmSelection }
+        else if host == .terminal && metadata == nil {
+            self.confirmSelection = { expected in
+                try await Task.detached { try TerminalAppleEvents.confirmsCapture(expected) }.value
+            }
+        } else {
+            self.confirmSelection = { expected in try await readMetadata(expected.tty) == expected }
         }
         self.captureImage = capture ?? { try await Self.captureVerifiedWindow($0, ownerBundleID: expectedOwner) }
     }
@@ -215,7 +229,7 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
                 }
                 if let old = pending.removeValue(forKey: oldest) { old.task.cancel(); old.validation?.task.cancel() }
             }
-            let metadata = self.metadata, captureImage = self.captureImage, host = self.host, expectedOwner = ownerBundleID, requiresAccessibility = requiresAccessibilityForMetadata
+            let metadata = self.metadata, confirmSelection = self.confirmSelection, captureImage = self.captureImage, host = self.host, expectedOwner = ownerBundleID, requiresAccessibility = requiresAccessibilityForMetadata
             let token = UUID()
             let task = Task<TerminalNativeDisplay, Error> { [weak self] in
                 guard try await Task.detached(operation: validateIdentity).value else { throw RemoteHTTPError(409, "원래 CLI의 PID 또는 TTY가 바뀌었습니다. 목록을 새로고침해주세요.") }
@@ -234,9 +248,9 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
                     return TerminalNativeDisplay(state: .unavailable, message: "원본 터미널 이미지를 받지 못했습니다. 화면 기록 권한을 방금 허용했다면 AutoApprove를 다시 실행한 뒤 연결해주세요.")
                 }
                 try Task.checkCancellation()
-                let after = try await metadata(target.tty)
+                let stillSelected = try await confirmSelection(before)
                 guard try await Task.detached(operation: validateIdentity).value else { throw RemoteHTTPError(409, "이미지를 읽는 동안 원래 CLI가 종료되거나 바뀌었습니다. 목록을 새로고침해주세요.") }
-                guard after == before, after?.selected == true, after?.minimized == false else {
+                guard stillSelected else {
                     return TerminalNativeDisplay(state: .inactive, message: "이미지를 읽는 동안 터미널의 선택 탭이나 창이 바뀌었습니다. 같은 탭을 선택하고 다시 연결해주세요.")
                 }
                 if self?.pending[target]?.token == token { self?.pending[target]?.metadata = before }
@@ -253,14 +267,14 @@ public struct TerminalCaptureTarget: Hashable, Sendable {
                 let validation: (token: UUID, task: Task<TerminalNativeDisplay, Error>)
                 if let existing = pending[target]?.validation { validation = existing }
                 else {
-                    let metadata = self.metadata, image = result
+                    let confirmSelection = self.confirmSelection, image = result
                     validation = (UUID(), Task {
                         guard try await Task.detached(operation: validateIdentity).value else { throw RemoteHTTPError(409, "원래 CLI가 종료되거나 바뀌어 캐시된 이미지를 공유하지 않습니다.") }
                         try Task.checkCancellation()
-                        let current = try await metadata(target.tty)
+                        let stillSelected = try await confirmSelection(frozen)
                         try Task.checkCancellation()
                         guard try await Task.detached(operation: validateIdentity).value else { throw RemoteHTTPError(409, "캐시를 확인하는 동안 원래 CLI가 종료되거나 바뀌었습니다.") }
-                        guard current == frozen, current?.selected == true, current?.minimized == false else {
+                        guard stillSelected else {
                             return TerminalNativeDisplay(state: .inactive, message: "캐시된 이미지를 확인하는 동안 원래 창이나 선택 탭이 바뀌었습니다. 같은 탭을 선택하고 다시 연결해주세요.")
                         }
                         return image

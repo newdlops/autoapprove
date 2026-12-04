@@ -535,6 +535,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: background window clear protects only the active input target",tests.testGroupClearBackgroundWindowsPreserveActiveInput),
             ("Session groups: native keyboard focus rejects changed or ambiguous targets",tests.testKeyboardTargetReadRejectsChangingAndAmbiguousFocus),
             ("Session groups: tab labels target exact members and preserve active work",tests.testGroupTabLabelUsesExactMemberAndPreservesWork),
+            ("Session groups: native title descriptors address only the exact TTY",tests.testNativeTitleDescriptorsPreserveIdentity),
             ("Session groups: native tab label scripts never type input or change body colors",tests.testNativeTabLabelScriptsDoNotWriteInputOrChangeAppearance),
             ("Session groups: waiting leader and new MCP session receive the verified clear ID",tests.testGroupClearReturnsVerifiedThreadToWaitingLeaderAndNewSession),
             ("Session groups: clear recovery queries identity without replaying clear",tests.testGroupClearRecoveryQueriesIdentityWithoutReplayingClear),
@@ -789,6 +790,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Automation IPC: submitted and deferred inputs stay distinct",tests.testInteractiveReadAndInputAdmissionRecover),
             ("Automation IPC: blocked approval resumes without a new screen event",tests.testApprovalRecoversWithoutAnotherScreenEvent),
             ("Automation IPC: permission coalescing, cancellation and global limit",tests.testPermissionAndCancelledFlights),
+            ("Automation IPC: revoked permission invalidates in-flight results and new PIDs recheck",tests.testPermissionInvalidationDuringProbe),
             ("Automation IPC: expired keyboard sample retains user priority",tests.testStaleKeyboardSampleRetainsPriority),
             ("Background Codex: confirmed hidden terminals keep working without keyboard timing", tests.testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming),
             ("Background Codex: a reserved answer resumes after focus leaves the original tab", tests.testReservedQuestionResumesWhenUserLeavesTerminal),
@@ -858,6 +860,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Wrapped final permission options and keyboard hints retain active-dialog validation", tests.testWrappedPermissionOptionsAndFooter),
             ("Wrapped label text that starts with a redirect, arrow or number stays in its option", tests.testWrappedLabelTextMayLookLikeACursorOrAnOption),
             ("Claude Code 2.1.28x prefix, mode and directory choices with the Tab to amend hint", tests.testClaudeCode2128PermissionMenus),
+            ("Soft-wrapped terminal composers retain idle and protect drafts at six widths", tests.testSoftWrappedTerminalComposers),
             ("Claude and Codex ready composers with background monitoring", tests.testMonitoringRequiresReadyComposer),
             ("Claude background stop, reminders, new work and final completion", tests.testClaudeMonitoringHookLifecycle),
             ("Session order, identity, discovery and restart persistence", tests.testSessionOrderPersistsAcrossDiscoveryAndRestart),
@@ -1043,6 +1046,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Terminal hosts: Orca command contract", tests.testOrcaCommandContract),
             ("Terminal hosts: screen host connections are independent", tests.testScreenHostConnectionsAreIndependent),
             ("Terminal reveal: Terminal highlight coordinates", tests.testTerminalHighlightCoordinates),
+            ("Terminal metadata: native window selection and layout reject moving tabs", tests.testNativeWindowMetadataFollowsStableLayout),
             ("Terminal reveal: Terminal metadata never measures or changes windows", tests.testTerminalMetadataNeverMeasuresOrChangesWindows),
         ]
 #if DEBUG

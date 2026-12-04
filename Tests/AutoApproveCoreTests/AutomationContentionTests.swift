@@ -120,6 +120,33 @@ extension ApprovalTests {
         finish.signal()
         try expect(try await layout.value)
         try expectEqual(try await keyboard.value,42)
+        // Build the actual live dispatch configuration and inject only the macOS side effects.
+        let adapter = ScreenHostAdapter.live(.terminal)
+        let records = ProcessDiscovery.parse("""
+        7100 1 ?? 7100 0 Mon Oct 5 09:00:00 2026 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+        7101 7100 ttys071 7101 7101 Mon Oct 5 09:00:01 2026 /fixture/codex
+        """)
+        let target = ScreenTarget(tty: "/dev/ttys071", jobPIDs: [7101], sourcePID: 7101, sourceStarted: records[1].started)
+        let window = TerminalWindowMetadata(tty: target.tty, windowID: 42, ownerPID: 7100, ownerBundleID: "com.apple.Terminal",
+                                            selected: true, minimized: false)
+        let result = try await adapter.dispatchKeyboardInput(.terminal) {
+            var environment = TerminalKeyboard.Environment.live
+            environment.trusted = { true }; environment.postingAllowed = { true }; environment.frontmost = { true }
+            environment.focused = { _ in true }; environment.ownerBundle = { _ in window.ownerBundleID }
+            environment.metadata = { _ in window }; environment.processes = { records }
+            environment.nativePreparation = { _, _, _, _, _ in .sent }
+            environment.preparePasteboard = { _ in .init(isCurrent: { true }, restore: {}) }
+            environment.pasteReady = { _, _, _ in
+                try expectEqual(AutomationIPC.shared.snapshot().inFlight, 0, "Paste confirmation occupied the Terminal slot")
+                return true
+            }
+            environment.postPair = { _, _, _ in
+                try expectEqual(AutomationIPC.shared.snapshot().inFlight, 0, "Posting a CGEvent occupied the Terminal slot")
+            }
+            return try TerminalKeyboard.deliver(target: target, expected: "screen", agent: .codex,
+                                               input: .init(kind: .submit, text: "owned fixture"), environment: environment)
+        }
+        try expectEqual(result, .sent)
         try expectEqual(try await gate.read(host:"Terminal") {
             do {
                 _ = try gate.runInput(host:"Terminal",budget:1) { throw AppError.message("Unexpected keyboard dispatch") }
@@ -227,9 +254,11 @@ extension ApprovalTests {
             }
         }
         while entered.wait(timeout:.now()) != .success { try await Task.sleep(for:.milliseconds(2)) }
+        try expectEqual(try gate.permission(host: "Terminal", key: "pid/1", cacheOnly: false) { 0 }, 0)
         let other = try await Task.detached { try gate.run(host:"iTerm2",readOnly:true,budget:0.2) { 42 } }.value
         try expectEqual(other,42)
         do { _ = try await slow.value; throw AppError.message("Late result accepted") } catch is AutomationIPC.Failure {}
+        try expectEqual(try gate.permission(host: "Terminal", key: "pid/2", cacheOnly: false) { -1743 }, -1743)
         for _ in 0..<20 {
             try expectThrows(try gate.run(host:"Terminal",readOnly:true,budget:0.05) { 0 })
         }
@@ -245,6 +274,48 @@ extension ApprovalTests {
 }
 
 extension ApprovalTests {
+    func testPermissionInvalidationDuringProbe() async throws {
+        let gate = AutomationIPC()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let first = Task.detached { try gate.permission(host: "Terminal", key: "pid1/get", cacheOnly: false) {
+            entered.signal(); release.wait(); return 0
+        } }
+        while entered.wait(timeout: .now()) != .success { try await Task.sleep(for: .milliseconds(2)) }
+        let result = try gate.run(host: "Terminal", readOnly: true, budget: 1) { 42 }
+        try expectEqual(result, 42, "A running TCC query never occupies the Terminal host slot")
+
+        // A host denial while the old grant is still in flight invalidates
+        // that result and wakes its caller, even before tccd replies.
+        do {
+            _ = try gate.run(host: "Terminal", readOnly: true, budget: 1) { () throws -> Int in
+                throw NSError(domain: NSOSStatusErrorDomain, code: -1744)
+            }
+            throw AppError.message("Expected an AppleEvent permission error")
+        } catch let error as NSError { try expectEqual(error.code, -1744) }
+        do {
+            _ = try await first.value
+            throw AppError.message("A revoked TCC result reached its caller")
+        } catch AutomationIPC.Failure.invalidated {}
+        release.signal()
+        try expectEqual(try gate.permission(host: "Terminal", key: "pid1/get", cacheOnly: false) { -1743 }, -1743)
+        try expectEqual(try gate.permission(host: "Terminal", key: "pid1/get", cacheOnly: true) { 0 }, -1743)
+        try expectEqual(try gate.permission(host: "Terminal", key: "pid2/get", cacheOnly: false) { 0 }, 0)
+        let slow = Task.detached { try gate.permission(host: "Terminal", key: "slow", cacheOnly: false) {
+            entered.signal(); release.wait(); return 0
+        } }
+        while entered.wait(timeout: .now()) != .success { try await Task.sleep(for: .milliseconds(2)) }
+        do {
+            _ = try await slow.value
+            throw AppError.message("The permission caller exceeded its deadline")
+        } catch AutomationIPC.Failure.timeout {}
+        try expectEqual(gate.snapshot().inFlight, 0)
+        release.signal()
+        _ = try gate.permission(host: "Terminal", key: "barrier", cacheOnly: false) { 0 }
+        try expectEqual(try gate.permission(host: "Terminal", key: "slow", cacheOnly: false) { -1743 }, -1743,
+                        "An expired TCC probe must not cache a late grant")
+    }
+
     func testPermissionAndCancelledFlights() async throws {
         let gate = AutomationIPC(cooldown:0.05)
         let entered = DispatchSemaphore(value:0), release = DispatchSemaphore(value:0)
