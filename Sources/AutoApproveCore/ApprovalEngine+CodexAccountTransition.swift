@@ -1419,6 +1419,8 @@ extension ApprovalEngine {
         let diagnosticObservations = await metadata.map { diagnosticRows($0, records: byPID, targets: targets ?? []) }
         var report = RemoteDiagnostics.report(nodeID:nodeID ?? store.value("webNodeID") ?? "local",name:name ?? Host.current().localizedName ?? "Mac",sessions:snapshot.sessions,records:rows,targets:targets,observations:diagnosticObservations,servers:statuses,attachments:journal,transitions:codexAccountTransitionStates,events:eventCopy,permissions:permissions,errors:failures)
         report["guardDecisions"] = guardDecisionCounts
+        report["monitoringActivity"] = monitoringDiagnostics
+        report["inputHeldReasons"] = nativeKeyboardActivity.holdCounts.snapshot
         if let delivery = groupDeliveryCheck(observations: rows == nil ? nil : diagnosticObservations) {
             report["checks"] = ((report["checks"] as? [JSONObject]) ?? []) + [delivery]
             if delivery["state"] as? String == "attention", var summary = report["summary"] as? JSONObject, summary["level"] as? String == "ok" {

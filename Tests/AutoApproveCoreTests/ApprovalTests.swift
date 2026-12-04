@@ -806,6 +806,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Automation IPC: recovery and input take priority, peers stay FIFO, cancellation drains waiters",tests.testAutomationWaiterPriorityAndCancellation),
             ("Automation IPC: revoked permission invalidates in-flight results and new PIDs recheck",tests.testPermissionInvalidationDuringProbe),
             ("Automation IPC: expired keyboard sample retains user priority",tests.testStaleKeyboardSampleRetainsPriority),
+            ("Automation IPC: target-specific keyboard hold diagnostics",tests.testTargetHoldDiagnostics),
             ("Background Codex: confirmed hidden terminals keep working without keyboard timing", tests.testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming),
             ("Background Codex: a reserved answer resumes after focus leaves the original tab", tests.testReservedQuestionResumesWhenUserLeavesTerminal),
             ("Automation IPC: blocked target isolation and late replies",tests.testBlockedAutomationIsolation),

@@ -64,14 +64,33 @@ package final class KeyboardActivitySampler: @unchecked Sendable {
 }
 
 public struct NativeKeyboardActivity:Sendable {
+    /// Process-local counts of target-specific guard decisions. No keystrokes or terminal data are stored.
+    package final class HoldCounts: @unchecked Sendable {
+        enum Reason: String {
+            case writesBlocked = "writes_blocked", samplerNil = "sampler_nil"
+            case targetUnavailable = "target_tty_unavailable", targetBusy = "target_tty_busy"
+            case activeTarget = "active_target", scriptGuard = "jxa_guard"
+        }
+        private let lock = NSLock()
+        private var counts: [String: Int] = [:]
+        package var snapshot: [String: Int] { lock.withLock { counts } }
+        func record(_ reason: Reason) {
+            lock.withLock { counts[reason.rawValue, default: 0] += 1 }
+        }
+    }
+    package let holdCounts = HoldCounts()
     private var sampler: KeyboardActivitySampler?
     public var idleSeconds:@Sendable()->TimeInterval
     public var modifierFlags:@Sendable()->CGEventFlags
     public var frontmostBundle:@Sendable()->String?
-    public var inputTargetTTY:@Sendable(TerminalKind)->String?
+    private var readTarget: @Sendable (TerminalKind) throws -> String?
+    public var inputTargetTTY: @Sendable (TerminalKind) -> String? {
+        get { let read = readTarget; return { try? read($0) } }
+        set { readTarget = newValue }
+    }
     public init(idleSeconds:@escaping @Sendable()->TimeInterval,frontmostBundle:@escaping @Sendable()->String?,modifierFlags:@escaping @Sendable()->CGEventFlags = {[]},inputTargetTTY:@escaping @Sendable(TerminalKind)->String? = {_ in nil}) {
         self.modifierFlags = modifierFlags;self.idleSeconds = idleSeconds;self.frontmostBundle = frontmostBundle
-        self.inputTargetTTY=inputTargetTTY
+        self.readTarget=inputTargetTTY
     }
     public static let inactive = Self(idleSeconds:{.infinity},frontmostBundle:{nil})
     public static let live: Self = {
@@ -98,13 +117,14 @@ public struct NativeKeyboardActivity:Sendable {
         }
         return Self(sampler: sampler, inputTargetTTY: { kind in
             guard kind == .terminal else {return nil}
-            return try? TerminalAppleEvents.keyboardTargetTTY()
+            return try TerminalAppleEvents.keyboardTargetTTY()
         })
     }()
 
-    package init(sampler: KeyboardActivitySampler, inputTargetTTY: @escaping @Sendable (TerminalKind) -> String?) {
+    package init(sampler: KeyboardActivitySampler, inputTargetTTY: @escaping @Sendable (TerminalKind) throws -> String?) {
         self.init(idleSeconds: { sampler.sample()?.idle ?? 0 }, frontmostBundle: { sampler.sample()?.bundle },
-                  modifierFlags: { sampler.sample()?.flags ?? [] }, inputTargetTTY: inputTargetTTY)
+                  modifierFlags: { sampler.sample()?.flags ?? [] })
+        self.readTarget = inputTargetTTY
         self.sampler = sampler
     }
     func prepare(_ terminal:TerminalKind) {
@@ -143,11 +163,31 @@ public struct NativeKeyboardActivity:Sendable {
     }
 
     public func hasPriority(terminal:TerminalKind,tty:String) -> Bool {
-        if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) { return true }
-        if let sampler, sampler.sample() == nil { return ![.pty,.claudeBackground,.unknown].contains(terminal) }
+        if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) {
+            holdCounts.record(.writesBlocked)
+            return true
+        }
+        if let sampler, sampler.sample() == nil {
+            guard ![.pty,.claudeBackground,.unknown].contains(terminal) else { return false }
+            holdCounts.record(.samplerNil)
+            return true
+        }
         guard hasPriority(terminal:terminal) else {return false}
-        guard let active=inputTargetTTY(terminal),active.hasPrefix("/dev/") else {return true}
-        if let sampler, sampler.sample() == nil { return true }
+        let active: String?
+        do { active = try readTarget(terminal) }
+        catch AutomationIPC.Failure.busy {
+            holdCounts.record(.targetBusy)
+            return true
+        } catch { active = nil }
+        guard let active, active.hasPrefix("/dev/") else {
+            holdCounts.record(.targetUnavailable)
+            return true
+        }
+        if let sampler, sampler.sample() == nil {
+            holdCounts.record(.samplerNil)
+            return true
+        }
+        if active == tty { holdCounts.record(.activeTarget) }
         return active == tty
     }
     public func hasPriority(terminal:TerminalKind) -> Bool {

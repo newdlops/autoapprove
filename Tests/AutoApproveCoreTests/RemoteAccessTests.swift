@@ -1089,6 +1089,10 @@ extension ApprovalTests {
         defer { engine.stop() }
         engine.updateDiscovery(sessions, records: records)
         let report = await engine.diagnostics(nodeID: "fixture", name: "fixture")
+        let monitoring = report["monitoringActivity"] as? JSONObject
+        try expectEqual(monitoring?["running"] as? Bool, false)
+        try expectEqual(monitoring?["assertionActive"] as? Bool, false)
+        try expectEqual(report["inputHeldReasons"] as? [String: Int], [:])
         let rows = report["sessions"] as? [JSONObject] ?? []
         for (index, original) in sessions.enumerated() {
             try expectEqual(rows.first { $0["id"] as? String == original.id }?["threadIdentified"] as? Bool, index == 0)

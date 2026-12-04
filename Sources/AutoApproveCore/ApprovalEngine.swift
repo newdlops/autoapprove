@@ -524,6 +524,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var screenPollTasks: [ScreenHost: Task<Void, Never>] = [:]
     private let monitoring = MonitoringActivity()
     package var sessionMonitoringActivity: NSObjectProtocol? { monitoring.token }
+    var monitoringDiagnostics: JSONObject { monitoring.diagnostics }
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
     var unchangedScreenReads: [ScreenHost: Int] = [:]
     // Each session keeps its own monitor cadence. One question screen must not

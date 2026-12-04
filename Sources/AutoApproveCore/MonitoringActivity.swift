@@ -2,10 +2,14 @@ import Foundation
 
 /// The last monitor to stop releases the single process activity. Idle system sleep stays available.
 @MainActor package final class MonitoringActivity {
-    package enum Source: CaseIterable { case screen, hookListener, claudeHooks, hookWait, managedServer, codexApprovals, osPermissions, groupDelivery, mailbox }
+    package enum Source: String, CaseIterable { case screen, hookListener, claudeHooks, hookWait, managedServer, codexApprovals, osPermissions, groupDelivery, mailbox }
     private var sources: Set<Source> = []
     package private(set) var token: NSObjectProtocol?
     private var running = false
+
+    package var diagnostics: JSONObject {
+        ["running": running, "assertionActive": token != nil, "sources": sources.map(\.rawValue).sorted()]
+    }
 
     package init() {}
 

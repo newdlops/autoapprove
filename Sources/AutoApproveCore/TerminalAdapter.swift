@@ -808,6 +808,7 @@ public enum TerminalAdapter {
         if NativeKeyboardActivity.live.hasPriority(terminal: .terminal, tty: tty) { return .inputHeld }
         let result = try javascript(approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit))
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
+        if delivery == .inputHeld { NativeKeyboardActivity.live.holdCounts.record(.scriptGuard) }
         return delivery
     }
 

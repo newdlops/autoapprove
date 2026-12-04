@@ -181,6 +181,8 @@ extension ApprovalTests {
         monitor.start()
         for source in MonitoringActivity.Source.allCases {
             monitor.set(source, active: true)
+            try expectEqual(monitor.diagnostics["sources"] as? [String], [source.rawValue])
+            try expectEqual(monitor.diagnostics["assertionActive"] as? Bool, true)
             guard let token = monitor.token else { throw AppError.message("Missing activity for \(source)") }
             monitor.set(source, active: true)
             try expect(monitor.token === token)
@@ -191,6 +193,7 @@ extension ApprovalTests {
             }
             monitor.set(source, active: false)
             try expect(monitor.token == nil)
+            try expectEqual(monitor.diagnostics["assertionActive"] as? Bool, false)
         }
         engine.stop()
         try expect(engine.sessionMonitoringActivity == nil)
@@ -476,9 +479,32 @@ extension ApprovalTests {
         try expect(provider.sample() != nil)
         clock.advance()
         try expect(provider.sample() == nil)
+        let keyboard = NativeKeyboardActivity(sampler: provider, inputTargetTTY: { _ in nil })
+        try expect(keyboard.hasPriority(terminal: .terminal, tty: "/dev/fixture"))
+        try expectEqual(keyboard.holdCounts.snapshot, ["sampler_nil": 1])
         try await Task.sleep(for:.milliseconds(50))
         try expect(provider.sample() == nil)
         clock.lock.withLock { clock.time += 10 }
+    }
+
+    func testTargetHoldDiagnostics() async throws {
+        let sampler = KeyboardActivitySampler {
+            .init(idle: 0.1, flags: [], bundle: "com.apple.Terminal")
+        }
+        var keyboard = NativeKeyboardActivity(sampler: sampler) { _ in throw AutomationIPC.Failure.busy }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while sampler.sample() == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try expect(sampler.sample() != nil)
+        let target = "/dev/fixture"
+        try expect(keyboard.hasPriority(terminal: .terminal, tty: target))
+        keyboard.inputTargetTTY = { _ in nil }
+        try expect(keyboard.hasPriority(terminal: .terminal, tty: target))
+        keyboard.inputTargetTTY = { _ in target }
+        try expect(keyboard.hasPriority(terminal: .terminal, tty: target))
+        try expectFalse(keyboard.hasPriority(terminal: .terminal, tty: "/dev/other"))
+        try expectEqual(keyboard.holdCounts.snapshot, ["target_tty_busy": 1, "target_tty_unavailable": 1, "active_target": 1])
     }
 
     func testBackgroundTerminalPreservesAutomationWithoutKeyboardTiming() throws {
