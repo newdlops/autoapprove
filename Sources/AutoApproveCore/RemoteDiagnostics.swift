@@ -30,26 +30,74 @@ public enum RemoteDiagnostics {
         // destination shell still witnesses an unfinished migration.
         return state.phase != .review && state.phase != .connected && live.contains(state.context.shell.key)
     }
+    static func isTemporaryHome(_ home: String) -> Bool {
+        let roots = ["/tmp", "/private/tmp", FileManager.default.temporaryDirectory.path]
+        let path = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
+        return roots.contains {
+            let root = URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+            return path.hasPrefix(root + "/")
+        }
+    }
+
+    static func serverHomes(defaultHome: String, active: Set<String>, historical: Set<String>) -> [String] {
+        func exists(_ home: String) -> Bool {
+            var directory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: home, isDirectory: &directory) && directory.boolValue
+        }
+        var homes = active.sorted()
+        if active.contains(defaultHome) || exists(defaultHome) {
+            homes.removeAll { $0 == defaultHome }
+            homes.insert(defaultHome, at: 0)
+        }
+        let confirmed = Set(homes)
+        homes += historical.subtracting(confirmed).filter(exists).sorted()
+        return homes
+    }
+
     public static func report(nodeID:String,name:String,sessions:[AgentSession],records:[ProcessRecord]?,
-                              targets:[CodexAccountTransitionTarget]?,servers:[String:CodexManagedServerStatus],
+                              targets:[CodexAccountTransitionTarget]?,observations:[SessionGroupLiveSession]? = nil,servers:[String:CodexManagedServerStatus],
                               attachments:[CodexSessionAttachment],transitions:[String:CodexAccountTransitionState],
                               events:[AuditEvent],permissions:[JSONObject],errors:[String]=[],userHome:String=NSHomeDirectory()) -> JSONObject {
         func safe(_ text:String)->String {Self.text(text,userHome:userHome,limit:240)}
         let live=records.map{Set($0.map(\.key))},index=ProcessDiscovery.index(records ?? [])
         let active=Array(sessions.filter{$0.agent == .codex && $0.phase != .ended}.prefix(50))
+        let activePIDs = Set(active.map(\.pid))
+        var hasIndependentWork = Set<Int32>()
+        for child in records ?? [] where !activePIDs.isEmpty {
+            for parent in ProcessDiscovery.ancestors(of: child.parent, byPID: index)
+                where activePIDs.contains(parent.pid) && !hasIndependentWork.contains(parent.pid) {
+                if CodexSessionAttachment.independentDescendant(child, of: parent) { hasIndependentWork.insert(parent.pid) }
+            }
+        }
         let permissionRows:[JSONObject]=permissions.prefix(8).map {row in ["id":safe(row["id"] as? String ?? "unknown"),"label":safe(row["label"] as? String ?? "권한"),"state":["ok","attention","unavailable"].contains(row["state"] as? String ?? "") ? row["state"] as! String:"unavailable","detail":safe(row["detail"] as? String ?? "")] }
         let sessionRows:[JSONObject]=active.map {session in
-            let process=index[session.pid],same=process?.key==session.id && "/dev/"+(process?.tty ?? "")==session.tty
-            let target=same ? targets?.first(where:{$0.witnesses.contains(where:{$0.pid==session.pid && $0.started==session.started && $0.tty==session.tty})}):nil
+            let process=index[session.pid],same=process?.key==session.id && process?.started==session.started && process?.agent == .codex && "/dev/"+(process?.tty ?? "")==session.tty
+            let matches = same ? (targets ?? []).filter { target in
+                target.witnesses.contains { $0.pid == session.pid && $0.started == session.started && $0.tty == session.tty }
+            } : []
+            let target = matches.count == 1 ? matches.first : nil
+            let identified: Bool
+            if let observations {
+                identified = same && matches.count <= 1 && observations.contains { row in
+                    row.id == session.id && row.session.pid == session.pid && row.session.started == session.started &&
+                    row.session.tty == session.tty && row.session.cwd == session.cwd && !row.providerIdentityAmbiguous &&
+                    row.providerHome != nil && (target == nil || row.providerHome == target?.home) &&
+                    row.conversationID.flatMap(UUID.init(uuidString:)) != nil
+                }
+            } else {
+                let ids = Set(target?.witnesses.filter { $0.pid == session.pid && $0.started == session.started && $0.tty == session.tty }
+                    .compactMap { $0.threadID.flatMap(UUID.init(uuidString:)) } ?? [])
+                identified = same && ids.count == 1
+            }
             let parents=process.map{ProcessDiscovery.ancestors(of:$0.parent,byPID:index)} ?? []
             let shell=parents.first(where:{$0.tty==process?.tty && SessionExitRecovery.isShell($0)})
             let login=parents.first(where:{$0.tty==process?.tty && ($0.executable as NSString).lastPathComponent=="login"})
             var row:JSONObject=["id":session.id,"project":Self.text(session.project,userHome:userHome,limit:100),"pid":Int(session.pid),"tty":safe(session.tty),"phase":session.phase.rawValue,
                 "connection":target==nil ? "unverified":"managed","detail":target==nil ? "이 실행의 관리형 서버 연결 증거를 확인하지 못했습니다.":"원본 PID·시작·TTY와 서버 연결 증거를 확인했습니다.",
                 "parentShell":shell.map{safe(($0.executable as NSString).lastPathComponent)} ?? (login==nil ? "확인 불가":"login 직접 실행"),
-                "threadIdentified":target?.witnesses.first(where:{$0.pid==session.pid})?.threadID != nil || attachments.contains(where:{$0.context.session.id==session.id && $0.context.conversationID != nil})]
+                "threadIdentified":identified]
             if let target {row["serverID"]=homeID(target.home)}
-            if same,let process {row["process"]=["parentPID":Int(process.parent),"processGroup":Int(process.processGroup),"foregroundGroup":Int(process.foregroundGroup),"foreground":process.isForeground,"started":safe(process.started),"independentChildWork":CodexSessionAttachment.hasIndependentChildWork(process:process,records:records ?? [])] as JSONObject}
+            if same,let process {row["process"]=["parentPID":Int(process.parent),"processGroup":Int(process.processGroup),"foregroundGroup":Int(process.foregroundGroup),"foreground":process.isForeground,"started":safe(process.started),"independentChildWork":hasIndependentWork.contains(process.pid)] as JSONObject}
             return row
         }
         let plans=Array(attachments.sorted{$0.context.session.pid<$1.context.session.pid}.prefix(50))

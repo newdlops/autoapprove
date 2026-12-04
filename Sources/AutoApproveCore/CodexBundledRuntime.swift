@@ -23,16 +23,15 @@ enum CodexBundledRuntime {
         }
     }
     private struct Package:Decodable {let version:String,target:String,entrypoint:String}
-    fileprivate struct Identity:Equatable,Sendable {
+    struct Identity:Hashable,Sendable {
         let device:dev_t,inode:ino_t,size:off_t,seconds:Int,nanos:Int,changeSeconds:Int,changeNanos:Int
         init(_ info:stat){device=info.st_dev;inode=info.st_ino;size=info.st_size;seconds=info.st_mtimespec.tv_sec;nanos=info.st_mtimespec.tv_nsec;changeSeconds=info.st_ctimespec.tv_sec;changeNanos=info.st_ctimespec.tv_nsec}
     }
-    private struct VerifiedFile: Equatable {
+    private struct VerifiedFile: Hashable {
         let identity: Identity
         let digest: String
     }
-    private static let digestLock = NSLock()
-    private static var verifiedLargeFiles: [String: VerifiedFile] = [:]
+    private static let verifiedLargeFiles = CodexInspectionCache<VerifiedFile, Bool>()
 
     struct Installation:Sendable {
         let executable:String
@@ -93,28 +92,27 @@ enum CodexBundledRuntime {
             try Task.checkCancellation()
             let cacheable = before.st_size > 1_048_576 && relative != "codex-package.json"
             let verified = VerifiedFile(identity: Identity(before), digest: expected)
-            if cacheable, digestLock.withLock({ verifiedLargeFiles[path] == verified }) {
-                identities[path] = verified.identity
-                continue
-            }
-            let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:false)
-            var hash=SHA256(),count=0,metadata=Data()
-            while let chunk=try handle.read(upToCount:1_048_576),!chunk.isEmpty {
-                try Task.checkCancellation()
-                count+=chunk.count;guard count<=before.st_size else{throw failure}
-                hash.update(data:chunk)
-                if relative=="codex-package.json" {guard count<=1_048_576 else{throw failure};metadata.append(chunk)}
-            }
-            guard count==before.st_size,fstat(fd,&after)==0,Identity(before)==Identity(after),
-                  hash.finalize().map({String(format:"%02x",$0)}).joined()==expected else{throw failure}
-            if cacheable {
-                digestLock.withLock {
-                    if verifiedLargeFiles.count >= 64 { verifiedLargeFiles.removeAll(keepingCapacity: true) }
-                    verifiedLargeFiles[path] = verified
+            func readVerified() throws -> Data {
+                let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:false)
+                var hash=SHA256(),count=0,metadata=Data()
+                while let chunk=try handle.read(upToCount:1_048_576),!chunk.isEmpty {
+                    try Task.checkCancellation()
+                    count+=chunk.count;guard count<=before.st_size else{throw failure}
+                    hash.update(data:chunk)
+                    if relative=="codex-package.json" {guard count<=1_048_576 else{throw failure};metadata.append(chunk)}
                 }
+                guard count==before.st_size,fstat(fd,&after)==0,Identity(before)==Identity(after),
+                      hash.finalize().map({String(format:"%02x",$0)}).joined()==expected else{throw failure}
+                return metadata
             }
-            identities[path]=Identity(before)
-            if relative=="codex-package.json" {packageData=metadata}
+            if cacheable {
+                _ = try verifiedLargeFiles.get(verified) { _ = try readVerified(); return true }
+            } else {
+                let metadata = try readVerified()
+                if relative=="codex-package.json" {packageData=metadata}
+            }
+            guard fstat(fd,&after)==0,Identity(after)==verified.identity else{throw failure}
+            identities[path]=verified.identity
         }
         guard let packageData else{throw failure}
         let package=try JSONDecoder().decode(Package.self,from:packageData)

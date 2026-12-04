@@ -269,6 +269,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var manualGoalHoldCache:[String:String]=[:]
     private var clearingCodexQueues = Set<String>()
     var replyingQuestions = Set<String>()
+    private var questionWriters: [String: RemoteTerminalChangeSignal] = [:]
     var sendingMessages = Set<String>()
     struct GroupTaskBadge {
         var task: SessionGroupBadge.TaskState?
@@ -299,7 +300,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupMailboxStore: SessionGroupMailbox?
     var groupWaitTimer: Task<Void, Never>?
     let groupMailboxSignal = RemoteTerminalChangeSignal()
-    var groupMailboxIdleSessions: Set<String> = []
+    // A new transition during an awaited delivery must survive settlement of the old one.
+    var groupMailboxIdleSessions: [String: (generation: UUID, retryAt: Date)] = [:]
+    var groupMailboxLastFailure: (reason: String, at: Date)?
     var clearingMessageGroups = Set<UUID>()
     var messageClearRevisions: [UUID: UUID] = [:]
     var groupMailboxTask: Task<Void, Never>?
@@ -324,7 +327,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     public var groupMailboxReminderInterval: TimeInterval = 120
     /// Retry timer for a message held because its recipient is busy; the idle signal normally comes first.
-    public var groupMailboxHeldFallback: TimeInterval = 300
+    public var groupMailboxHeldFallback: TimeInterval = 40
     /// How often the loop parks messages for removed members and tells senders about stalled messages.
     public var groupMailboxHousekeepingInterval: TimeInterval = 60
     var groupHousekeepingAt = Date.distantPast
@@ -576,6 +579,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var enabled = false
         var permissionBlocked = false
         var retryAfter = Date.distantPast
+        var lastIPCReadDelay: Date?
         var admissionMisses = 0
         var batchSize = RemoteTerminalPolling.BatchSize()
     }
@@ -674,11 +678,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     @Published public internal(set) var codexAccountTransitionNotice: String?
     public var codexAccountTransitionHeld: Bool { codexAccountTransitionStates.values.contains(where: \.held) }
     let codexAccountTransitionServices: CodexAccountTransitionServices
+    let diagnosticServerReads = CodexServerStatusReads()
     let codexManagedServerServices:CodexManagedServerServices
     let codexAccountInspectionServices:CodexAccountInspectionServices
     var codexAccountInspectionTasks:[String:(id:UUID,task:Task<CodexAccountInspection,Error>)]=[:]
     var codexAccountInspectionEpochs:[String:UUID]=[:]
     @Published public internal(set) var codexSessionAttachmentNotice:String?
+    private var restoredCodexHomesPending = true
     var codexSessionAttachments:[String:CodexSessionAttachment]=[:] { didSet { codexHoldRevision &+= 1 } }
     var codexAttachmentWaitReasons:[String:String]=[:]
     var codexAttachmentToolHostGrants:[String:[String:[ProcessRecord]]]=[:]
@@ -691,6 +697,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var codexManagedServerAutomaticTask:Task<Void,Never>?
     var codexManagedServerAutomaticHomes:Set<String>=[]
     var codexManagedServerStartTask:Task<CodexManagedServerStatus,Error>?
+    let usesLiveDiagnosticTargets: Bool
     let codexAccountTargetReader: @Sendable ([ProcessRecord]) async throws -> [CodexAccountTransitionTarget]
     let codexAccountProcessReader: @Sendable () throws -> [ProcessRecord]
     var codexAccountCoordinators: [String: CodexAccountTransitionCoordinator] = [:]
@@ -835,7 +842,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 codexManagedServers:CodexManagedServerServices = .live,diagnosticServices:CodexDiagnosticServices = .live,
                 codexAccountInspections:CodexAccountInspectionServices?=nil) throws {
         self.codexDiagnostics=CodexDiagnostics(services:diagnosticServices)
-        if processReader==nil {self.diagnosticEnvironment={ProcessEnvironment.read($0)}}
+        usesLiveDiagnosticTargets = codexAccountTargets == nil && processReader == nil
+        if let codexGroupEnvironment { self.diagnosticEnvironment = codexGroupEnvironment }
+        else if processReader==nil {self.diagnosticEnvironment={ProcessEnvironment.read($0)}}
         else {self.diagnosticEnvironment={_ in nil}}
         self.codexManagedServerServices=codexManagedServers
         self.codexAccountInspectionServices=codexAccountInspections ?? (processReader==nil ? .live:.inactive)
@@ -1173,6 +1182,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
     public func stop() {
+        for signal in questionWriters.values { signal.notify() }
         for task in tabLabelRetries.values { task.cancel() }
         tabLabelRetries.removeAll()
         pendingTabLabels.removeAll()
@@ -1188,6 +1198,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupConversationStarts.removeAll()
         groupReadScreens.removeAll()
         groupMCPIdentities.removeAll()
+        invalidatedGroupConversationIDs.removeAll()
         cohortExecutionTasks.values.forEach{$0.cancel()};cohortExecutionTasks.removeAll()
         goalRecoveryTask?.cancel();goalRecoveryTask=nil
         appUpdates.stop(); updateReceiver.stop()
@@ -2371,10 +2382,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let home: String?
         var contradictedRollout: UUID? = nil
         var terminalName: String? = nil
+        var fromMCP = false
+
+        func matches(_ current: AgentSession, home observedHome: String?) -> Bool {
+            session.id == current.id && session.agent == current.agent && session.pid == current.pid &&
+                session.started == current.started && session.tty == current.tty && session.cwd == current.cwd &&
+                (observedHome == nil || home == nil || observedHome == home)
+        }
     }
+    var invalidatedGroupConversationIDs: [String: Set<UUID>] = [:]
     var mailboxIdentityRetryAfter: [String: Date] = [:]
     var groupStatusIdentities: [String: GroupStatusIdentity] = [:]
     struct GroupMCPIdentity {
+        let pid: Int32
+        let started: String
         let runtimeID: String
         let tty: String
         let cwd: String
@@ -2400,6 +2421,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     var groupMCPIdentities: [String: GroupMCPIdentity] = [:]
+    package var groupMCPClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     static let groupMCPIdentityLifetime: TimeInterval = 120
     static let missingCodexGroupIdentity = "로컬 대화 기록과 MCP 호출 정보로 이 터미널의 ID를 확인할 수 없습니다. 세션 ID 갱신을 실행하면 원래 탭의 새 /status 응답을 확인합니다."
     let sessionMetadataReads = SessionMetadataReads()
@@ -2909,6 +2931,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var interactive: [String: String] = [:]
         var activities: [String: ClaudeSessionActivity] = [:]
         for entry in registrations where entry.kind != "bg" {
+            if let status = entry.status, ClaudeSessionRegistration.acceptsPrompt(status),
+               !(claudeRegistryStatus[entry.processID].map(ClaudeSessionRegistration.acceptsPrompt) ?? false) {
+                wakeGroupMailbox(entry.processID)
+            }
             interactive[entry.processID] = entry.status
             activities[entry.processID] = entry.activity
             if let activity = entry.activity, activity.status == "waiting", activity.waitingFor == "permission prompt",
@@ -2955,9 +2981,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 session.pendingSummary = nil; session.pendingRequestID = nil; session.pendingInTerminal = false
             default: continue
             }
+            let becameIdle = phase == .idle && session.phase != .idle
             session.providerID = activity.providerID
             session.setPhase(phase, detail: detail, at: activity.changedAt)
             sessions[id] = session
+            if becameIdle { wakeGroupMailbox(id) }
             recoveredClaudeStates.insert(id)
         }
         for id in recoveredClaudeStates.subtracting(observed) {
@@ -3395,10 +3423,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if sessionIDs != nil && codexTargets.isEmpty { return (0, false) }
         let updates = await codexQuestions.collect(codexTargets, partial: sessionIDs != nil)
         guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return nil }
-        let bindings=Dictionary(uniqueKeysWithValues:codexTargets.map {($0.id,$0.codexApprovalBinding?.threadID)})
-        updateCodexQuestions(updates.filter {
-            (automationEpochs[$0.sessionID] ?? automationDefaultEpoch) == automationRuntime.epoch($0.sessionID)
-                && (bindings[$0.sessionID] ?? nil) == sessions[$0.sessionID]?.codexApprovalBinding?.threadID
+        let originals = Dictionary(uniqueKeysWithValues: codexTargets.map { ($0.id, $0) })
+        updateCodexQuestions(updates.filter { update in
+            let id = update.sessionID
+            guard let original = originals[id], let current = sessions[id], current.phase != .ended else { return false }
+            return (automationEpochs[id] ?? automationDefaultEpoch) == automationRuntime.epoch(id)
+                && original.pid == current.pid && original.started == current.started && original.tty == current.tty
+                && original.cwd == current.cwd && original.codexApprovalBinding?.threadID == current.codexApprovalBinding?.threadID
         })
         let responsive = codexTargets.contains { target in
             guard let current = sessions[target.id] else { return false }
@@ -4083,16 +4114,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     /// Modal and history questions share a writer per session. This is separate
     /// from their durable request receipts: different calls can have identical text.
-    private func reserveQuestionWriter(_ sessionID: String) async throws -> @MainActor () -> Void {
-        let key = "autoQuestionWriter:" + sessionID
-        let signal = remoteTerminalChanges[sessionID] ?? RemoteTerminalChangeSignal()
-        remoteTerminalChanges[sessionID] = signal
-        while !replyingQuestions.insert(key).inserted {
-            let observation = signal.observe()
+    package func reserveQuestionWriter(_ sessionID: String, timeout: TimeInterval = 20) async throws -> @MainActor () -> Void {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while let owner = questionWriters[sessionID] {
             try Task.checkCancellation()
-            await observation.waitForChange()
+            guard !remoteInputStopped else { throw CancellationError() }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            await owner.observe(initiallyPending: false).waitForChange(timeout: remaining)
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw AppError.message("이 세션의 앞선 질문 응답이 끝나지 않아 대기 시간이 지났습니다.")
+            }
         }
-        return { self.replyingQuestions.remove(key); signal.notify() }
+        try Task.checkCancellation()
+        guard !remoteInputStopped else { throw CancellationError() }
+        let owner = RemoteTerminalChangeSignal(), key = "autoQuestionWriter:" + sessionID
+        questionWriters[sessionID] = owner
+        replyingQuestions.insert(key)
+        return {
+            guard self.questionWriters[sessionID] === owner else { return }
+            self.questionWriters.removeValue(forKey: sessionID)
+            self.replyingQuestions.remove(key)
+            owner.notify()
+        }
     }
 
     /// Queuing acknowledges receipt, not delivery to the running turn.
@@ -4201,6 +4245,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
     }
 
+    nonisolated package static func observationIsCurrent(age: TimeInterval, ipcDelayed: Bool) -> Bool {
+        age <= 10 || (ipcDelayed && age < 25)
+    }
+
     public func updateDiscovery(_ found: [AgentSession], records: [ProcessRecord], directories: [String: String] = [:], claudeRegistrations: [ClaudeSessionRegistration]? = nil, agyIDs: [String: String] = [:]) {
         let privateTTYs=agentAccounts.privateTTYs
         let found=found.filter{!privateTTYs.contains($0.tty)}
@@ -4210,6 +4258,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let recordsChanged = !bridges.isEmpty && self.records != records
         let previousSessions = sessions
         self.records = records
+        if restoredCodexHomesPending, !records.isEmpty {
+            restoredCodexHomesPending = false
+            pruneRestoredCodexHomes(records)
+        }
         let codexPIDs = Set(found.lazy.filter { $0.agent == .codex }.map(\.pid))
         foregroundCodexSessions = Set(records.lazy.filter { codexPIDs.contains($0.pid) && $0.isForeground }.map(\.key))
         let managed = found.filter { value in
@@ -4251,15 +4303,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         var recoveryProcesses: [Int32:ProcessRecord]?
         for var session in managed {
-            if var existing = sessions[session.id] {
+            let discoveredDirectory = directories[session.id] ?? session.cwd
+            if var existing = sessions[session.id], existing.pid == session.pid, existing.started == session.started,
+               existing.agent == session.agent {
                 existing.tty = session.tty
                 if existing.bridgeID == nil { existing.terminal = session.terminal }
                 existing.hostName = session.hostName; existing.hostBundleID = session.hostBundleID; existing.orcaHandle = session.orcaHandle
                 existing.tmuxHandle = session.tmuxHandle
                 session = existing
             }
-            if let cwd = directories[session.id], !cwd.isEmpty, session.cwd != cwd {
-                session.cwd = cwd; session.gitBranch = nil
+            if !discoveredDirectory.isEmpty, session.cwd != discoveredDirectory {
+                session.cwd = discoveredDirectory; session.gitBranch = nil
             }
             if session.phase == .ended {
                 session.setPhase(.unknown, detail: "새 상태를 확인하고 있습니다.")
@@ -4279,12 +4333,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if let event = agyEvents[session.id] { applyAgyState(event, to: &session) }
                 else { session.providerID = agyIDs[session.id] }
             }
+            if let old = sessions[session.id],
+               old.pid != session.pid || old.started != session.started || old.tty != session.tty || old.cwd != session.cwd || old.agent != session.agent {
+                discardGroupMCPIdentities(for: session.id)
+                groupStatusIdentities.removeValue(forKey: session.id)
+                groupConnectionObservation = nil
+                groupConversationStarts.removeValue(forKey: session.id)
+                if old.pid != session.pid || old.started != session.started {
+                    invalidatedGroupConversationIDs.removeValue(forKey: session.id)
+                }
+            }
             if sessions[session.id] != session { sessions[session.id] = session }
             rememberExitContext(session,records:records,byPID:&recoveryProcesses)
         }
         for key in Array(sessions.keys) where key.hasPrefix("process:") && !live.contains(key) {
             let newlyEnded = sessions[key]?.phase != .ended
-            if newlyEnded { prepareExitRecovery(key); discardGroupMCPIdentities(for: key) }
+            if newlyEnded {
+                prepareExitRecovery(key)
+                discardGroupMCPIdentities(for: key)
+                groupStatusIdentities.removeValue(forKey: key)
+                invalidatedGroupConversationIDs.removeValue(forKey: key)
+                groupConnectionObservation = nil
+                groupConversationStarts.removeValue(forKey: key)
+            }
             sessions[key]?.setPhase(.ended, detail: "프로세스가 종료되었습니다."); sessions[key]?.channel = .none; sessions[key]?.automatic = false
             if sessions[key]?.queuedQuestions?.isEmpty == false { invalidateDuplicateQuestionIDs() }
             sessions[key]?.queuedQuestions = []; sessions[key]?.codexQuestionsError = nil
@@ -4304,7 +4375,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
         }
         for (id, observed) in screenObservedAt where Date().timeIntervalSince(observed) > 10 {
-            if sessions[id]?.channel != .hook {
+            if let session = sessions[id], session.channel != .hook {
+                if let host = ScreenHost(kind: session.terminal), screenAdapters[host]?.usesHostIPC == true,
+                   let connection = screenConnections[host], connection.enabled, !connection.permissionBlocked,
+                   connection.lastIPCReadDelay.map({ $0 >= observed }) == true || AutomationIPC.shared.cooldownRemaining(host.title) > 0,
+                   Self.observationIsCurrent(age: Date().timeIntervalSince(observed), ipcDelayed: true) {
+                    continue
+                }
                 sessions[id]?.setPhase(.unknown, detail: "새 화면을 받지 못해 현재 상태를 확인할 수 없습니다.")
                 screens.removeValue(forKey: id); activityTrackers.removeValue(forKey: id)
             }
@@ -4700,6 +4777,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func markMonitorReadDelayed(_ id: String, host: ScreenHost, now: TimeInterval) {
         guard sessions[id]?.channel == host.channel else { return }
+        let observed = screenObservedAt[id]
+        let ipcDelay = screenAdapters[host]?.usesHostIPC == true
+        if ipcDelay { screenConnections[host]?.lastIPCReadDelay = Date() }
         let firstMiss = automationNeedsFreshScreen.insert(id).inserted && screenReadSucceeded.contains(id)
         let recent = screenReadSucceeded.contains(id) && lastConfirmedScreenRead[id].map { now - $0 < 20 } == true
         if !firstMiss && !recent {
@@ -4707,6 +4787,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             screenReadSucceeded.remove(id)
         }
         clearScreen(id, keepRemote: true, preserveSummary: true)
+        // Retain only the observation time for discovery. The old approval frame is invalid.
+        if ipcDelay { screenObservedAt[id] = observed }
     }
 
     private func performScreenRead(_ host: ScreenHost, connection: ScreenConnection, adapter: ScreenHostAdapter,
@@ -4949,6 +5031,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             guard screenConnections[host]?.enabled == true, screenConnections[host]?.connectID == connection.connectID else { return nil }
             let reason = (error as? AutomationIPC.ReadNotStarted)?.reason ?? (error as? AutomationIPC.Failure)
             if error is AutomationIPC.ReadNotStarted || reason == .open || reason == .busy {
+                if adapter.usesHostIPC, reason == .busy || reason == .open || reason == .timeout {
+                    screenConnections[host]?.lastIPCReadDelay = Date()
+                }
                 screenConnections[host]?.admissionMisses = reason == .busy ? min(connection.admissionMisses + 1, 2) : 0
                 screenConnections[host]?.retryAfter = Date().addingTimeInterval(AutomationIPC.shared.readRetryDelay(host.title))
                 return nil
@@ -5228,8 +5313,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     applyAgyState(state, to: &session)
                     sessions[agent.key] = session
                     if event.hookEventName == .stop, state.isIdle {
-                        groupMailboxIdleSessions.insert(agent.key)
-                        scheduleGroupMailboxDelivery()
+                        wakeGroupMailbox(agent.key)
                         if event.terminationReason == "NO_TOOL_CALL", let path = event.transcriptPath,
                            let groups = try? SessionGroupStore(directory: paths.directory).load(),
                            groups.contains(where: { group in group.members.contains { $0.agent == .agy && $0.conversationID.lowercased() == state.conversationId } }),
@@ -5487,13 +5571,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let enteredWelcome = previousFrame.map { frame in
                 !frame.raw.prefix(1024).contains(">_ OpenAI Codex (v") || !CodexStatusIdentity.isWelcomeReset(frame.raw)
             } == true
-            if enteredWelcome { observeManualCodexClear(session) }
+            let clearReceipt = groupStatusIdentities[sessionID]
+            let receiptAlreadyCoversWelcome = clearReceipt?.contradictedRollout != nil &&
+                groupConversationStarts[sessionID]?.id == clearReceipt?.conversationID.lowercased() &&
+                (previousFrame?.observedAt ?? .distantPast) < (groupConversationStarts[sessionID]?.since ?? .distantPast)
+            if enteredWelcome && !receiptAlreadyCoversWelcome { observeManualCodexClear(session) }
             profileConversationQueries.removeValue(forKey: sessionID)
             profileConversations.removeValue(forKey: sessionID)
             // On reconnect the very first frame can be the welcome screen left by the recorded clear.
             // Invalidate that receipt only on an observed transition into a new welcome screen.
-            if groupStatusIdentities[sessionID]?.contradictedRollout == nil || enteredWelcome {
+            if clearReceipt?.contradictedRollout == nil || (enteredWelcome && !receiptAlreadyCoversWelcome) {
+                if enteredWelcome, let previous = (groupStatusIdentities[sessionID]?.conversationID ?? groupConversationStarts[sessionID]?.id).flatMap(UUID.init(uuidString:)) {
+                    invalidatedGroupConversationIDs[sessionID, default: []].insert(previous)
+                }
                 groupStatusIdentities.removeValue(forKey: sessionID)
+                groupConversationStarts[sessionID] = (nil, now)
+                groupConnectionObservation = nil
             }
             discardGroupMCPIdentities(for: sessionID)
         }
@@ -6254,8 +6347,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // source; waking the delivery loop here replaces retrying held messages on a timer.
         let before = sessions[id]?.phase
         defer {
-            if groupMailboxTask != nil, before != .idle, sessions[id]?.phase == .idle {
-                groupMailboxIdleSessions.insert(id); groupMailboxSignal.notify()
+            if before != .idle, sessions[id]?.phase == .idle {
+                wakeGroupMailbox(id)
             }
         }
         var activity = observed

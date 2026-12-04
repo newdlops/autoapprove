@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if DEBUG
 @testable import AutoApproveCore
 #else
@@ -7,6 +8,104 @@ import AutoApproveCore
 import CSQLite
 
 extension ApprovalTests {
+    @MainActor func testGroupMailboxAdmissionAndRecovery() async throws {
+        let directory = URL(fileURLWithPath: "/private/tmp/aa-mail-wake-" + UUID().uuidString.prefix(8))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("""
+        105501 1 fixture501 105501 105501 Wed Oct 28 12:00:00 2026 /fixture/claude
+        105502 1 fixture502 105502 105502 Wed Oct 28 12:00:00 2026 /fixture/claude
+        """)
+        let sessions = records.map { AgentSession(id: $0.key, agent: .claude, pid: $0.pid, started: $0.started,
+                                                  tty: "/dev/" + $0.tty, cwd: "/fixture", terminal: .iterm) }
+        let receiver = sessions[1], ids = Dictionary(uniqueKeysWithValues: records.map { ($0.pid, UUID().uuidString) })
+        let writer = GroupTerminalWriter(), terminal = GroupLineTerminal()
+        terminal.needsEnter = false
+        let empty = "───────────────\n❯ \n───────────────\n? for shortcuts"
+        let draft = "───────────────\n❯ unfinished text\n───────────────\n? for shortcuts"
+        for session in sessions { writer.show(empty, on: session.tty) }
+        terminal.setStatus(receiver.pid, "busy")
+        let registry: @Sendable ([ProcessRecord]) -> [ClaudeSessionRegistration] = { rows in
+            rows.map { .init(processID: $0.key, kind: "interactive", sessionID: ids[$0.pid], status: terminal.status($0.pid)) }
+        }
+        var adapter = ScreenHostAdapter(screens: { targets in
+            TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: writer.screen($0.tty)) })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { _,_,_,_ in .missingTarget })
+        let admissions = OSAllocatedUnfairLock(initialState: [AutomationIPC.Failure.busy, .open])
+        adapter.typeLine = { target, text in
+            let failure = admissions.withLock { $0.isEmpty ? nil : $0.removeFirst() }
+            if let failure { throw AutomationIPC.InputNotStarted(failure) }
+            return terminal.type(target, text, pid: target.sourcePID ?? 0)
+        }
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), claudeRegistryReader: registry,
+                                        processReader: { records }, screenAdapters: [.iterm: adapter], isolateByDefault: true)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let live = try await engine.sessionGroupSessions()
+        let members = try sessions.map { session in
+            guard let member = live.first(where: { $0.id == session.id })?.member else { throw AppError.message("Missing fixture member") }
+            return member
+        }
+        let group = SessionGroup(name: "wake", members: members, leaderMemberID: members[0].id)
+        try SessionGroupStore(directory: directory).save([group])
+        let box = try SessionGroupMailbox(directory: directory)
+        let result = try await engine.mcpAction(["owner": UUID().uuidString, "tool": "send_group_message", "sessionID": sessions[0].id,
+            "groupID": group.id.uuidString, "memberID": members[1].id.uuidString, "text": "retained wake"])
+        guard let raw = result["messageID"] as? String, let id = UUID(uuidString: raw) else { throw AppError.message("Missing receipt") }
+        try expect(try await waitForGroup(3) { (try? box.message(id)?.lastResult) == "not_started" })
+        let heldDeadline = try box.message(id)?.nextAttemptAt
+        let held = heldDeadline?.timeIntervalSinceNow ?? 0
+        try expect(held > 29 && held <= 45, "Working recipient waits for idle or a bounded fallback")
+        try expect(terminal.typed.isEmpty)
+        writer.show(draft, on: receiver.tty)
+        terminal.setStatus(receiver.pid, "idle")
+        engine.updateDiscovery(sessions, records: records)
+        try expect(try await waitForGroup(3) {
+            guard let head = try? box.message(id) else { return false }
+            return head.lastResult == "not_started" && head.nextAttemptAt != heldDeadline
+        }, "An idle registry transition retries the head even while the old screen state says working")
+        try expect(terminal.typed.isEmpty)
+        #if DEBUG
+        engine.sessions[receiver.id]?.setPhase(.unknown, detail: "fixture")
+        engine.presentPhase(receiver.id, ActivityObservation(phase: .idle, detail: "fixture"), at: Date())
+        #else
+        await engine.refreshScreens()
+        #endif
+        try expect(try await waitForGroup(6) { (try? box.message(id)?.lastError)?.contains("작성 중") == true },
+                   "Fresh preflight protects the draft when the registry and session are both idle")
+        try expect(terminal.typed.isEmpty)
+        writer.show(empty, on: receiver.tty)
+        #if DEBUG
+        // Start at unknown to verify that observing idle wakes the held message.
+        engine.sessions[receiver.id]?.setPhase(.unknown, detail: "fixture")
+        engine.presentPhase(receiver.id, ActivityObservation(phase: .idle, detail: "fixture"), at: Date())
+        #else
+        await engine.refreshScreens()
+        #endif
+        try expect(try await waitForGroup(8) { (try? box.message(id)?.lastError) == AutomationIPC.Failure.busy.localizedDescription })
+        let retry = try box.message(id)?.nextAttemptAt.timeIntervalSinceNow ?? 0
+        try expect(retry > 2 && retry <= 10, "Rejected admission uses the short timer")
+        #if DEBUG
+        try expect(engine.groupMailboxIdleSessions[receiver.id] != nil, "Rejected input preserves the idle wake")
+        #endif
+        try expect(try await waitForGroup(11) { (try? box.message(id)?.lastError) == AutomationIPC.Failure.open.localizedDescription })
+        // Open and recover the real IPC breaker with fixture-only reads, without invoking a terminal.
+        let host = ScreenHost.iterm.title
+        for _ in 0..<3 {
+            do {
+                try await AutomationIPC.shared.read(host: host) { throw AutomationIPC.Failure.timeout }
+                throw AppError.message("Expected fixture IPC timeout")
+            } catch AutomationIPC.Failure.timeout {}
+        }
+        try expect(AutomationIPC.shared.cooldownRemaining(host) > 0)
+        try await AutomationIPC.shared.read(host: host) {}
+        try expect(try await waitForGroup(3) { (try? box.message(id)?.lastResult) == "direct_submitted" })
+        try expectEqual(terminal.typed.count, 1)
+        #if DEBUG
+        try expect(engine.groupMailboxIdleSessions[receiver.id] == nil, "A settled write consumes its own wake")
+        #endif
+    }
+
     @MainActor func testClearGraphMessageQueues() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -106,6 +205,15 @@ extension ApprovalTests {
         try expectEqual(try box.conversations(groupID: group).conversations.first?.waitExpired, true)
     }
 
+    func testMailboxUnknownIdentityRequiresIdleCodexComposer() throws {
+        let composer = "\n› Ask Codex to do anything\n  ? for shortcuts"
+        try expect(ApprovalEngine.mailboxIdentityIdleScreen("Codex" + composer))
+        for raw in ["unrecognized output", "Codex\n› unfinished draft\n  ? for shortcuts",
+                    "Codex\n• Working (esc to interrupt)" + composer,
+                    "Would you like to run the following command?\n$ pwd\n› 1. Yes\n  2. No\nEnter to confirm or esc to cancel"] {
+            try expectFalse(ApprovalEngine.mailboxIdentityIdleScreen(raw))
+        }
+    }
     @MainActor func testSummaryMailboxPagesAndReceipts() async throws {
         let directory = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("aa-report-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

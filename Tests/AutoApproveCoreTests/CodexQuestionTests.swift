@@ -2,7 +2,113 @@ import Foundation
 import JavaScriptCore
 import AutoApproveCore
 
+private actor BoundLocationProbe {
+    private(set) var active = 0
+    private(set) var peak = 0
+    private(set) var calls: [String: Int] = [:]
+    let slow: Set<String>
+    init(slow: Set<String>) { self.slow = slow }
+    func read(_ session: AgentSession, location: CodexThreadLocation) async -> CodexThreadLocation {
+        active += 1
+        peak = max(peak, active)
+        calls[session.id, default: 0] += 1
+        defer { active -= 1 }
+        if slow.contains(session.id) {
+            // A transport which acknowledges cancellation only when its socket returns.
+            await Task.detached { try? await Task.sleep(for: .seconds(3)) }.value
+        }
+        return location
+    }
+}
+
 extension ApprovalTests {
+    private func boundQuestionSessions(_ count: Int) -> [AgentSession] {
+        (0..<count).map { index in
+            var session = AgentSession(id: "bound-\(index)", agent: .codex, pid: Int32(42100 + index), started: "start-\(index)",
+                                       tty: "/dev/fixture-\(index)", cwd: "/fixture", terminal: .terminal)
+            session.codexApprovalBinding = .init(threadID: "root", title: "fixture")
+            return session
+        }
+    }
+
+    func testBoundCodexQuestionCollectionIsolatesSlowSessions() async throws {
+        let db = try HistoryFixture()
+        let location = db.location, sessions = boundQuestionSessions(7)
+        let slow = sessions[0], probe = BoundLocationProbe(slow: [slow.id])
+        let collector = CodexQuestionCollector(fileReader: { _,_ in [] },
+            boundLocation: { await probe.read($0, location: location) })
+        let start = ContinuousClock.now
+        let results = await collector.collect(sessions)
+        try expect(start.duration(to: .now) < .seconds(1), "A slow server must not hold healthy questions")
+        try expectEqual(results.map(\.sessionID), sessions.map(\.id))
+        for update in results.dropFirst() { try expectEqual(update.questions?.map(\.title), ["첫 질문"]) }
+        try expectNil(results.first?.questions, "A pending connection cannot report an empty queue")
+        try expect(await probe.peak <= 4)
+        try await Task.sleep(until: start + .seconds(2), clock: .continuous)
+        let timedOut = await collector.collect([slow], partial: true)
+        try expect(timedOut.first?.error?.contains("시간") == true, "The session deadline must outlive the fast publication window")
+        try expectNil(timedOut.first?.questions)
+        try expectEqual(await probe.calls[slow.id], 1, "An uncooperative socket retains its physical slot after timeout")
+    }
+
+    func testBoundCodexQuestionCollectionBoundsCancelledWork() async throws {
+        let db = try HistoryFixture(), sessions = boundQuestionSessions(9)
+        let location = db.location, probe = BoundLocationProbe(slow: Set(sessions.prefix(4).map(\.id)))
+        let collector = CodexQuestionCollector(fileReader: { _,_ in [] },
+            boundLocation: { await probe.read($0, location: location) })
+        let first = Task { await collector.collect(Array(sessions.prefix(4))) }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while await probe.active < 4, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try expectEqual(await probe.active, 4)
+        first.cancel()
+        try expect(await first.value.isEmpty)
+        for _ in 0..<3 {
+            let interrupted = Task { await collector.collect(Array(sessions.suffix(5))) }
+            try await Task.sleep(for: .milliseconds(25))
+            interrupted.cancel()
+            _ = await interrupted.value
+        }
+        try expectEqual(await probe.calls.values.reduce(0, +), 4, "Cancelled calls cannot create extra physical sockets")
+        let recoveryDeadline = ContinuousClock.now + .seconds(4)
+        while await probe.active > 0, ContinuousClock.now < recoveryDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        let recovered = await collector.collect(Array(sessions.suffix(5)))
+        try expect(recovered.allSatisfy { $0.questions?.first?.title == "첫 질문" })
+        try expect(await probe.peak <= 4)
+    }
+
+    func testCodexQuestionWriterWaitExpiresWithoutStealingOwner() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [] })
+        defer { engine.stop() }
+        let release = try await engine.reserveQuestionWriter("one")
+        let other = try await engine.reserveQuestionWriter("two", timeout: 0.05)
+        other()
+        func expectTimeout() async throws {
+            let start = ContinuousClock.now
+            do { _ = try await engine.reserveQuestionWriter("one", timeout: 0.08) }
+            catch {
+                try expect(error.localizedDescription.contains("대기 시간"))
+                try expect(start.duration(to: .now) < .seconds(1))
+                return
+            }
+            throw AppError.message("A waiter stole an active question writer")
+        }
+        try await expectTimeout()
+        let cancelled = Task { try await engine.reserveQuestionWriter("one") }
+        await Task.yield()
+        cancelled.cancel()
+        do { _ = try await cancelled.value; throw AppError.message("A cancelled waiter became the writer") }
+        catch is CancellationError {}
+        release()
+        let successor = try await engine.reserveQuestionWriter("one")
+        release()
+        try await expectTimeout()
+        successor()
+        let last = try await engine.reserveQuestionWriter("one")
+        last()
+    }
+
     func testCodexStructuredQuestionRepliesMatchExactItemAndIndex() throws {
         let request=CodexQuestionHistory.Item(ordinal:1,json:["type":"agentMessage","id":"call_one","delivery":"async",
             "questions":[["title":"같은 질문"],["title":"같은 질문"]]])

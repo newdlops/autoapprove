@@ -2,7 +2,7 @@ import Foundation
 import CSQLite
 import AutoApproveCore
 
-private final class HistoryFixture {
+final class HistoryFixture {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-history-recovery-" + UUID().uuidString)
     var writer: OpaquePointer?
     var location: CodexThreadLocation { .init(threadID: "root", database: directory.appendingPathComponent("history.sqlite").path) }

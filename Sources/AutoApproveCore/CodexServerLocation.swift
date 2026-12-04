@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import TerminalInputSupport
 
 /// Accept a launch home only when the original process is connected to its
 /// exact user-owned control socket. Never guess by project or recent history.
@@ -12,18 +13,36 @@ public enum CodexServerLocation {
                 $0.key==record.key && $0.tty==record.tty && $0.executable==record.executable && $0.agent == .codex
             } == true
         }
-        var owner=proc_bsdinfo(),buffer=[UInt8](repeating:0,count:4096)
-        let size=Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard record.pid>0,sameOriginal(),proc_pidinfo(record.pid,PROC_PIDTBSDINFO,0,&owner,size)==size,
-              owner.pbi_uid==getuid(),proc_pidpath(record.pid,&buffer,UInt32(buffer.count))>0,
-              let end=buffer.firstIndex(of:0),end>0 else{return nil}
-        let path=String(decoding:buffer[..<end],as:UTF8.self)
-        var binary=stat(),identity=record;identity.executable=path
-        var after=proc_bsdinfo()
-        guard path.hasPrefix("/"),identity.agent == .codex,FileManager.default.isExecutableFile(atPath:path),
-              stat(path,&binary)==0,[getuid(),0].contains(binary.st_uid),sameOriginal(),
-              proc_pidinfo(record.pid,PROC_PIDTBSDINFO,0,&after,size)==size,after.pbi_uid==getuid(),
-              after.pbi_start_tvsec==owner.pbi_start_tvsec,after.pbi_start_tvusec==owner.pbi_start_tvusec else{return nil}
+        guard sameOriginal(), let path = observedExecutable(record), sameOriginal() else { return nil }
+        return path
+    }
+
+    /// Read-only diagnostics already have a process snapshot. Recheck its binding
+    /// against the kernel without rereading argv or discovering its parent chain.
+    package static func observedExecutable(_ record: ProcessRecord) -> String? {
+        guard record.pid > 0, record.agent == .codex else { return nil }
+        func info() -> proc_bsdinfo? {
+            var value = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(record.pid, PROC_PIDTBSDINFO, 0, &value, size) == size,
+                  value.pbi_uid == getuid(), value.pbi_pid == UInt32(record.pid),
+                  value.pbi_status != UInt32(SZOMB),
+                  ProcessStartTime.string(seconds: Int64(clamping: value.pbi_start_tvsec)) == record.started,
+                  NativeTerminalDevice.name(Int32(bitPattern: value.e_tdev)) == record.tty else { return nil }
+            return value
+        }
+        guard let before = info() else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(record.pid, &buffer, UInt32(buffer.count)) > 0,
+              let end = buffer.firstIndex(of: 0), end > 0 else { return nil }
+        let path = String(decoding: buffer[..<end], as: UTF8.self)
+        var binary = stat(), identity = record
+        identity.executable = path
+        guard path.hasPrefix("/"), identity.agent == .codex, stat(path, &binary) == 0,
+              binary.st_mode & S_IFMT == S_IFREG, [getuid(), 0].contains(binary.st_uid),
+              FileManager.default.isExecutableFile(atPath: path), let after = info(),
+              before.pbi_start_tvsec == after.pbi_start_tvsec,
+              before.pbi_start_tvusec == after.pbi_start_tvusec else { return nil }
         return path
     }
     public static func connectedHome(pid: Int32, hints: [String], peerPID: Int32? = nil) -> String? {

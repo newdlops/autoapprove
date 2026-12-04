@@ -5,11 +5,29 @@ import TerminalInputSupport
 
 extension ApprovalEngine {
 
+    func wakeGroupMailbox(_ sessionID: String) {
+        guard !remoteInputStopped,
+              groupMailboxTask != nil || (try? groupMailboxStore?.hasNotificationWork) == true else { return }
+        groupMailboxIdleSessions[sessionID] = (UUID(), .distantPast)
+        scheduleGroupMailboxDelivery()
+    }
+
     func scheduleGroupMailboxDelivery() {
         guard !remoteInputStopped else { return }
         if groupMailboxTask != nil { groupMailboxSignal.notify(); return }
         let change = groupMailboxSignal.observe(initiallyPending: false)
         groupMailboxTask = Task { @MainActor [weak self] in
+            let observer = NotificationCenter.default.addObserver(forName: AutomationIPC.hostRecovered, object: nil, queue: nil) { [weak self] notification in
+                guard notification.object as? AutomationIPC === AutomationIPC.shared,
+                      let host = notification.userInfo?["host"] as? String else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.groupMailboxTask != nil else { return }
+                    for session in self.sessions.values where session.phase != .ended && ScreenHost(kind: session.terminal)?.title == host {
+                        self.wakeGroupMailbox(session.id)
+                    }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
             while !Task.isCancelled {
                 guard let self else { return }
                 var delay = self.groupMailboxPollInterval
@@ -24,7 +42,11 @@ extension ApprovalEngine {
                         self.publish()
                     }
                     let hasDelivery = try box.hasNotificationWork || box.hasPendingReceipts || box.hasAbsentSenders || box.hasOutstandingQuestions
-                    guard hasDelivery || expiration != nil else { self.groupMailboxTask = nil; return }
+                    guard hasDelivery || expiration != nil else {
+                        self.groupMailboxIdleSessions.removeAll()
+                        self.groupMailboxTask = nil
+                        return
+                    }
                     if !hasDelivery, let expiration { delay = max(0.1, expiration.timeIntervalSinceNow) }
                     if !self.snapshot.paused, Date().timeIntervalSince(self.groupRecoveryAt) >= 5 {
                         self.groupRecoveryAt = Date()
@@ -32,7 +54,16 @@ extension ApprovalEngine {
                     }
                     if hasDelivery { try await self.deliverGroupMailboxNotifications() }
                     if let expiration { delay = min(delay, max(0.1, expiration.timeIntervalSinceNow)) }
-                } catch {}
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    delay = min(10, max(3, self.groupMailboxPollInterval))
+                    let reason = error.localizedDescription
+                    if self.groupMailboxLastFailure?.reason != reason || Date().timeIntervalSince(self.groupMailboxLastFailure?.at ?? .distantPast) >= 60 {
+                        self.groupMailboxLastFailure = (reason, Date())
+                        self.log(AuditEvent(sessionID: "", summary: "그룹 수신함 전달 재시도", outcome: reason,
+                                            source: "세션 그룹", tool: "group_mailbox"))
+                    }
+                }
                 await change.waitForChange(timeout: delay)
             }
         }
@@ -129,8 +160,7 @@ extension ApprovalEngine {
         }
         let box = try groupMailbox()
         let overdue = try box.overdueReceipts()
-        let idle = groupMailboxIdleSessions
-        groupMailboxIdleSessions.removeAll()
+        let idle = groupMailboxIdleSessions.filter { $0.value.retryAt <= Date() }
         let observed: [SessionGroupLiveSession]
         let heads: [SessionGroupMessage]
         if overdue.isEmpty {
@@ -143,37 +173,54 @@ extension ApprovalEngine {
             await verifyGroupReceipts(overdue, observed: observed)
             heads = try box.heads()
         }
-        var eligible: [UUID: Set<UUID>] = [:]
+        var eligible: [UUID: [UUID: String]] = [:]
         if !idle.isEmpty {
             for group in try SessionGroupStore(directory: paths.directory).load() {
-                eligible[group.id] = Set(group.members.filter { member in
-                    SessionGroupMatching.match(member, in: observed).map { idle.contains($0.id) } == true
-                }.map(\.id))
+                for member in group.members {
+                    let runtime = SessionGroupMatching.match(member, in: observed)?.id ?? member.runtimeID
+                    if let runtime, idle[runtime] != nil { eligible[group.id, default: [:]][member.id] = runtime }
+                }
             }
         }
         let dueAt = Date()
         for selected in heads where selected.nextAttemptAt <= dueAt ||
-            (selected.lastResult == "not_started" && eligible[selected.groupID]?.contains(selected.recipientID) == true) {
+            (selected.lastResult == "not_started" && eligible[selected.groupID]?[selected.recipientID] != nil) {
             guard !Task.isCancelled, !remoteInputStopped else { return }
             guard activeGroupMailboxMessages.insert(selected.id).inserted else { continue }
             defer { activeGroupMailboxMessages.remove(selected.id) }
             if selected.urgentPermission { try? await interruptForUrgentPermission(selected, observed: observed) }
             let receiptDue = Date().addingTimeInterval(groupMailboxReceiptGrace)
             guard let message = try box.claimDelivery(selected, retryAt: receiptDue) else { continue }
+            var retryAt: Date?
             do {
                 try await sendGroupMailboxNotice(message, observed: observed)
-                try groupMailbox().noteAttempt(message.id, result: "direct_submitted", retryAt: receiptDue)
             } catch {
-                let result = (error as? RemoteHTTPError)?.diagnostics?["delivery"] ?? "unknown"
-                if result == "not_started" {
-                    let backoff = recipientWakesLoop(message, observed: observed) ? groupMailboxHeldFallback
-                        : min(groupMailboxReminderInterval, max(groupMailboxPollInterval, Double(message.attempts + 1) * 5))
-                    let retryable = (error as? RemoteHTTPError)?.diagnostics?["retryable"] == "true"
-                    let retryDelay = (retryable || message.urgentPermission || message.sourceKey?.hasPrefix(SessionGroupMailbox.priorityPrefix) == true || message.sourceKey?.hasPrefix("userButton:rename:") == true) ? min(backoff, groupMailboxPollInterval) : backoff
-                    try groupMailbox().noteAttempt(message.id, result: result, error: error.localizedDescription, retryAt: Date().addingTimeInterval(retryDelay), increment: -1)
+                let http = error as? RemoteHTTPError
+                let ipc = error as? AutomationIPC.Failure
+                let admissionHeld = ipc == .busy || ipc == .open || error is AutomationIPC.InputNotStarted || error is AutomationIPC.ReadNotStarted
+                if admissionHeld || http?.diagnostics?["delivery"] == "not_started" {
+                    let shortRetry = admissionHeld || http?.diagnostics?["retryable"] == "true" ||
+                        message.urgentPermission || message.sourceKey?.hasPrefix(SessionGroupMailbox.priorityPrefix) == true ||
+                        message.sourceKey?.hasPrefix("userButton:rename:") == true
+                    let held = !shortRetry && recipientWakesLoop(message, observed: observed)
+                    let delay = held ? groupMailboxHeldFallback : min(10, max(3, groupMailboxPollInterval))
+                    let due = Date().addingTimeInterval(delay)
+                    try box.noteAttempt(message.id, result: "not_started", error: error.localizedDescription, retryAt: due, increment: -1)
+                    retryAt = due
                 } else {
-                    try groupMailbox().noteAttempt(message.id, result: "direct_unknown", error: error.localizedDescription, retryAt: receiptDue)
+                    try box.noteAttempt(message.id, result: "direct_unknown", error: error.localizedDescription, retryAt: receiptDue)
                 }
+                settleMailboxWake()
+                continue
+            }
+            try box.noteAttempt(message.id, result: "direct_submitted", retryAt: receiptDue)
+            settleMailboxWake()
+
+            func settleMailboxWake() {
+                guard let runtime = eligible[selected.groupID]?[selected.recipientID],
+                      let wake = idle[runtime], groupMailboxIdleSessions[runtime]?.generation == wake.generation else { return }
+                if let retryAt { groupMailboxIdleSessions[runtime] = (wake.generation, retryAt) }
+                else { groupMailboxIdleSessions.removeValue(forKey: runtime) }
             }
         }
     }
@@ -385,6 +432,28 @@ extension ApprovalEngine {
             live.session.agent == .agy && member.runtimeID == live.id && member.cwd == live.session.cwd
     }
 
+    nonisolated package static func mailboxIdentityIdleScreen(_ raw: String) -> Bool {
+        ActivityDetector.detect(raw, agent: .codex).phase == .idle && CodexStatusIdentity.canQuery(raw) &&
+            PromptDetector.detect(raw, agent: .codex) == nil
+    }
+
+    private func mailboxIdentityReady(_ original: AgentSession) async -> Bool {
+        guard let live = sessions[original.id], live.pid == original.pid, live.started == original.started,
+              live.tty == original.tty, live.cwd == original.cwd, live.terminal == original.terminal,
+              !live.pendingInTerminal, live.pendingRequestID == nil else { return false }
+        if live.phase == .idle { return true }
+        guard live.phase == .unknown, !automaticInputBusy(live.id) else { return false }
+        let started = Date(), verify = remoteProcessVerifier
+        guard (try? await Task.detached(priority: .utility, operation: { try verify(live) }).value) == true,
+              let frame = try? await remoteTerminal(sessionID: live.id, realtime: true, textOnly: true, requireFresh: true),
+              frame.sessionID == live.id, frame.observedAt >= started, frame.outputReason == nil, frame.question == nil,
+              Self.mailboxIdentityIdleScreen(frame.screen),
+              let current = sessions[live.id], current.pid == live.pid, current.started == live.started,
+              current.tty == live.tty, current.cwd == live.cwd, current.terminal == live.terminal,
+              [.unknown, .idle].contains(current.phase), !current.pendingInTerminal, current.pendingRequestID == nil else { return false }
+        return true
+    }
+
     func sendGroupMailboxNotice(_ message: SessionGroupMessage, observed: [SessionGroupLiveSession],
                                         manualQuestion: Bool = false) async throws {
         guard try clearAllowsDelivery(message) else { throw RemoteHTTPError(409, "그룹 초기화 중이어서 메시지를 수신함에 보관합니다.", diagnostics: ["delivery": "not_started"]) }
@@ -401,13 +470,14 @@ extension ApprovalEngine {
               let current = sessions[live.id] else {
             if recipient.agent == .codex, let original = SessionGroupMatching.connection(recipient, in: observed),
                original.id == recipient.runtimeID, original.conversationID == nil,
-               sessions[original.id]?.phase == .idle, !manualQuestion,
+               !original.providerIdentityAmbiguous, !manualQuestion,
                !group.members.contains(where: { $0.id != recipient.id && $0.runtimeID == original.id }),
-               mailboxIdentityRetryAfter[original.id, default: .distantPast] <= Date() {
+               mailboxIdentityRetryAfter[original.id, default: .distantPast] <= Date(),
+               await mailboxIdentityReady(original.session), mailboxIdentityRetryAfter[original.id, default: .distantPast] <= Date() {
                 mailboxIdentityRetryAfter = mailboxIdentityRetryAfter.filter { $0.value > Date() }
                 mailboxIdentityRetryAfter[original.id] = Date().addingTimeInterval(120)
                 do {
-                    _ = try await refreshSessionGroupMemberID(groupID: group.id, memberID: recipient.id, expectedGroup: group, expectedRuntimeID: original.id)
+                    _ = try await refreshSessionGroupMemberID(groupID: group.id, memberID: recipient.id, expectedGroup: group, expectedRuntimeID: original.id, requireIdleIdentityProbe: true)
                 } catch {
                     throw RemoteHTTPError(409, "수신 탭의 세션 ID 갱신을 보류했습니다. " + error.localizedDescription, diagnostics: ["delivery": "not_started"])
                 }
@@ -779,10 +849,10 @@ extension ApprovalEngine {
         }
         func valid(_ value: String?) -> String? { value.flatMap { UUID(uuidString: $0) != nil ? $0 : nil } }
         var conversation = valid(original.agent != .codex ? original.providerID : questionThreadBySession[id] ?? original.codexApprovalBinding?.threadID)
-        if conversation == nil, let status = groupStatusIdentities[id], status.session.started == original.started, status.session.tty == original.tty {
+        let observed = try? await readSessionGroupSessions(runtimeID: id, reconcile: false, useStatusCache: false).first
+        if conversation == nil, let status = groupStatusIdentities[id], status.matches(original, home: observed?.providerHome) {
             conversation = valid(status.conversationID)
         }
-        let observed = try? await readSessionGroupSessions(runtimeID: id, reconcile: false, useStatusCache: false).first
         if observed?.providerIdentityAmbiguous == true { return fail("원래 대화를 식별하지 못해 재시작을 중단했습니다.") }
         conversation = valid(observed?.conversationID) ?? conversation
         let scopedReader = terminalProcessReader

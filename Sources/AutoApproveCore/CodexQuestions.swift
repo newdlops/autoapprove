@@ -586,24 +586,130 @@ private struct CodexRolloutMetadataCache {
     }
 }
 
+private actor CodexBoundQuestionLocations {
+    private struct Owner: Hashable {
+        let id: String, started: String, tty: String, cwd: String, thread: String
+        let pid: Int32
+        init(_ session: AgentSession, thread: String) {
+            id = session.id; started = session.started; tty = session.tty
+            cwd = session.cwd; pid = session.pid; self.thread = thread
+        }
+    }
+    private final class Lookup {
+        let deadline = ContinuousClock.now + .milliseconds(1800)
+        var work: Task<Void, Never>?
+        var timer: Task<Void, Never>?
+        var result: Result<CodexThreadLocation, Error>?
+        var discarded = false
+    }
+    private var jobs: [Owner: Lookup] = [:]
+    private var lastStarted: [String: ContinuousClock.Instant] = [:]
+    private var running = 0
+    private let changed = RemoteTerminalChangeSignal()
+    private let locate: @Sendable (AgentSession) async throws -> CodexThreadLocation
+
+    init(locate: @escaping @Sendable (AgentSession) async throws -> CodexThreadLocation) { self.locate = locate }
+
+    private func timeout(_ job: Lookup) {
+        guard job.result == nil else { return }
+        job.result = .failure(AppError.message("Codex의 질문 기록 연결 응답 시간이 지났습니다."))
+        job.work?.cancel()
+        changed.notify()
+    }
+
+    private func start(_ session: AgentSession, owner: Owner) -> Lookup {
+        let job = Lookup(), locate = locate
+        jobs[owner] = job
+        running += 1
+        lastStarted[owner.id] = .now
+        job.work = Task.detached(priority: .utility) { [weak self] in
+            let result: Result<CodexThreadLocation, Error>
+            do {
+                let location = try await locate(session)
+                guard location.threadID == owner.thread else { throw AppError.message("질문을 읽는 Codex 대화 연결이 바뀌었습니다.") }
+                result = .success(location)
+            } catch { result = .failure(error) }
+            await self?.finish(job, owner: owner, result: result)
+        }
+        job.timer = Task {
+            do { try await Task.sleep(until: job.deadline, clock: .continuous) } catch { return }
+            timeout(job)
+        }
+        return job
+    }
+
+    private func finish(_ job: Lookup, owner: Owner, result: Result<CodexThreadLocation, Error>) {
+        if ContinuousClock.now >= job.deadline { timeout(job) }
+        if job.result == nil { job.result = result }
+        job.timer?.cancel()
+        job.work = nil; job.timer = nil
+        if job.discarded, jobs[owner] === job { jobs.removeValue(forKey: owner) }
+        // A cancelled WebSocket may still be unwinding. Only its actual return frees a slot.
+        running -= 1
+        changed.notify()
+    }
+
+    func resolve(_ sessions: [AgentSession], inspected: Set<String>, partial: Bool) async -> [String: Result<CodexThreadLocation, Error>] {
+        let requests = sessions.compactMap { session in session.codexApprovalBinding.map { (Owner(session, thread: $0.threadID), session) } }
+        let owners = Set(requests.map { $0.0 })
+        for (owner, job) in jobs where (!owners.contains(owner) && (!partial || inspected.contains(owner.id)))
+            || (job.work == nil && ContinuousClock.now > job.deadline + .seconds(4)) {
+            job.result = .failure(CancellationError())
+            job.discarded = true
+            job.work?.cancel(); job.timer?.cancel()
+            if job.work == nil { jobs.removeValue(forKey: owner) }
+        }
+        if !partial { lastStarted = lastStarted.filter { inspected.contains($0.key) } }
+        guard !requests.isEmpty, !Task.isCancelled else { return [:] }
+        let signal = changed.observe(initiallyPending: false)
+        // Healthy and descriptor-backed sessions can publish on this poll. The
+        // remaining bindings keep their own 1.8 s deadline across polls.
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+        var joined: [Owner: Lookup] = [:], results: [String: Result<CodexThreadLocation, Error>] = [:]
+        let order = requests.sorted {
+            guard let left = lastStarted[$0.0.id] else { return lastStarted[$1.0.id] != nil }
+            return lastStarted[$1.0.id].map { left < $0 } ?? false
+        }
+        while !Task.isCancelled {
+            for (owner, session) in order where results[owner.id] == nil {
+                if joined[owner] == nil {
+                    if let job = jobs[owner] { joined[owner] = job }
+                    else if running < 4 { joined[owner] = start(session, owner: owner) }
+                }
+                guard let job = joined[owner], let result = job.result else { continue }
+                results[owner.id] = result
+                if job.work == nil, jobs[owner] === job { jobs.removeValue(forKey: owner) }
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if results.count == owners.count || remaining <= 0 { break }
+            await signal.waitForChange(timeout: remaining)
+        }
+        return results
+    }
+}
+
 public actor CodexQuestionCollector {
     private var readers: [String: CodexSessionHistoryReader] = [:]
     private let historyConnections = CodexHistoryConnectionCache(capacity: 4)
     private var metadata = CodexRolloutMetadataCache()
     private var hasCollectedMetadata = false
     private let fileReader: @Sendable (AgentSession, TimeInterval) throws -> [String]
-    private let boundLocation: @Sendable (AgentSession) async throws -> CodexThreadLocation
+    private let boundLocations: CodexBoundQuestionLocations
     public init(fileReader: @escaping @Sendable (AgentSession, TimeInterval) throws -> [String] = {
         try ProcessOpenFiles.codexRolloutPaths(pid:$0.pid,expectedStart:$0.started,timeout:$1)
     }, boundLocation: @escaping @Sendable (AgentSession) async throws -> CodexThreadLocation = {
         try await CodexReplyTransport.historyLocation($0,paths:[])
-    }) { self.fileReader = fileReader; self.boundLocation=boundLocation }
+    }) { self.fileReader = fileReader; self.boundLocations = CodexBoundQuestionLocations(locate: boundLocation) }
     public func collect(_ sessions: [AgentSession], partial: Bool = false) async -> [CodexQuestionUpdate] {
         let targets = sessions.filter { $0.agent == .codex && $0.phase != .ended }
         let liveIDs = Set(targets.map(\.id))
         if !partial { readers = readers.filter { liveIDs.contains($0.key) } }
         if partial && targets.isEmpty { return [] }
-        guard !targets.isEmpty else { historyConnections.closeAll(); metadata.retain(paths: []); hasCollectedMetadata = false; return [] }
+        guard !targets.isEmpty else {
+            historyConnections.closeAll(); metadata.retain(paths: []); hasCollectedMetadata = false
+            _ = await boundLocations.resolve([], inspected: [], partial: false)
+            return []
+        }
         // A one-shot collection should release its large header buffers. Start
         // retaining byte-verified projections only when the collector is reused.
         let cacheMetadata = hasCollectedMetadata
@@ -612,17 +718,14 @@ public actor CodexQuestionCollector {
         // Resolve exact open rollout paths before using the history connection.
         let deadline = ProcessInfo.processInfo.systemUptime + 4
         var locations = [String:CodexThreadLocation](), failures = [String:String]()
+        var bound: [AgentSession] = []
         var liveMetadataPaths = Set<String>()
         defer { if !partial { metadata.retain(paths: liveMetadataPaths) } }
         for session in targets {
             do {
                 let files = try fileReader(session,max(0,deadline-ProcessInfo.processInfo.systemUptime))
                 if files.isEmpty,session.codexApprovalBinding != nil {
-                    let location=try await boundLocation(session)
-                    guard location.threadID==session.codexApprovalBinding?.threadID else {
-                        throw AppError.message("질문을 읽는 Codex 대화 연결이 바뀌었습니다.")
-                    }
-                    locations[session.id]=location
+                    bound.append(session)
                 } else if cacheMetadata {
                     locations[session.id] = try CodexThreadLocation.locate(paths:files, rootThreadID: { path, data in
                         liveMetadataPaths.insert(path)
@@ -630,6 +733,11 @@ public actor CodexQuestionCollector {
                     })
                 } else { locations[session.id] = try CodexThreadLocation.locate(paths:files) }
             } catch { failures[session.id] = error.localizedDescription }
+        }
+        let resolved = await boundLocations.resolve(bound, inspected: liveIDs, partial: partial)
+        guard !Task.isCancelled else { return [] }
+        for (id, result) in resolved {
+            do { locations[id] = try result.get() } catch { failures[id] = error.localizedDescription }
         }
         let activeDatabases = Set(locations.values.map(\.database))
         if !partial {
@@ -648,7 +756,10 @@ public actor CodexQuestionCollector {
             }
         }
         var updates = [String:CodexQuestionUpdate]()
-        for (id, error) in failures { updates[id] = CodexQuestionUpdate(sessionID:id,error:error) }
+        for session in bound where resolved[session.id] == nil {
+            updates[session.id] = CodexQuestionUpdate(sessionID: session.id, questions: nil, completionReadPending: true)
+        }
+        for (id, error) in failures { updates[id] = CodexQuestionUpdate(sessionID:id,questions:nil,error:error) }
         let batches = Dictionary(grouping: locations, by: { $0.value.database })
         for (database, members) in batches {
             do {

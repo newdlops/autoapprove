@@ -45,6 +45,8 @@ private final class IPCWorkers: @unchecked Sendable {
 }
 
 package final class AutomationIPC: @unchecked Sendable {
+    static let hostRecovered = Notification.Name("AutoApprove.AutomationIPC.hostRecovered")
+
     package enum Failure: LocalizedError {
         case busy, timeout, open, invalidated
         package var errorDescription: String? {
@@ -216,6 +218,7 @@ package final class AutomationIPC: @unchecked Sendable {
                     return try body()
                 }
             }
+            var recovered = false
             lock.withLock {
                 if case .failure(let error) = result,
                    error is TerminalAdapterError || [-1743, -1744].contains((error as NSError).code) {
@@ -236,7 +239,7 @@ package final class AutomationIPC: @unchecked Sendable {
                     case .success:
                         if flight.tripsBreaker {
                             readTimeouts.removeValue(forKey: host)
-                            reopen.removeValue(forKey: host)
+                            recovered = reopen.removeValue(forKey: host) != nil
                         }
                     case .failure(let error):
                         let timeout: Bool
@@ -254,6 +257,9 @@ package final class AutomationIPC: @unchecked Sendable {
                 active.removeValue(forKey:host)
                 flight.finished.leave()
                 changes.notify()
+            }
+            if recovered {
+                NotificationCenter.default.post(name: Self.hostRecovered, object: self, userInfo: ["host": host])
             }
         }
         return flight

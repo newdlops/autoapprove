@@ -3,6 +3,25 @@ import Darwin
 import CryptoKit
 
 extension CodexAccountTransitionTarget {
+    /// Read-only server proof uses the already collected process snapshot.
+    /// Mutating account transitions still validate their executable afresh.
+    static func diagnosticTargets(records: [ProcessRecord], environments: [Int32: [String: String]]) async throws -> [Self] {
+        try await Task.detached(priority: .utility) {
+            var grouped: [String: Self] = [:]
+            let byPID = ProcessDiscovery.index(records)
+            for row in records where row.agent == .codex && row.tty != "??" && !row.tty.isEmpty {
+                try Task.checkCancellation()
+                guard !ProcessDiscovery.ancestors(of: row.parent, byPID: byPID).contains(where: { $0.agent != nil && $0.tty == row.tty }),
+                      let executable = CodexServerLocation.observedExecutable(row) else { continue }
+                let hints = [environments[row.pid]?["CODEX_HOME"], NSHomeDirectory() + "/.codex"].compactMap { $0 }
+                guard let home = CodexServerLocation.connectedHome(pid: row.pid, hints: hints) else { continue }
+                let witness = CodexAccountTransitionWitness(pid: row.pid, started: row.started, tty: "/dev/" + row.tty, threadID: nil)
+                grouped[home, default: Self(home: home, executable: executable)].witnesses.append(witness)
+            }
+            return grouped.values.sorted { $0.home < $1.home }
+        }.value
+    }
+
     public static func discover(_ records: [ProcessRecord]) async throws -> [Self] {
         try await Task.detached(priority: .utility) {
             let sessions = ProcessDiscovery.sessions(records).filter { $0.agent == .codex && $0.tty.hasPrefix("/dev/") }

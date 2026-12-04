@@ -287,10 +287,9 @@ extension ApprovalEngine {
            event == "PermissionRequest" || (event == "Notification" && payload["notification_type"] as? String == "permission_prompt") {
             requestApprovalScreen(session)
         }
-        if groupMailboxTask != nil, session.phase == .idle,
+        if session.phase == .idle,
            event == "Stop" || (event == "Notification" && payload["notification_type"] as? String == "idle_prompt") {
-            groupMailboxIdleSessions.insert(key)
-            groupMailboxSignal.notify()
+            wakeGroupMailbox(key)
         }
         if session.interruption != nil { persistInterruption(key) }
         snapshot.health.claude = "연결됨 · 세션 이벤트 수신 중"; publish()

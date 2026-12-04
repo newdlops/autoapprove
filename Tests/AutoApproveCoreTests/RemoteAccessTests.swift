@@ -295,6 +295,59 @@ extension ApprovalTests {
         try expectThrows(ProcessDiscovery.read(pid: 0))
     }
 
+    func testSlowDiagnosticHomeCannotBlockHealthyServer() async throws {
+        let reads = CodexServerStatusReads(), gate = ObservationReadGate(blocking: 1)
+        defer { gate.release(0) }
+        let services = CodexManagedServerServices(inspect: { home, _ in
+            if home == "/slow" {
+                _ = try await Task.detached { try gate.enter([home]) }.value
+            }
+            return .init(phase: .running, version: "0.173.0", detail: "")
+        }, prepare: { _, _ in throw AppError.message("Unexpected preparation") })
+        let first = Task { await reads.collect(homes: ["/slow", "/healthy"], records: [], services: services, budget: 0.15) }
+        try await gate.waitForReads(1)
+        let started = ContinuousClock.now
+        let results = await first.value
+        try expect(ContinuousClock.now - started < .seconds(1))
+        try expectEqual(results["/healthy"]?.phase, .running)
+        try expectEqual(results["/slow"]?.phase, .unavailable)
+        let retry = await reads.collect(homes: ["/slow", "/healthy"], records: [], services: services, budget: 0.15)
+        try expectEqual(retry["/healthy"]?.phase, .running)
+        try expectEqual(retry["/slow"]?.phase, .unavailable)
+        try expectEqual(gate.reads, [["/slow"]], "An uncooperative probe must not enqueue another command")
+    }
+
+    func testDiagnosticExecutableRequiresSameKernelProcess() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("codex")
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: executable.path)
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["30"]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        guard let original = try ProcessDiscovery.read(pid: process.processIdentifier).first else {
+            throw AppError.message("Missing diagnostic process fixture")
+        }
+        let observed = CodexServerLocation.observedExecutable(original)
+        try expectEqual(observed.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+                        executable.resolvingSymlinksInPath().path)
+        var mismatched = original
+        mismatched.tty += "-changed"
+        try expect(CodexServerLocation.observedExecutable(mismatched) == nil)
+        mismatched = original
+        mismatched.started = "Mon Jan 1 00:00:00 2001"
+        try expect(CodexServerLocation.observedExecutable(mismatched) == nil)
+        process.terminate()
+        process.waitUntilExit()
+        try expect(CodexServerLocation.observedExecutable(original) == nil)
+    }
+
     func testCommandRunnerExitTimeoutAndConcurrentPipes() throws {
         for _ in 0..<20 {
             let result = try CommandRunner.run("/usr/bin/true", [])
@@ -995,5 +1048,50 @@ extension ApprovalTests {
         try expectEqual(iterm.evaluateScript(liveInterrupt)?.toString(), "agentMissing")
         iterm.evaluateScript("job = 81001;")
         try expectEqual(iterm.evaluateScript(liveInterrupt)?.toString(), "sent")
+    }
+}
+
+extension ApprovalTests {
+    @MainActor func testDiagnosticsThreadIdentityRejectsPriorClearAndJournal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(directory: root)
+        try paths.prepare()
+        let home = try CodexAccountTransitionTarget.canonicalHome(root.path)
+        let records = ProcessDiscovery.parse("""
+        60120 1 ttys120 60120 60121 Tue Dec 1 11:10:00 2026 /bin/zsh
+        60121 60120 ttys120 60121 60121 Tue Dec 1 11:11:00 2026 /fixture/codex
+        60122 60120 ttys121 60122 60122 Tue Dec 1 11:12:00 2026 /fixture/codex
+        60123 60120 ttys122 60123 60123 Tue Dec 1 11:13:00 2026 /fixture/codex
+        """)
+        let sessions = records.dropFirst().map { AgentSession(id: $0.key, agent: .codex, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: root.path, terminal: .terminal) }
+        let ids = sessions.map { _ in UUID().uuidString.lowercased() }
+        let target = CodexAccountTransitionTarget(home: home, executable: "/fixture/codex", witnesses: sessions.map {
+            .init(pid: $0.pid, started: $0.started, tty: $0.tty, threadID: nil)
+        })
+        let member = SessionGroupMember(agent: .codex, title: "fixture", cwd: root.path, conversationID: ids[1])
+        let live = SessionGroupLiveSession(session: sessions[1], conversationID: ids[1], providerHome: home)
+        var clear = SessionGroupClearTarget(member: member, live: live)
+        clear.phase = "completed"; clear.verifiedAt = Date(); clear.afterID = UUID().uuidString
+        let job = SessionGroupClearOperation(id: UUID(), groupID: UUID(), callerMemberID: member.id, targets: [clear])
+        let store = try AuditStore(path: paths.database)
+        try store.set("sessionGroupClearOperations", String(decoding: JSONEncoder().encode([job]), as: UTF8.self))
+        let journal = CodexSessionAttachment(context: .init(session: sessions[2], process: records[3], shell: records[0], conversationID: ids[2]), home: home)
+        try store.set("codexSessionAttachments", String(decoding: JSONEncoder().encode([sessions[2].id:journal]), as: UTF8.self))
+        let servers = CodexManagedServerServices(inspect: { _,_ in .init(phase: .running, detail: "fixture") },
+                                                prepare: { _,_ in throw AppError.message("Unexpected server mutation") })
+        let engine = try ApprovalEngine(paths: paths, processReader: { records }, codexGroupReader: { process in
+            guard let index = sessions.firstIndex(where: { $0.id == process.key }), index != 2 else { return nil }
+            return .init(threadID: ids[index], database: home + "/state_5.sqlite")
+        }, codexGroupEnvironment: { _ in ["CODEX_HOME": home] }, isolateByDefault: true,
+           codexAccountTargets: { _ in [target] }, codexManagedServers: servers)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records)
+        let report = await engine.diagnostics(nodeID: "fixture", name: "fixture")
+        let rows = report["sessions"] as? [JSONObject] ?? []
+        for (index, original) in sessions.enumerated() {
+            try expectEqual(rows.first { $0["id"] as? String == original.id }?["threadIdentified"] as? Bool, index == 0)
+        }
     }
 }

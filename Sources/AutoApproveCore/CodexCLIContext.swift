@@ -6,20 +6,21 @@ import Darwin
 struct CodexCLIContext:Sendable {
     let executable:String
     let environment:[String:String]
-    private let identity:Identity
+    let identity:Identity
     private var managedVerifier:(@Sendable(String)throws->Void)?=nil
-    private struct Identity:Equatable,Sendable {
-        let device:dev_t,inode:ino_t,size:off_t,modified:Int64,nanos:Int64
+    struct Identity:Hashable,Sendable {
+        let device:dev_t,inode:ino_t,size:off_t,modified:Int64,nanos:Int64,changed:Int64,changeNanos:Int64
         init?(_ path:String) {
             var info=stat()
             guard stat(path,&info)==0,info.st_mode&S_IFMT==S_IFREG,[getuid(),0].contains(info.st_uid),
                   FileManager.default.isExecutableFile(atPath:path) else{return nil}
             device=info.st_dev;inode=info.st_ino;size=info.st_size
             modified=Int64(info.st_mtimespec.tv_sec);nanos=Int64(info.st_mtimespec.tv_nsec)
+            changed=Int64(info.st_ctimespec.tv_sec);changeNanos=Int64(info.st_ctimespec.tv_nsec)
         }
     }
     static func resolve(home:String,userHome:String,executable supplied:String?,records:[ProcessRecord]=[],
-                        environment base:[String:String]=ProcessInfo.processInfo.environment) throws -> Self? {
+                        environment base:[String:String]=ProcessInfo.processInfo.environment, observationOnly:Bool=false) throws -> Self? {
         try Task.checkCancellation()
         let home=try CodexAccountTransitionTarget.canonicalHome(home)
         var env=base
@@ -31,12 +32,13 @@ struct CodexCLIContext:Sendable {
             guard validPath(supplied) else{throw AppError.message("Codex 실행 파일의 전체 경로가 필요합니다.")}
         }
         for row in records where row.agent == .codex {
-            let launch=ProcessEnvironment.read(row)?["CODEX_HOME"] ?? userHome+"/.codex"
+            let environment = ProcessEnvironment.read(row,names:["CODEX_HOME","PATH"])
+            let launch=environment?["CODEX_HOME"] ?? userHome+"/.codex"
             guard (try? CodexAccountTransitionTarget.canonicalHome(launch))==home,
-                  let path=CodexServerLocation.executable(row),
+                  let path=observationOnly ? CodexServerLocation.observedExecutable(row) : CodexServerLocation.executable(row),
                   requested==nil || URL(fileURLWithPath:requested!).resolvingSymlinksInPath().path==URL(fileURLWithPath:path).resolvingSymlinksInPath().path else{continue}
             requested=requested ?? path
-            if let path=ProcessEnvironment.read(row,names:["PATH"])?["PATH"],validSearchPath(path){env["PATH"]=path}
+            if let path=environment?["PATH"],validSearchPath(path){env["PATH"]=path}
             break
         }
         if let path=requested,let identity=Identity(path),native(path) {

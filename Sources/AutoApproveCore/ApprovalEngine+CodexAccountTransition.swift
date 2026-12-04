@@ -1353,43 +1353,73 @@ extension ApprovalEngine {
     /// Returns a bounded, allowlisted diagnostic report. Collection never starts
     /// a daemon, sends terminal input, reads auth files or changes a Goal.
     public func diagnostics(nodeID:String?=nil,name:String?=nil) async -> JSONObject {
-        let sessionCopy=snapshot.sessions,journal=Array(codexSessionAttachments.values),transitions=codexAccountTransitionStates,eventCopy=snapshot.events
-        let reader=processReader,targetReader=codexAccountTargetReader,services=codexManagedServerServices
-        var failures:[String]=[],rows:[ProcessRecord]?,targets:[CodexAccountTransitionTarget]?
-        do {rows=try await Task.detached(priority:.utility){try reader()}.value}
-        catch {failures.append("프로세스 목록을 읽지 못했습니다. 원본 실행은 확인 불가로 표시합니다.")}
+        let journal = Array(codexSessionAttachments.values), eventCopy = snapshot.events
+        let reader = processReader, targetReader = codexAccountTargetReader, services = codexManagedServerServices
+        let getEnvironment = diagnosticEnvironment, originalSessions = snapshot.sessions
+        var failures: [String] = [], rows: [ProcessRecord]?, targets: [CodexAccountTransitionTarget]?
+        do { rows = try await Task.detached(priority: .utility) { try reader() }.value }
+        catch { failures.append("프로세스 목록을 읽지 못했습니다. 원본 실행은 확인 불가로 표시합니다.") }
+        let records = rows ?? [], byPID = ProcessDiscovery.index(records)
+        let inputs = originalSessions.compactMap { session -> (AgentSession, ProcessRecord)? in
+            guard session.phase != .ended, session.agent != .shell, !isBackgroundGroupSession(session),
+                  let row = byPID[session.pid], row.key == session.id, row.agent == session.agent, "/dev/" + row.tty == session.tty else { return nil }
+            return (session, row)
+        }
+        let active = Set(inputs.map { $0.0.pid })
+        let environments = await Task.detached(priority: .utility) {
+            var values: [Int32: [String: String]] = [:]
+            for row in records where row.agent == .codex || active.contains(row.pid) {
+                values[row.pid] = getEnvironment(row)
+            }
+            return values
+        }.value
+        async let metadata = try? collectGroupMetadata(inputs, agySnapshot: agyEvents, priority: .utility, environments: environments)
         if let rows {
-            do {targets=try await targetReader(rows)}
-            catch {failures.append("관리형 서버의 실제 세션 연결 증거를 읽지 못했습니다.")}
+            do {
+                targets = try await usesLiveDiagnosticTargets
+                    ? CodexAccountTransitionTarget.diagnosticTargets(records: rows, environments: environments) : targetReader(rows)
+            } catch { failures.append("관리형 서버의 실제 세션 연결 증거를 읽지 못했습니다.") }
         }
-        var homes=Set((targets ?? []).map(\.home))
-        if let home=try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex"){homes.insert(home)}
-        for row in (rows ?? []).filter({$0.agent == .codex}) {
-            if let raw=diagnosticEnvironment(row)?["CODEX_HOME"],let home=try? CodexAccountTransitionTarget.canonicalHome(raw){homes.insert(home)}
+        let defaultHome = (try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory() + "/.codex")) ?? NSHomeDirectory() + "/.codex"
+        var activeHomes = Set((targets ?? []).filter { target in
+            target.witnesses.contains { witness in
+                guard let process = byPID[witness.pid] else { return false }
+                return process.agent == .codex && process.started == witness.started && "/dev/" + process.tty == witness.tty
+            }
+        }.map(\.home))
+        let historical = Set(journal.map(\.home)).union(codexAccountTransitionStates.keys)
+        var socketCandidates = Set<String>()
+        for row in records where row.agent == .codex {
+            guard let home = CodexGroupIdentity.home(environment: environments[row.pid]) else { continue }
+            if active.contains(row.pid), !row.tty.isEmpty, row.tty != "??",
+               !ProcessDiscovery.ancestors(of: row.parent, byPID: byPID).contains(where: { $0.agent != nil && $0.tty == row.tty }) {
+                activeHomes.insert(home)
+            } else { socketCandidates.insert(home) }
         }
-        for state in journal.prefix(8) {homes.insert(state.home)}
-        var statuses:[String:CodexManagedServerStatus]=[:]
-        let selected=Array(homes.sorted().prefix(8)),records=rows ?? []
-        await withTaskGroup(of:(String,CodexManagedServerStatus).self) {group in
-            for home in selected {group.addTask {
-                let state=await withTaskGroup(of:CodexManagedServerStatus.self) {race in
-                    race.addTask {do{return try await services.inspect(home,records)}catch{return .init(phase:.unavailable,detail:"서버 상태 조회를 완료하지 못했습니다.")}}
-                    race.addTask {try? await Task.sleep(for:.seconds(6));return .init(phase:.unavailable,detail:"서버 상태 조회 시간이 지났습니다. 세션은 변경하지 않았습니다.")}
-                    let first=await race.next()!;race.cancelAll();return first
-                }
-                return (home,state)
-            }}
-            for await (home,status) in group {statuses[home]=status}
-        }
+        // Helpers inherit CODEX_HOME even when the CLI and its server have gone.
+        // A live server without an interactive window must answer on its own socket.
+        let historicalTemporary = historical.filter(RemoteDiagnostics.isTemporaryHome)
+        socketCandidates.formUnion(historicalTemporary)
+        socketCandidates.subtract(activeHomes)
+        socketCandidates.remove(defaultHome)
+        let probes = socketCandidates.filter { CodexQueueConnection.socketPath(home: $0) != nil }
+        let known = RemoteDiagnostics.serverHomes(defaultHome: defaultHome, active: activeHomes,
+                                                 historical: historical.subtracting(historicalTemporary))
+        let unconfirmed = probes.subtracting(known)
+        let homes = known + unconfirmed.sorted()
+        let selected = Array(homes.prefix(8))
+        let inspected = await diagnosticServerReads.collect(homes: selected, records: records, services: services)
+        let statuses = inspected.filter { !unconfirmed.contains($0.key) || $0.value.phase == .running }
         if homes.count>8 {failures.append("설정 홈이 많아 처음 8개만 조회했습니다.")}
         let keyboard=TerminalKeyboard.isAvailable,posting=CGPreflightPostEventAccess(),direct=terminalInputAvailable()
         let permissions:[JSONObject]=[
             ["id":"accessibility","label":"손쉬운 사용","state":keyboard ? "ok":"attention","detail":keyboard ? "이 앱의 권한이 허용되어 있습니다.":"원래 창을 검증하는 키보드 입력에는 이 Mac의 승인이 필요합니다."],
             ["id":"event_posting","label":"키 입력 권한","state":posting ? "ok":"attention","detail":posting ? "키 이벤트 게시가 허용되어 있습니다.":"이 앱의 키 이벤트 게시 허용을 확인해주세요."],
             ["id":"direct_input","label":"Terminal 직접 입력","state":direct ? "ok":"unavailable","detail":direct ? "손쉬운 사용 권한으로 원본 터미널에 입력합니다.":"Mac의 손쉬운 사용에서 AutoApprove를 허용해주세요. 별도 입력 서비스를 설치하지 않습니다."]]
-        var report = RemoteDiagnostics.report(nodeID:nodeID ?? store.value("webNodeID") ?? "local",name:name ?? Host.current().localizedName ?? "Mac",sessions:sessionCopy,records:rows,targets:targets,servers:statuses,attachments:journal,transitions:transitions,events:eventCopy,permissions:permissions,errors:failures)
+        let diagnosticObservations = await metadata.map { diagnosticRows($0, records: byPID, targets: targets ?? []) }
+        var report = RemoteDiagnostics.report(nodeID:nodeID ?? store.value("webNodeID") ?? "local",name:name ?? Host.current().localizedName ?? "Mac",sessions:snapshot.sessions,records:rows,targets:targets,observations:diagnosticObservations,servers:statuses,attachments:journal,transitions:codexAccountTransitionStates,events:eventCopy,permissions:permissions,errors:failures)
         report["guardDecisions"] = guardDecisionCounts
-        if let delivery = await groupDeliveryCheck() {
+        if let delivery = groupDeliveryCheck(observations: rows == nil ? nil : diagnosticObservations) {
             report["checks"] = ((report["checks"] as? [JSONObject]) ?? []) + [delivery]
             if delivery["state"] as? String == "attention", var summary = report["summary"] as? JSONObject, summary["level"] as? String == "ok" {
                 summary["level"] = "attention"; report["summary"] = summary
@@ -1400,10 +1430,9 @@ extension ApprovalEngine {
 
     /// Session-group delivery for every agent, Claude included: a member whose first queued message
     /// could not be typed, or that holds a parked message, is reported with the last hold reason.
-    private func groupDeliveryCheck() async -> JSONObject? {
+    private func groupDeliveryCheck(observations: [SessionGroupLiveSession]?) -> JSONObject? {
         guard let groups = try? SessionGroupStore(directory: paths.directory).load(), !groups.isEmpty,
               let box = try? groupMailbox() else { return nil }
-        let observations = try? await modelDisplaySessions()
         let live = observations ?? []
         var conflicts: [String] = observations == nil ? ["실행 중인 세션 조회 실패"] : []
         var held: [String] = [], pending = 0

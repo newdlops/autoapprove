@@ -349,6 +349,8 @@ extension ApprovalEngine {
                 }
                 guard target.phase == "issued" else { return }
                 groupStatusIdentities.removeValue(forKey: current.id)
+                groupConnectionObservation = nil
+                groupConversationStarts[current.id] = (nil, issued)
                 // A call from the new thread may already have arrived during the terminal write.
                 groupMCPIdentities = groupMCPIdentities.filter {
                     $0.value.runtimeID != current.id || $0.value.receivedAt >= issued

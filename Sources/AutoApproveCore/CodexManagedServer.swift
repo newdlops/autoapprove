@@ -15,10 +15,12 @@ public struct CodexManagedServerStatus:Codable,Equatable,Sendable {
 /// launch agent, enables remote control, restarts work or changes credentials.
 public struct CodexManagedServerServices:Sendable {
     public var inspect:@Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus
+    public var diagnose:@Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus
     public var prepare:@Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus
     public init(inspect:@escaping @Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus,
-                prepare:@escaping @Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus) {
-        self.inspect=inspect;self.prepare=prepare
+                prepare:@escaping @Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus,
+                diagnose:(@Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus)?=nil) {
+        self.inspect=inspect;self.prepare=prepare;self.diagnose=diagnose ?? inspect
     }
     public static var live:Self {
         Self(inspect:{home,records in
@@ -27,16 +29,23 @@ public struct CodexManagedServerServices:Sendable {
         },prepare:{home,records in
             let runtime=try CodexBundledRuntime.bundled()
             return try await local(executable:runtime?.executable).prepare(home,records)
+        },diagnose:{home,records in
+            if let running = try await background({ try CodexRunningServerDiagnostic.read(home: home) }) { return running }
+            let runtime = try CodexBundledRuntime.bundled()
+            return try await local(executable: runtime?.executable).inspect(home, records)
         })
     }
     public static func local(userHome:String=NSHomeDirectory(),executable:String?=nil,
                              verifyExecutable:(@Sendable (String) throws ->Void)?=nil)->Self {
         let verify:@Sendable (String) throws ->Void=verifyExecutable ?? {try CodexOfficialExecutable.verify($0)}
-        return Self(inspect:{home,records in try await background {
-            let client=try CodexManagedServerClient(home:home,userHome:userHome,executable:executable,records:records,verifyExecutable:verify,official:verifyExecutable==nil)
+        let readVerifier:@Sendable (String) throws ->Void=verifyExecutable ?? {try CodexOfficialExecutable.verifyForInspection($0)}
+        let inspect:@Sendable(String,[ProcessRecord]) async throws -> CodexManagedServerStatus = {home,records in try await background {
+            let client=try CodexManagedServerClient(home:home,userHome:userHome,executable:executable,records:records,verifyExecutable:readVerifier,official:verifyExecutable==nil,reading:true)
             return try client.inspect()
-        }},prepare:{home,records in try await background {
+        }}
+        return Self(inspect:inspect,prepare:{home,records in try await background {
             let client=try CodexManagedServerClient(home:home,userHome:userHome,executable:executable,records:records,verifyExecutable:verify,official:verifyExecutable==nil)
+            defer { CodexManagedServerClient.clearFeatures(home: client.home) }
             let before=try client.inspect()
             guard before.canPrepare else{return before}
             let enabled=try client.run(["features","enable","daemon_auto_start"])
@@ -58,7 +67,10 @@ public struct CodexManagedServerServices:Sendable {
             return .init(phase:.unavailable,version:after.version ?? before.version,detail:result.status==0
                 ? "서버 시작 명령은 끝났지만 실행 상태를 확인하지 못했습니다. 연결을 다시 확인해주세요."
                 : "관리형 서버를 시작하지 못했습니다. Codex 설치 상태를 확인한 뒤 연결을 다시 확인해주세요.")
-        }})
+        }},diagnose:{home,records in
+            if verifyExecutable == nil, let running = try await background({ try CodexRunningServerDiagnostic.read(home: home) }) { return running }
+            return try await inspect(home,records)
+        })
     }
     private static func background<T:Sendable>(_ body:@escaping @Sendable()throws->T) async throws ->T {
         let child=Task.detached(priority:.utility,operation:body)
@@ -71,14 +83,23 @@ private struct CodexManagedServerClient {
     let context:CodexCLIContext?
     let verifyExecutable:@Sendable (String) throws ->Void
     let official:Bool
+    private let cacheReads: Bool
+    private struct FeatureKey: Hashable {
+        let home: String, executable: CodexCLIContext.Identity
+        let config: CodexBundledRuntime.Identity?
+    }
+    private static let versions = CodexInspectionCache<CodexCLIContext.Identity, String>()
+    private static let features = CodexInspectionCache<FeatureKey, Bool>(ttl: 3)
+    static func clearFeatures(home: String) { features.invalidate { $0.home == home } }
     var executable:String? {context?.executable}
-    init(home:String,userHome:String,executable:String?,records:[ProcessRecord],verifyExecutable:@escaping @Sendable (String) throws ->Void,official:Bool) throws {
+    init(home:String,userHome:String,executable:String?,records:[ProcessRecord],verifyExecutable:@escaping @Sendable (String) throws ->Void,official:Bool,reading:Bool=false) throws {
         let canonicalHome=try CodexAccountTransitionTarget.canonicalHome(home)
         self.home=canonicalHome;self.userHome=userHome
         self.verifyExecutable=verifyExecutable
         self.official=official
-        let resolved=try CodexCLIContext.resolve(home:canonicalHome,userHome:userHome,executable:executable,records:records)
-        if official {context=try resolved.map{try CodexOfficialExecutable.context($0)}}
+        cacheReads = reading && official
+        let resolved=try CodexCLIContext.resolve(home:canonicalHome,userHome:userHome,executable:executable,records:records,observationOnly:reading)
+        if official {context=try resolved.map{try CodexOfficialExecutable.context($0,verifyExecutable:verifyExecutable)}}
         else {context=resolved}
         if let context {
             if !official {try verifyExecutable(context.executable)}
@@ -111,18 +132,32 @@ private struct CodexManagedServerClient {
         return backup
     }
     func autoStart() throws ->Bool {
+        guard cacheReads, let context else { return try readAutoStart() }
+        var info = stat()
+        let config = stat(home + "/config.toml", &info) == 0 ? CodexBundledRuntime.Identity(info) : nil
+        let key = FeatureKey(home: home, executable: context.identity, config: config)
+        return try Self.features.get(key, read: readAutoStart)
+    }
+    private func readAutoStart() throws -> Bool {
         let result=try run(["features","list"])
         let rows=result.output.split(separator:"\n").map{$0.split(whereSeparator:{$0.isWhitespace})}.filter{$0.first=="daemon_auto_start"}
         guard result.status==0,rows.count==1,rows[0].count==3,["true","false"].contains(String(rows[0][2])) else {throw AppError.message("Codex 데몬 자동 시작의 유효 설정을 확인하지 못했습니다.")}
         return rows[0][2]=="true"
     }
     func inspect() throws ->CodexManagedServerStatus {
-        guard let executable,FileManager.default.isExecutableFile(atPath:executable) else {
+        guard let context,FileManager.default.isExecutableFile(atPath:context.executable) else {
             return .init(phase:.missingCLI,detail:"이 Mac의 로그인 셸에서 Codex CLI를 찾지 못했습니다. Codex를 설치한 뒤 연결을 다시 확인해주세요.")
         }
-        let cli=try run(["--version"])
-        let value=cli.output.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard cli.status==0,value.hasPrefix("codex-cli ") else {
+        struct UnreadableVersion: Error {}
+        func readVersion() throws -> String {
+            let cli = try run(["--version"])
+            guard cli.status == 0 else { throw UnreadableVersion() }
+            return cli.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let value: String
+        do { value = try cacheReads ? Self.versions.get(context.identity, read: readVersion) : readVersion() }
+        catch is UnreadableVersion { return .init(phase:.unavailable,detail:"설치된 Codex 버전을 확인하지 못했습니다. CLI 설치와 실행 권한을 확인해주세요.") }
+        guard value.hasPrefix("codex-cli ") else {
             return .init(phase:.unavailable,detail:"설치된 Codex 버전을 확인하지 못했습니다. CLI 설치와 실행 권한을 확인해주세요.")
         }
         let version=String(value.dropFirst("codex-cli ".count))

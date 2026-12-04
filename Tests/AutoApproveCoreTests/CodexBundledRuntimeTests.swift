@@ -7,6 +7,23 @@ import Darwin
 enum BundledRuntimeProbe {
     static func runIfRequested()async->Bool {
         let args=Array(CommandLine.arguments.dropFirst())
+        if args == ["--diagnose-default-managed-server"] {
+            do {
+                let home = NSHomeDirectory() + "/.codex"
+                var timings: [Double] = []
+                for _ in 0..<2 {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let status = try await CodexManagedServerServices.live.diagnose(home, [])
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
+                    timings.append(elapsed)
+                    guard status.phase == .running, elapsed < 2 else {
+                        throw AppError.message("Read-only diagnostic: \(status.phase.rawValue), \(elapsed)s")
+                    }
+                }
+                print("Running server diagnostic cold=\(timings[0])s warm=\(timings[1])s")
+            } catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
+            return true
+        }
         if args.first=="--official-server-inspect" {
             do {
                 guard args.count==3,args[1].hasPrefix("/private/tmp/aa-managed2-daemon-") else {
@@ -120,6 +137,49 @@ extension ApprovalTests {
             try runtime.verifyUnchanged()
         }
         try expectEqual(calls.homes.count, 2)
+    }
+
+    func testManagedInspectionCoalescesAndRejectsChangedIdentity() throws {
+        let fixture = try BundledRuntimeFixture(), binary = fixture.binary
+        guard let initial = CodexCLIContext.Identity(binary.path) else { throw AppError.message("Missing executable") }
+        let cache = CodexInspectionCache<CodexCLIContext.Identity, Int>()
+        let lock = NSLock()
+        var calls = 0, failures = 0
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            let value = try? cache.get(initial) {
+                Thread.sleep(forTimeInterval: 0.025)
+                return lock.withLock { calls += 1; return calls }
+            }
+            if value != 1 { lock.withLock { failures += 1 } }
+        }
+        try expectEqual(calls, 1)
+        try expectEqual(failures, 0)
+        let original = try FileManager.default.attributesOfItem(atPath: binary.path)[.modificationDate] as! Date
+        let handle = try FileHandle(forWritingTo: binary)
+        try handle.seek(toOffset: 8)
+        try handle.write(contentsOf: Data([0xff]))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: original], ofItemAtPath: binary.path)
+        guard let changed = CodexCLIContext.Identity(binary.path) else { throw AppError.message("Missing changed executable") }
+        try expect(changed != initial)
+        try expectEqual(try cache.get(changed) { 2 }, 2)
+        cache.invalidate { $0 == changed }
+        try expectEqual(try cache.get(changed) { 3 }, 3)
+    }
+
+    func testRunningDaemonReportsVersionAndEffectiveHomeFeature() throws {
+        try expectEqual(CodexRunningServerDiagnostic.version(from: "codex-tui/0.173.0 (Mac OS; arm64)"), "0.173.0")
+        try expectNil(CodexRunningServerDiagnostic.version(from: "unknown (client 0.173.0)"))
+        var calls = 0
+        let value = try CodexRunningServerDiagnostic.autoStartEnabled { parameters in
+            calls += 1
+            if calls == 1 { return ["data": [["name": "other", "enabled": true]], "nextCursor": "second"] }
+            try expectEqual(parameters["cursor"] as? String, "second")
+            return ["data": [["name": "daemon_auto_start", "enabled": false]]]
+        }
+        try expectEqual(value, false)
+        try expectEqual(calls, 2)
+        try expectNil(try CodexRunningServerDiagnostic.autoStartEnabled { _ in ["data": [], "nextCursor": "repeated"] })
     }
 
     func testProfileShellReadsLongCommandOnce() throws {

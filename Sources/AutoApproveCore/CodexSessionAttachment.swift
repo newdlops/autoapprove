@@ -62,10 +62,13 @@ public struct CodexSessionAttachment:Codable {
         let byPID=ProcessDiscovery.index(records)
         return records.contains {child in
             guard ProcessDiscovery.ancestors(of:child.parent,byPID:byPID).contains(where:{$0.key==process.key}) else{return false}
-            if (child.executable as NSString).lastPathComponent=="codex-code-mode-host" {return false}
-            if isToolHost(child,of:process),authorizedToolHosts.contains(where:{$0.key==child.key && $0.parent==child.parent && $0.executable==child.executable && $0.tty==child.tty && $0.processGroup==child.processGroup}) {return false}
-            return child.agent != nil || child.processGroup != process.processGroup || (child.tty != "??" && child.tty != process.tty)
+            return independentDescendant(child, of: process, authorizedToolHosts: authorizedToolHosts)
         }
+    }
+    static func independentDescendant(_ child: ProcessRecord, of process: ProcessRecord, authorizedToolHosts: [ProcessRecord] = []) -> Bool {
+        if (child.executable as NSString).lastPathComponent == "codex-code-mode-host" { return false }
+        if isToolHost(child, of: process), authorizedToolHosts.contains(where: { $0.key == child.key && $0.parent == child.parent && $0.executable == child.executable && $0.tty == child.tty && $0.processGroup == child.processGroup }) { return false }
+        return child.agent != nil || child.processGroup != process.processGroup || (child.tty != "??" && child.tty != process.tty)
     }
     public static func goalIfPresent(home:String,threadID:String)throws->CodexGoal? {
         guard UUID(uuidString:threadID) != nil else{throw AppError.message("원래 대화 ID를 확인해주세요.")}

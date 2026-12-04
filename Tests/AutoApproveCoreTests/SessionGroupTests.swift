@@ -19,7 +19,7 @@ private final class GroupProcessChange: @unchecked Sendable {
     }
 }
 
-private final class GroupTerminalWriter: @unchecked Sendable {
+final class GroupTerminalWriter: @unchecked Sendable {
     private let lock = NSLock()
     private var output: [(tty: String, bytes: String)] = []
     private var rejections = 0
@@ -46,7 +46,7 @@ private final class GroupTerminalWriter: @unchecked Sendable {
     }
 }
 
-private final class GroupLineTerminal: @unchecked Sendable {
+final class GroupLineTerminal: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [(tty: String, text: String)] = []
     private var pendingInputs: [String: String] = [:]
@@ -70,7 +70,7 @@ private final class GroupLineTerminal: @unchecked Sendable {
     }
 }
 
-@MainActor private func waitForGroup(_ seconds: Double, _ condition: () async -> Bool) async throws -> Bool {
+@MainActor func waitForGroup(_ seconds: Double, _ condition: () async -> Bool) async throws -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while Date() < deadline {
         if await condition() { return true }

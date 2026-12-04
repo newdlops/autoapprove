@@ -63,3 +63,67 @@ extension ApprovalTests {
         try expect(await !waitForFixtureSignal(spawned, timeout: .milliseconds(150)))
     }
 }
+
+extension ApprovalTests {
+    @MainActor func testDiagnosticHomesKeepLiveProcessesAndRecoveryShells() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(directory: root)
+        try paths.prepare()
+        let missing = root.appendingPathComponent("retired").path
+        let liveHome = try CodexAccountTransitionTarget.canonicalHome(root.appendingPathComponent("active").path)
+        let recoveringHome = root.appendingPathComponent("recovering").path
+        let helperHome = root.appendingPathComponent("helper-only").path
+        try FileManager.default.createDirectory(atPath: helperHome, withIntermediateDirectories: true)
+        let standaloneHome = try CodexAccountTransitionTarget.canonicalHome(root.appendingPathComponent("standalone").path)
+        let externalHome = "/Volumes/AutoApprove-fixture-" + UUID().uuidString + "/unmounted-home"
+        let rows = ProcessDiscovery.parse("""
+        60050 1 ttys050 60050 60051 Tue Dec 1 11:10:00 2026 /bin/zsh
+        60051 60050 ttys050 60051 60051 Tue Dec 1 11:11:00 2026 /fixture/codex
+        60052 1 ?? 60052 0 Tue Dec 1 11:12:00 2026 /fixture/codex
+        60053 1 ?? 60053 0 Tue Dec 1 11:13:00 2026 /fixture/codex
+        60054 1 ttys054 60054 60054 Tue Dec 1 11:14:00 2026 /fixture/codex
+        """)
+        let original = AgentSession(id: rows[1].key, agent: .codex, pid: rows[1].pid, started: rows[1].started,
+                                   tty: "/dev/ttys050", cwd: root.path, terminal: .terminal)
+        let last = rows[4]
+        let standalone = AgentSession(id: last.key, agent: .codex, pid: last.pid, started: last.started,
+                                      tty: "/dev/" + last.tty, cwd: root.path, terminal: .terminal)
+        var expired = original
+        expired.id = "expired"; expired.pid += 90
+        var goneShell = rows[0]; goneShell.pid += 90
+        var gone = CodexSessionAttachment(context: .init(session: expired, process: rows[1], shell: goneShell, conversationID: nil), home: missing)
+        gone.phase = .review
+        var recovering = CodexSessionAttachment(context: .init(session: expired, process: rows[1], shell: rows[0], conversationID: nil), home: recoveringHome)
+        recovering.phase = .waitingShell
+        var external = gone
+        external.home = externalHome
+        let store = try AuditStore(path: paths.database)
+        try store.set("codexSessionAttachments", String(decoding: JSONEncoder().encode(["expired":gone, "recoverable":recovering, "external":external]), as: UTF8.self))
+        let target = CodexAccountTransitionTarget(home: liveHome, executable: "/fixture/codex", witnesses: [
+            .init(pid: original.pid, started: original.started, tty: original.tty, threadID: nil)])
+        let services = CodexManagedServerServices(inspect: { _,_ in .init(phase: .running, version: "0.166.0", detail: "fixture") },
+                                                 prepare: { _,_ in throw AppError.message("Unexpected server mutation") })
+        let engine = try ApprovalEngine(paths: paths, processReader: { rows }, codexGroupReader: { _ in nil },
+            codexGroupEnvironment: { process in
+                let homes: [Int32: String] = [60051:liveHome, 60052:missing, 60053:helperHome, 60054:standaloneHome]
+                return homes[process.pid].map { ["CODEX_HOME":$0] }
+            }, isolateByDefault: true,
+            codexAccountTargets: { _ in [target] }, codexManagedServers: services)
+        defer { engine.stop() }
+        engine.updateDiscovery([original, standalone], records: rows)
+        let start = ContinuousClock.now
+        let report = await engine.diagnostics(nodeID: "fixture", name: "fixture")
+        try expect(start.duration(to: .now) < .seconds(2))
+        let servers = report["servers"] as? [JSONObject] ?? []
+        try expect(servers.contains { $0["id"] as? String == RemoteDiagnostics.homeID(liveHome) && $0["phase"] as? String == "running" })
+        try expect(servers.contains { $0["id"] as? String == RemoteDiagnostics.homeID(standaloneHome) })
+        try expect(!servers.contains { $0["id"] as? String == RemoteDiagnostics.homeID(helperHome) })
+        try expect(!servers.contains { $0["id"] as? String == RemoteDiagnostics.homeID(missing) })
+        let attachments = report["attachments"] as? [JSONObject] ?? []
+        try expect(attachments.contains { $0["serverID"] as? String == RemoteDiagnostics.homeID(recoveringHome) && $0["current"] as? Bool == true })
+        try expect(!attachments.contains { $0["serverID"] as? String == RemoteDiagnostics.homeID(missing) })
+        try expect(!servers.contains { $0["id"] as? String == RemoteDiagnostics.homeID(externalHome) })
+        try expect(attachments.contains { $0["serverID"] as? String == RemoteDiagnostics.homeID(externalHome) })
+    }
+}

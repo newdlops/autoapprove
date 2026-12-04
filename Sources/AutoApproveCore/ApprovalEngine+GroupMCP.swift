@@ -14,10 +14,11 @@ extension ApprovalEngine {
               session.agent == .codex, session.phase != .ended,
               let home = object["codexCallerHome"] as? String, home.hasPrefix("/"),
               !home.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = groupMCPClock()
         groupMCPIdentities = groupMCPIdentities.filter { now - $0.value.observedAt < Self.groupMCPIdentityLifetime }
         guard groupMCPIdentities[owner] != nil || groupMCPIdentities.count < 1024 else { return }
-        if let receipt = groupStatusIdentities[runtime], receipt.home == home, receipt.contradictedRollout == id { return }
+        if invalidatedGroupConversationIDs[runtime]?.contains(id) == true { return }
+        if let receipt = groupStatusIdentities[runtime], receipt.matches(session, home: home), receipt.contradictedRollout == id { return }
         if let issued = groupClearOperations?.lazy.flatMap(\.targets).first(where: {
             $0.phase == "issued" && $0.runtimeID == runtime && $0.providerHome == home
         }), let before = UUID(uuidString: issued.beforeID) {
@@ -29,17 +30,21 @@ extension ApprovalEngine {
         let previous = groupMCPIdentities[owner]
         // The same helper can see multiple conversations. Retain the conflict
         // until it expires or the bound terminal starts a new conversation.
-        let conflict = previous.map { $0.runtimeID == runtime && $0.tty == session.tty && $0.cwd == session.cwd &&
+        let conflict = previous.map { $0.pid == session.pid && $0.started == session.started && $0.runtimeID == runtime && $0.tty == session.tty && $0.cwd == session.cwd &&
             $0.home == home && $0.conversationID != id } == true
         let observedAt = conflict ? previous?.observedAt ?? now : now
-        groupMCPIdentities[owner] = GroupMCPIdentity(runtimeID: runtime, tty: session.tty, cwd: session.cwd,
+        groupMCPIdentities[owner] = GroupMCPIdentity(pid: session.pid, started: session.started, runtimeID: runtime, tty: session.tty, cwd: session.cwd,
                                                     home: home, conversationID: conflict ? nil : id, observedAt: observedAt, receivedAt: Date())
+        if groupStatusIdentities[runtime]?.fromMCP == true, groupMCPIdentity(for: session, home: home) == nil,
+           groupStatusIdentities[runtime]?.home == home {
+            groupStatusIdentities.removeValue(forKey: runtime)
+        }
     }
 
     func groupMCPIdentity(for session: AgentSession, home: String?) -> GroupMCPIdentity? {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = groupMCPClock()
         let candidates = groupMCPIdentities.values.filter {
-            $0.runtimeID == session.id && $0.tty == session.tty && $0.cwd == session.cwd &&
+            $0.runtimeID == session.id && $0.pid == session.pid && $0.started == session.started && $0.tty == session.tty && $0.cwd == session.cwd &&
                 (home == nil || $0.home == home) && now - $0.observedAt < Self.groupMCPIdentityLifetime
         }
         guard let match = candidates.first, let id = match.conversationID,
@@ -195,7 +200,7 @@ extension ApprovalEngine {
         refreshSessionGroupBadges()
     }
 
-    @discardableResult public func refreshSessionGroupMemberID(groupID: UUID, memberID: UUID, expectedGroup: SessionGroup? = nil, expectedMember: SessionGroupMember? = nil, selectedReplacement: String? = nil, expectedConversationID: String? = nil, expectedRuntimeID: String? = nil, remainingLeaderOnly: Bool = false) async throws -> SessionGroupIdentityRefresh {
+    @discardableResult public func refreshSessionGroupMemberID(groupID: UUID, memberID: UUID, expectedGroup: SessionGroup? = nil, expectedMember: SessionGroupMember? = nil, selectedReplacement: String? = nil, expectedConversationID: String? = nil, expectedRuntimeID: String? = nil, remainingLeaderOnly: Bool = false, requireIdleIdentityProbe: Bool = false) async throws -> SessionGroupIdentityRefresh {
         let store = SessionGroupStore(directory: paths.directory), saved = try store.load()
         if let expectedGroup, saved.first(where: { $0.id == groupID })?.sameMembership(as: expectedGroup) != true {
             throw RemoteHTTPError(409, "그룹 구성이 바뀌어 갱신하지 않았습니다. get_session_groups로 다시 확인해주세요.")
@@ -267,7 +272,7 @@ extension ApprovalEngine {
             if !isCodex && (original.phase != .idle || original.pendingInTerminal || automaticInputBusy(runtime) || userInputHasPriority(runtime)) {
                 throw AppError.message("원래 터미널이 대기 중일 때 갱신할 수 있습니다. 작업·질문·승인 상태를 확인해주세요.")
             }
-            id = try await statusConversationID(original, backgroundOnly: isCodex, markRepeatedCard: isCodex)
+            id = try await statusConversationID(original, backgroundOnly: isCodex, markRepeatedCard: isCodex, requireIdle: requireIdleIdentityProbe)
             verifiedInTab = true
         }
         let verify = remoteProcessVerifier
@@ -362,7 +367,7 @@ extension ApprovalEngine {
             let rollout = connection.conversationID.flatMap(UUID.init(uuidString:))
             groupStatusIdentities[runtime] = GroupStatusIdentity(session: current, conversationID: id, home: home,
                                                                contradictedRollout: rollout == uuid ? nil : rollout, terminalName: verifiedName)
-        } else if isCodex, groupStatusIdentities[runtime]?.contradictedRollout == nil || UUID(uuidString: groupStatusIdentities[runtime]?.conversationID ?? "") != uuid {
+        } else if isCodex, UUID(uuidString: groupStatusIdentities[runtime]?.conversationID ?? "") != uuid {
             groupStatusIdentities.removeValue(forKey: runtime)
         }
         if !replacing, member.runtimeID == runtime, UUID(uuidString: member.conversationID) != uuid {
@@ -398,7 +403,7 @@ extension ApprovalEngine {
 
     /// Types /status into an empty composer and reads the fresh status card, including during Codex work.
     package func statusConversationID(_ original: AgentSession,backgroundOnly:Bool = false, markRepeatedCard: Bool = false,
-                                      waitForInput: Bool = true) async throws -> String {
+                                      waitForInput: Bool = true, requireIdle: Bool = false) async throws -> String {
         if original.agent == .codex, waitForInput {try await waitForGroupStatusInput(original,backgroundOnly:backgroundOnly)}
         let runtime = original.id
         guard !sendingMessages.contains(runtime), groupStatusQueries.insert(runtime).inserted else {
@@ -406,7 +411,13 @@ extension ApprovalEngine {
                                   diagnostics: ["delivery": "not_started", "retryable": "true"])
         }
         defer { groupStatusQueries.remove(runtime) }
+        func checkIdle(_ frame: RemoteTerminalFrame) throws {
+            if requireIdle, !Self.mailboxIdentityIdleScreen(frame.screen) || frame.question != nil {
+                throw RemoteHTTPError(409, "수신 탭이 다른 작업이나 입력을 기다리고 있어 세션 ID 조회를 보류했습니다.", diagnostics: ["delivery": "not_started"])
+            }
+        }
         let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
+        try checkIdle(before)
         let ready = original.agent == .codex ? CodexStatusIdentity.canQuery(before.screen) :
             SystemSafetyComposer.capture(before.screen, agent: original.agent, text: "/status") != nil &&
                 PromptDetector.normalizedLines(before.screen).last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("❯") })?.trimmingCharacters(in: .whitespaces) == "❯"
@@ -426,7 +437,7 @@ extension ApprovalEngine {
             else { hasPriorCard = (try? await groupStatusHistory(original) { !CodexStatusIdentity.cards($0).isEmpty }) == true }
             if hasPriorCard {
                 _ = try await sendOriginalTerminalMessage(original, object: ["text": "/pwd", "revision": before.revision],
-                    codexStatusQuery: true, textOnly: true, backgroundOnly: backgroundOnly)
+                    codexStatusQuery: true, textOnly: true, backgroundOnly: backgroundOnly, preflight: { try checkIdle($0) })
                 for _ in 0..<15 {
                     try await Task.sleep(for: .milliseconds(120))
                     let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: true, requireFresh: true)
@@ -444,6 +455,7 @@ extension ApprovalEngine {
         var historyBefore: CodexStatusIdentity?
         _ = try await sendOriginalTerminalMessage(original, object: ["text": "/status", "revision": before.revision], codexStatusQuery: original.agent == .codex, textOnly: original.agent == .codex, backgroundOnly:backgroundOnly, callerConfirmsCommand:true, preflight: { frame in
             guard original.agent == .codex else { return }
+            try checkIdle(frame)
             // Record the baseline for this send attempt. A prior /status can
             // finish while the new request is locating the original tab.
             baseline = frame.screen
@@ -559,7 +571,6 @@ extension ApprovalEngine {
             if let pid { return try readOne(pid) }
             return try readGroup(selectedPIDs)
         }
-        let registry = claudeRegistryReader, codexReader = codexGroupReader, codexEnvironment = codexGroupEnvironment
         // Discovery already recorded the process identities. Resolve metadata
         // from those records, then verify against the OS after the async reads.
         let discovered = ProcessDiscovery.index(self.records)
@@ -578,55 +589,13 @@ extension ApprovalEngine {
                   "/dev/" + record.tty == original.tty else { return nil }
             return (original, record)
         }
-        let rows = try await sessionMetadataReads.map(inputs, priority: priority) { pair -> (SessionGroupLiveSession, [String: String]?)? in
-            let (original, record) = pair
-            let environment = original.agent == .codex ? codexEnvironment(record) : ProcessEnvironment.read(record)
-            var row = SessionGroupLiveSession(session: original, conversationID: nil, providerHome: nil)
-            switch original.agent {
-            case .codex:
-                row.providerHome = CodexGroupIdentity.home(environment: environment)
-                do {
-                    if let location = try codexReader(record), UUID(uuidString: location.threadID) != nil {
-                        row.conversationID = location.threadID
-                        row.providerHome = URL(fileURLWithPath: location.database).deletingLastPathComponent().resolvingSymlinksInPath().path
-                    }
-                } catch CodexThreadLocationFailure.ambiguous { row.providerIdentityAmbiguous = true }
-                catch {}
-            case .agy:
-                row.providerHome = AgyHookInstaller.file.deletingLastPathComponent().path
-                let ids = try? ProcessOpenFiles.agyConversations(pid: record.pid, started: record.started)
-                row.providerIdentityAmbiguous = (ids?.count ?? 0) > 1
-                row.conversationID = ids?.count == 1 ? ids?.first : agySnapshot[original.id]?.conversationId
-            case .claude:
-                let registrations: [ClaudeSessionRegistration]
-                if let environment {
-                    let path = environment["CLAUDE_CONFIG_DIR"] ?? NSHomeDirectory() + "/.claude"
-                    let home = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-                    row.providerHome = home.path
-                    registrations = ClaudeSessionRegistry.read(records: [record], directory: home)
-                    row.inheritsClaudeConfigHome = environment["CLAUDE_CONFIG_DIR"] == nil
-                    row.claudePromptChannel = environment[ClaudePromptBridge.key]
-                } else { registrations = registry([record]) }
-                let own = registrations.filter { $0.processID == original.id }
-                guard !own.contains(where: { $0.kind == "bg" }) else { return nil }
-                let ids = Set(own.compactMap(\.conversationID))
-                row.providerIdentityAmbiguous = ids.count > 1
-                if ids.count == 1, let id = ids.first, UUID(uuidString: id) != nil {
-                    row.conversationID = id
-                    let matching = own.filter { $0.conversationID == id }
-                    if matching.count == 1 {
-                        row.messagingName = matching[0].peerName
-                        row.claudeRegisteredStatus = matching[0].status
-                        row.claudeRegisteredActivity = matching[0].activity
-                    }
-                }
-            case .shell: return nil
-            }
-            return (row, environment)
-        }.compactMap { $0 }
+        let rows = try await collectGroupMetadata(inputs, agySnapshot: agySnapshot, priority: priority)
         let byPID = try await Task.detached(priority: priority) { ProcessDiscovery.index(try reader()) }.value
         try Task.checkCancellation()
         guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
+        // Maintenance may inspect the old rollout to confirm or retry an issued clear.
+        // Published metadata must never advertise it as the current conversation.
+        let issuedClears = useStatusCache ? (groupClearOperations ?? []).flatMap(\.targets).filter { $0.phase == "issued" } : []
         let observed = rows.compactMap { observation, environment -> SessionGroupLiveSession? in
             guard let current = sessions[observation.id], current.phase != .ended, !isBackgroundGroupSession(current),
                   current.pid == observation.session.pid, current.started == observation.session.started,
@@ -640,32 +609,53 @@ extension ApprovalEngine {
                 result.conversationID = agyEvents[current.id]?.conversationId
             }
             result.tabShell = SessionGroupTabShell.observe(current, process: process, records: byPID, environment: environment)
+            if current.agent == .codex, let home = result.providerHome,
+               groupMCPIdentities.values.contains(where: { $0.runtimeID == current.id && $0.home != home }) {
+                // A return to an earlier home must not revive a receipt from before the switch.
+                groupMCPIdentities = groupMCPIdentities.filter { $0.value.runtimeID != current.id || $0.value.home == home }
+            }
+            if let status = groupStatusIdentities[current.id], !status.matches(current, home: result.providerHome) {
+                groupStatusIdentities.removeValue(forKey: current.id)
+            }
+            let excluded = invalidatedGroupConversationIDs[current.id] ?? []
+            if let observedID = result.conversationID.flatMap(UUID.init(uuidString:)), excluded.contains(observedID) {
+                result.conversationID = nil
+            }
             let mcp = current.agent == .codex ? groupMCPIdentity(for: current, home: result.providerHome) : nil
             let status = groupStatusIdentities[current.id]
-            // A helper confirming the new ID must not revive the rollout explicitly superseded by /clear.
-            let confirmsReceipt = status?.contradictedRollout != nil && mcp?.conversationID == status.flatMap { UUID(uuidString: $0.conversationID) }
-            if let mcp, let id = mcp.conversationID, !confirmsReceipt {
-                groupStatusIdentities.removeValue(forKey: current.id)
-                if result.conversationID == nil {
-                    result.conversationID = id.uuidString.lowercased()
-                    result.providerHome = mcp.home
-                    result.codexIdentityFromMCP = true
+            let observedID = result.conversationID.flatMap(UUID.init(uuidString:))
+            let statusID = status.flatMap { UUID(uuidString: $0.conversationID) }
+            let confirmsReceipt = status?.contradictedRollout != nil && (mcp?.conversationID == statusID || observedID == status?.contradictedRollout)
+            if let mcp, let id = mcp.conversationID, !result.providerIdentityAmbiguous, !excluded.contains(id), !confirmsReceipt {
+                if observedID == nil || observedID == id {
+                    if statusID != id || status == nil {
+                        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: id.uuidString.lowercased(),
+                                                                               home: mcp.home, fromMCP: true)
+                    }
+                    if observedID == nil {
+                        result.conversationID = id.uuidString.lowercased()
+                        result.providerHome = mcp.home
+                        result.codexIdentityFromMCP = true
+                    }
+                } else if observedID != statusID {
+                    groupStatusIdentities.removeValue(forKey: current.id)
                 }
-            } else if useStatusCache, let status {
-                let compatible = status.session.started == current.started && status.session.tty == current.tty &&
-                    status.session.cwd == current.cwd && status.session.agent == current.agent &&
-                    (result.providerHome == nil || status.home == nil || result.providerHome == status.home)
-                let observedID = result.conversationID.flatMap(UUID.init(uuidString:))
+            } else if useStatusCache, let status, let statusID, !excluded.contains(statusID), !result.providerIdentityAmbiguous {
                 let nameChanged = status.terminalName.map { name in
                     current.terminalTitle != status.session.terminalTitle &&
                         CodexProfileConversationBinding.terminalName(current.terminalTitle, cwd: current.cwd) != name
                 } ?? false
-                if compatible && !nameChanged && (observedID == nil || observedID == status.contradictedRollout) {
+                if !nameChanged && (observedID == nil || observedID == status.contradictedRollout) {
                     result.conversationID = status.conversationID
                     result.providerHome = result.providerHome ?? status.home
-                } else if nameChanged || !compatible || observedID != UUID(uuidString: status.conversationID) {
+                } else if nameChanged || observedID != statusID {
                     groupStatusIdentities.removeValue(forKey: current.id)
                 }
+            }
+            if let id = result.conversationID.flatMap(UUID.init(uuidString:)), issuedClears.contains(where: {
+                $0.identifies(current) && $0.providerHome == result.providerHome && UUID(uuidString: $0.beforeID) == id
+            }) {
+                result.conversationID = nil
             }
             return result
         }.sorted { $0.session.displayedTerminalTitle.localizedStandardCompare($1.session.displayedTerminalTitle) == .orderedAscending }

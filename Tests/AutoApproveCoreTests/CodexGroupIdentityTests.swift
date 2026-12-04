@@ -199,6 +199,10 @@ extension ApprovalTests {
                 try expectNotNil(SessionGroupMatching.match(saved.members[0], in: live))
             }
             try expectEqual(screen.inputs, [], "Observing normal work must not type into the terminal")
+            engine.groupMCPClock = { ProcessInfo.processInfo.systemUptime + 121 }
+            let expired = try await engine.sessionGroupSessions().first
+            try expectEqual(expired?.conversationID, screen.id)
+            try expectEqual(expired?.providerHome, "/fixture/home", "The expired helper receipt retains the verified terminal's home")
             // A real clear/new screen has only a fresh header, directory and composer.
             // Keep membership but stop using the old conversation for delivery.
             let boxed = "╭──────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.169.0)            │\n│ model: fixture                       │\n│ directory: /project                  │\n╰──────────────────────────────────────╯\nTip: Use /help."
@@ -214,6 +218,8 @@ extension ApprovalTests {
                 engine.receiveScreen(sessionID: session.id, raw: frame, generation: "same-cli")
                 let reset = try await engine.sessionGroupSessions()
                 try expectNil(reset.first?.conversationID)
+                _ = try await engine.mcpAction(proof)
+                try expectNil(try await engine.sessionGroupSessions().first?.conversationID, "A late receipt from the old thread cannot undo a manual clear")
                 try expectNil(SessionGroupMatching.match(saved.members[0], in: reset))
                 try expectNotNil(SessionGroupMatching.connection(saved.members[0], in: reset))
                 try expectEqual(try SessionGroupStore(directory: directory).load(), [saved], "A possible reset must not delete group membership")
@@ -727,7 +733,9 @@ extension ApprovalTests {
         let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) }) },
             approve: { _, _, _ in .missingTarget }, reveal: { _ in throw AppError.message("Refresh switched tabs") }, input: { _, _, _, input in screen.send(input) })
         let engine = try ApprovalEngine(paths: AppPaths(directory: directory), processReader: { [record] }, screenAdapters: [.iterm: adapter],
-            codexGroupReader: { _ in screen.location() }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] })
+            codexGroupReader: { _ in screen.location() }, codexGroupEnvironment: { _ in
+                ["CODEX_HOME": screen.screen == "switched home" ? "/fixture/other" : "/fixture/home"]
+            })
         defer { engine.stop() }
         engine.updateDiscovery([session], records: [record]); await engine.connectScreenHost(.iterm)
         let member = SessionGroupLiveSession(session: session, conversationID: nil, providerHome: "/fixture/home").member
@@ -774,6 +782,18 @@ extension ApprovalTests {
         try expectEqual(try await refresh().conversationID, mcpID)
         _ = try await engine.mcpAction(["tool": "disconnect", "owner": owner])
         try await checkUnavailable(storedID: mcpID)
+        try expectEqual(try await engine.sessionGroupSessions().first?.conversationID, mcpID)
+        let originalScreen = screen.screen
+        screen.setScreen("switched home")
+        try expectNil(try await engine.sessionGroupSessions().first?.conversationID)
+        screen.setScreen(originalScreen)
+        try expectNil(try await engine.sessionGroupSessions().first?.conversationID, "A home change invalidates the earlier binding")
+        try await observe(groupMCPProof(session, id: mcpID, owner: owner))
+        try expectEqual(try await engine.sessionGroupSessions().first?.conversationID, mcpID)
+        engine.updateDiscovery([session], records: [record], directories: [session.id: "/new-project"])
+        try expectNil(try await engine.sessionGroupSessions().first?.conversationID)
+        engine.updateDiscovery([session], records: [record], directories: [session.id: "/project"])
+        try expectNil(try await engine.sessionGroupSessions().first?.conversationID, "Returning to the old cwd cannot revive a stale receipt")
         try expectEqual(screen.inputs, [], "Refresh must not write anything into the Codex composer")
     }
 

@@ -50,6 +50,13 @@ extension ApprovalTests {
         try expectNil(SessionGroupMatching.policySession(member,in:rows))
     }
 
+    func testGroupObservationGraceRequiresIPCDelay() throws {
+        try expect(ApprovalEngine.observationIsCurrent(age: 10, ipcDelayed: false))
+        try expectFalse(ApprovalEngine.observationIsCurrent(age: 11, ipcDelayed: false))
+        try expect(ApprovalEngine.observationIsCurrent(age: 24.9, ipcDelayed: true))
+        try expectFalse(ApprovalEngine.observationIsCurrent(age: 25, ipcDelayed: true))
+    }
+
     func testSelectedProfileUsesBoundedMetadataReads() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:directory) }

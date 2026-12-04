@@ -91,6 +91,18 @@ enum CodexOfficialExecutable {
         try original.verifyUnchanged();try selected.verifyUnchanged()
         return selected.verifyingManagedExecutables(verifyExecutable)
     }
+    private static let inspectedSignatures = CodexInspectionCache<CodexCLIContext.Identity, Bool>()
+    static func verifyForInspection(_ path: String) throws {
+        let changed = AppError.message("조회 중 Codex 실행 파일이 바뀌었습니다.")
+        guard let identity = CodexCLIContext.Identity(path) else { throw changed }
+        _ = try inspectedSignatures.get(identity) {
+            try verify(path)
+            guard CodexCLIContext.Identity(path) == identity else { throw changed }
+            return true
+        }
+        guard CodexCLIContext.Identity(path) == identity else { throw changed }
+    }
+
     static func verify(_ path:String) throws {
         var requirement:SecRequirement?,code:SecStaticCode?
         let flags=SecCSFlags(rawValue:kSecCSStrictValidate | kSecCSCheckAllArchitectures)
