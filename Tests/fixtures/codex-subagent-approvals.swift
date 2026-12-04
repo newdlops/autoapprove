@@ -26,6 +26,9 @@ import Foundation
         idleRows[0]["status"] = ["type": "idle"]
         let unknownActivity = try CodexSubagentApprovals.activity(root: root, rows: idleRows)
         precondition(unknownActivity.phase == .unknown)
+        idleRows[1]["status"] = ["type":"notLoaded"]
+        let unloaded = try CodexSubagentApprovals.activity(root: root, rows: idleRows)
+        precondition(unloaded.children.first?.phase == .unknown && unloaded.summary.contains("서버에 로드되지 않음 1개"))
         idleRows[0]["status"] = ["type":"systemError"]
         precondition(CodexSubagentApprovals.rootConversations(rows:idleRows,cwd:"/fixture").map(\.id)==[root])
         idleRows[0]["status"] = ["type":"notLoaded"]

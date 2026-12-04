@@ -4,6 +4,7 @@ public struct CodexThreadActivity: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var title: String
     public var phase: SessionPhase
+    var notLoaded: Bool? = nil
 }
 
 public struct CodexActivitySnapshot: Codable, Equatable, Sendable {
@@ -30,11 +31,13 @@ public struct CodexActivitySnapshot: Codable, Equatable, Sendable {
         return .idle
     }
     var summary: String {
-        let counts = Dictionary(grouping: children, by: \.phase)
-        let parts = [SessionPhase.working, .approval, .input, .idle, .unknown].compactMap { phase -> String? in
+        let unloaded = children.filter { $0.notLoaded == true }.count
+        let counts = Dictionary(grouping: children.filter { $0.notLoaded != true }, by: \.phase)
+        var parts = [SessionPhase.working, .approval, .input, .idle, .unknown].compactMap { phase -> String? in
             guard let count = counts[phase]?.count else { return nil }
             return "\(phase.title) \(count)개"
         }
+        if unloaded > 0 { parts.append("서버에 로드되지 않음 \(unloaded)개") }
         return "부모 \(parent.phase.title) · 서브에이전트 " + (parts.isEmpty ? "없음" : parts.joined(separator: " · "))
     }
 }
@@ -177,7 +180,8 @@ enum CodexSubagentApprovals {
             default: phase = .unknown
             }
             let id = row["id"] as! String
-            return CodexThreadActivity(id: id, title: String((taskPath(row) ?? row["agentNickname"] as? String ?? row["name"] as? String ?? id).prefix(180)), phase: phase)
+            return CodexThreadActivity(id: id, title: String((taskPath(row) ?? row["agentNickname"] as? String ?? row["name"] as? String ?? id).prefix(180)), phase: phase,
+                notLoaded: status?["type"] as? String == "notLoaded" ? true : nil)
         }
         var snapshot = CodexActivitySnapshot(observedAt: Date(), parent: item(parent),
             children: owned.filter { $0.key != root }.values.map(item).sorted { $0.id < $1.id })

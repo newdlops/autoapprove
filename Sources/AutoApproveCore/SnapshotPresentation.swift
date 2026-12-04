@@ -66,7 +66,11 @@ extension AgentSession {
             }
             session.ownPhase = current.parent.phase
             session.phase = current.phase
-            session.activityDetail = current.summary
+            if phase == .approval, current.parent.phase == .approval, pendingInTerminal, let detail = activityDetail {
+                session.activityDetail = detail + " · " + current.summary
+            } else {
+                session.activityDetail = current.summary
+            }
             session.backgroundMonitoring = current.children.contains { $0.phase == .working } || terminal?.monitoring == true
         } else {
             session.codexActivity = nil

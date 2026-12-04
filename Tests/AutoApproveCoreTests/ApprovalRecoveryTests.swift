@@ -74,6 +74,25 @@ private final class DeliveredFrameProbe:@unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testCodexFenceHoldsPreserveReasonAndAudit() throws {
+        let probe = ApprovalRecoveryProbe()
+        let (engine,sessions,dir) = try recoveryEngine(probe, host: .terminal)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: dir) }
+        let base = recoveryPrompt("echo fixture").replacingOccurrences(of: "1. Yes", with: "1. Yes, proceed (y)")
+            .replacingOccurrences(of: "2. No", with: "2. No, and tell Codex what to do differently (esc)")
+        try expect(PromptDetector.detect(base, agent: .codex) != nil)
+        for (raw, phrase) in [("   ```\n\n" + base, "제목 앞의 코드 블록"),
+                              (base.replacingOccurrences(of: "echo fixture", with: "echo 'prefix ``` suffix'"), "요청에 코드 블록")] {
+            try expectNil(PromptDetector.detect(raw, agent: .codex))
+            try expectNil(TerminalChoiceQuestion.detectPermission(raw, agent: .codex))
+            for _ in 0..<2 { engine.receiveScreen(sessionID: sessions[0].id, raw: raw, generation: "fixture") }
+            let current = engine.snapshot.sessions.first { $0.id == sessions[0].id }
+            try expect(current?.pendingInTerminal == true && current?.pendingSummary?.contains(phrase) == true)
+            try expectEqual(engine.snapshot.events.filter { $0.outcome.contains(phrase) }.count, 1)
+        }
+        try expect(probe.inputs.isEmpty)
+    }
+
     func testTerminalTimeoutRetriesOnlyBeforeDispatch() async throws {
         final class CapturedScript: @unchecked Sendable {
             let lock = NSLock()
@@ -426,6 +445,23 @@ extension ApprovalTests {
         try expectEqual(probe.inputs.count,1)
         try expectEqual(frames.targets.count,0,"Fresh-frame recovery must never be used to repeat a possibly delivered permission")
     }
+    func testMissingObservationAfterDeliveryRequestsReview() async throws {
+        let probe = ApprovalRecoveryProbe()
+        let (engine, sessions, directory) = try recoveryEngine(probe, host: .terminal)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let id = sessions[0].id, prompt = recoveryPrompt("echo receipt")
+        engine.receiveScreen(sessionID: id, raw: prompt, generation: "original")
+        try await waitForRecovery({ probe.inputs.count == 1 }, "The fixture should receive the initial input")
+        let deadline = Date().addingTimeInterval(12)
+        while engine.snapshot.sessions.first?.pendingInTerminal != true && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try expect(engine.snapshot.sessions.first?.pendingInTerminal == true, "A missing observation must leave a visible review request")
+        engine.receiveScreen(sessionID: id, raw: prompt, generation: "original")
+        try expect(engine.snapshot.sessions.first?.pendingInTerminal == true)
+        try expectEqual(probe.inputs.count, 1)
+    }
+
     func testRepeatedUnsentApprovalRequestsReviewAfterFiveMismatches() async throws {
         let prompt = recoveryPrompt("echo mismatch")
         let probe = ApprovalRecoveryProbe()

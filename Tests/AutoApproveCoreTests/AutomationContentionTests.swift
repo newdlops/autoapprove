@@ -167,20 +167,31 @@ extension ApprovalTests {
         let engine = try ApprovalEngine(paths: paths, processReader: { [] }, screenAdapters:[.terminal:adapter,.iterm:adapter])
         defer { engine.stop() }
         try engine.start()
-        try expect(engine.sessionMonitoringActivity == nil)
+        // The managed-server watcher starts even with no visible windows, sessions or sleep hold.
+        guard let activity = engine.sessionMonitoringActivity else { throw AppError.message("Missing managed-server activity") }
         var session = AgentSession(id:"process:fixture",agent:.codex,pid:42,started:"fixture",tty:"/dev/ttys621",cwd:root.path,terminal:.terminal)
         engine.updateDiscovery([session],records:[])
-        guard let activity = engine.sessionMonitoringActivity else { throw AppError.message("Expected session monitoring activity") }
-        engine.updateDiscovery([session],records:[])
-        try expect(engine.sessionMonitoringActivity === activity)
         engine.disconnectScreenHost(.terminal)
-        try expect(engine.sessionMonitoringActivity == nil)
         session.terminal = .iterm
         engine.updateDiscovery([session],records:[])
-        try expect(engine.sessionMonitoringActivity != nil)
         engine.updateDiscovery([],records:[])
-        try expect(engine.sessionMonitoringActivity == nil)
-        engine.updateDiscovery([session],records:[])
+        try expect(engine.sessionMonitoringActivity === activity)
+
+        let monitor = MonitoringActivity()
+        monitor.start()
+        for source in MonitoringActivity.Source.allCases {
+            monitor.set(source, active: true)
+            guard let token = monitor.token else { throw AppError.message("Missing activity for \(source)") }
+            monitor.set(source, active: true)
+            try expect(monitor.token === token)
+            if source != .screen {
+                monitor.set(.screen, active: true)
+                monitor.set(.screen, active: false)
+                try expect(monitor.token === token)
+            }
+            monitor.set(source, active: false)
+            try expect(monitor.token == nil)
+        }
         engine.stop()
         try expect(engine.sessionMonitoringActivity == nil)
     }

@@ -208,11 +208,25 @@ public struct TerminalAppleEventReader {
         guard try strings(read("ttty")) == [tty] else { throw TerminalReadEventError.ambiguous }
         try write(property("titl", of: tab), .init(string: title), remaining())
         try write(property("tdct", of: tab), .init(boolean: true), remaining())
-        var displayed = try read("tdct")
-        while displayed.descriptorType == aeCode("list"), displayed.numberOfItems == 1, let item = displayed.atIndex(1) {
-            displayed = item
+        // Terminal returns one list per window, including empty lists for
+        // windows without the target. Require exactly one boolean leaf.
+        var displayFlag: Bool?
+        func collectFlag(_ descriptor: NSAppleEventDescriptor, depth: Int = 0) throws {
+            guard depth < 8, descriptor.numberOfItems <= 4096 else { throw TerminalReadEventError.incompatible }
+            if descriptor.descriptorType == typeAEList {
+                for index in 0..<descriptor.numberOfItems {
+                    guard let item = descriptor.atIndex(index + 1) else { throw TerminalReadEventError.incompatible }
+                    try collectFlag(item, depth: depth + 1)
+                }
+            } else {
+                guard displayFlag == nil, [typeBoolean, typeTrue, typeFalse].contains(descriptor.descriptorType) else {
+                    throw TerminalReadEventError.incompatible
+                }
+                displayFlag = descriptor.booleanValue
+            }
         }
-        guard displayed.booleanValue, try strings(read("titl")) == [title], try strings(read("ttty")) == [tty] else {
+        try collectFlag(read("tdct"))
+        guard displayFlag == true, try strings(read("titl")) == [title], try strings(read("ttty")) == [tty] else {
             throw AppError.message("원래 탭의 제목 표시를 확인하지 못했습니다.")
         }
         return title

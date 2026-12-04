@@ -489,36 +489,46 @@ public enum TerminalAdapter {
         return "\u{1b}[200~" + text.precomposedStringWithCanonicalMapping + "\u{1b}[201~"
     }
     public static func typeLine(target: ScreenTarget, text: String, expected: String? = nil) throws -> TerminalDelivery {
-        var request: JSONObject = ["tty": target.tty, "text": try claudeLinePayload(text)]
-        request["expected"] = expected
-        let literal = try AutomationScript.literal(request)
-        let output = try AutomationScript.run("""
-        (() => {
-          const app = Application('com.apple.Terminal'), target = \(literal);
-          \(AutomationScript.terminalSelectionGuard)
-          if (!app.running()) return 'missingTarget';
-          for (const window of app.windows()) {
-            let tabs = [];
-            try { tabs = window.tabs() || []; } catch (error) { continue; }
-            for (const tab of tabs) {
-              let tty = '';
-              try { tty = String(tab.tty()); } catch (error) { continue; }
-              if (tty !== target.tty) continue;
-              const jobs = tab.processes().map(p => String(p).toLowerCase()).filter(p => p !== 'login');
-              if (jobs.length === 0 || jobs.every(p => /^(?:-)?(?:\(SessionExitRecovery.scriptShellNames))$/.test(p))) return 'agentMissing';
-              if (target.expected !== undefined && String(tab.contents()).normalize('NFC').replace(/\\r\\n?/g, '\\n') !== target.expected.normalize('NFC').replace(/\\r\\n?/g, '\\n')) return 'screenChanged';
-              if (!preservesSelection(target.tty)) return 'screenChanged';
-              app.doScript(String(target.text).normalize('NFC'), {in: tab});
-              return 'sent';
-            }
-          }
-          return 'missingTarget';
-        })();
-        """, app: "Terminal", denied: .permissionDenied)
-        guard let result = TerminalDelivery(rawValue: output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let bound = boundResumeTarget(target), let identity = bound.sourceIdentity,
+              identity.uid == getuid(), identity.effectiveUID == geteuid(), identity.processGroup == identity.foregroundGroup,
+              NativeTerminalDevice.matches(target.tty, device: dev_t(bitPattern: identity.device)) else { return .agentMissing }
+        let screen: String
+        if let expected { screen = expected }
+        else {
+            screen = try resumeRead(bound)
+            guard !text.isEmpty, ClaudeComposerReadiness.isEmpty(screen), !RemoteMessageReadiness.hasMenu(screen, agent: .claude) else { return .screenChanged }
+        }
+        guard let process = try ProcessDiscovery.read(pid: identity.pid).first(where: {
+            $0.pid == identity.pid && $0.started == bound.sourceStarted && "/dev/" + $0.tty == bound.tty && $0.agent == .claude && $0.isForeground
+        }) else { return .agentMissing }
+        let body = try typeLineScript(target: bound, text: text, expected: screen, processName: (process.executable as NSString).lastPathComponent)
+        let output = try AutomationScript.run(body, app: "Terminal", denied: .permissionDenied)
+        guard let result = TerminalDelivery(rawValue: output) else {
             throw AppError.message("터미널 입력의 전달 결과를 확인하지 못했습니다.")
         }
         return result
+    }
+    package static func typeLineScript(target: ScreenTarget, text: String, expected: String, processName: String = "claude") throws -> String {
+        let literal = try AutomationScript.literal(["tty": target.tty, "text": try claudeLinePayload(text), "expected": expected, "processName": processName])
+        return """
+        (() => {
+          const app = Application('com.apple.Terminal'), target = \(literal);
+          \(AutomationScript.terminalTypingGuard)
+          \(TerminalProfileScriptQueries.inputTabs)
+          if (!app.running()) return 'missingTarget';
+          const matches = inputTabs(target.tty, true);
+          if (matches.length !== 1) return 'missingTarget';
+          const tab = matches[0];
+          if (inputHeld(target.tty)) return 'inputHeld';
+          if (tab.tty() !== target.tty) return 'missingTarget';
+          const jobs = tab.processes().map(job => String(job).split('/').pop());
+          if (!jobs.includes('claude') && !jobs.includes(target.processName)) return 'agentMissing';
+          const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
+          if (normalize(tab.contents()) !== normalize(target.expected)) return 'screenChanged';
+          app.doScript(target.text, {in: tab});
+          return 'sent';
+        })();
+        """
     }
     public static func restartScript(target: ScreenTarget, expected: String, command: String) throws -> String {
         let literal = try AutomationScript.literal(["tty":target.tty,"screen":expected,"command":command] as JSONObject)

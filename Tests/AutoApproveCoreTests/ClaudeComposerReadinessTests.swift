@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import AutoApproveCore
 
 extension ApprovalTests {
@@ -7,6 +8,38 @@ extension ApprovalTests {
         try expectEqual(try TerminalAdapter.claudeLinePayload(original), "\u{1b}[200~" + original + "\u{1b}[201~")
         try expectEqual(try TerminalAdapter.claudeLinePayload(""), "")
         try expect((try? TerminalAdapter.claudeLinePayload("text\u{1b}[201~")) == nil)
+        let js = JSContext()!
+        js.evaluateScript("""
+        let writes = [], jobs = ['claude'], selected = '/dev/neighbor', duplicate = false;
+        const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0, CGEventSourceFlagsState:()=>0};
+        const target = {tty:()=>'/dev/fixture', processes:()=>jobs, contents:()=>'original'};
+        const neighbor = {tty:()=>'/dev/neighbor'};
+        const front = {tabs:()=>duplicate?[neighbor,target]:[neighbor], selectedTab:()=>({tty:()=>selected})};
+        const back = {tabs:()=>[target]};
+        const windows = Object.assign(()=>[front, back], {0:front});
+        const app = {running:()=>true, windows, frontmost:()=>true, doScript:(text,{in:tab})=>{
+            if(tab!==target)throw Error('wrong recipient'); writes.push(text);
+        }};
+        function Application() {return app}
+        """)
+        for (setup, tty, screen, outcome) in [
+            ("","/dev/fixture","original","sent"),
+            ("","/dev/fixture","changed","screenChanged"),
+            ("","/dev/absent","original","missingTarget"),
+            ("duplicate=true","/dev/fixture","original","missingTarget"),
+            ("duplicate=false; jobs=['zsh','vim']","/dev/fixture","original","agentMissing"),
+            ("jobs=['claude']; selected='/dev/fixture'","/dev/fixture","original","inputHeld")
+        ] {
+            js.evaluateScript(setup)
+            let script = try TerminalAdapter.typeLineScript(target: .init(tty: tty), text: original, expected: screen)
+            try expectEqual(js.evaluateTerminalFixture(script)?.toString(), outcome)
+            try expect(js.exception == nil)
+        }
+        try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 1)
+        try expectEqual(js.evaluateScript("writes[0]")?.toString(), try TerminalAdapter.claudeLinePayload(original))
+        js.evaluateScript("selected='/dev/neighbor'; jobs=['2.1.0']")
+        let versioned = try TerminalAdapter.typeLineScript(target: .init(tty: "/dev/fixture"), text: original, expected: "original", processName: "2.1.0")
+        try expectEqual(js.evaluateTerminalFixture(versioned)?.toString(), "sent")
         let labeled = "━━━━ Opus ━━━━\n❯ " + original + "\n\n╌╌╌╌\n? for shortcuts"
         try expect(ClaudeComposerReadiness.containsOnly(original, screen: labeled))
         try expect(!ClaudeComposerReadiness.containsOnly(original, screen: labeled.replacingOccurrences(of: original, with: original + " 수정")))

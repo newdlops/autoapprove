@@ -9,6 +9,7 @@ struct ScreenAnalysis: Sendable {
     let agent: AgentKind
     let prompt: ApprovalPrompt?
     let request: PendingScreenRequest?
+    let permissionHold: (reason: String, fingerprint: String)?
     let claudeFeedback: String?
     let automaticChoice: TerminalChoiceQuestion?
     let activity: ActivityObservation
@@ -49,6 +50,7 @@ struct ScreenAnalysis: Sendable {
             } else { request = nil }
         } else { request = nil }
         self.request = request
+        permissionHold = agent == .codex && request?.phase == .approval ? PromptDetector.codexPermissionHold(lines) : nil
         if agent != .shell, prompt == nil, stop == nil, request?.phase == .input,
            let request, AutomaticQuestionDecision.mentionsModel(request.summary) || (agent == .codex && raw.contains("Question 1/1")),
            let choice = TerminalChoiceQuestion.detect(raw, agent: agent, prepared: lines, permissionPrompt: prompt, request: request),

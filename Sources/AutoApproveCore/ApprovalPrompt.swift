@@ -258,6 +258,22 @@ public enum PromptDetector {
         return dialogFooterStart(in: lines, after: last) != nil
     }
 
+    /// Explain why a visible permission menu failed validation without making it actionable.
+    static func codexPermissionHold(_ prepared: DetectionLines) -> (reason: String, fingerprint: String) {
+        let lines = prepared.trimmed
+        guard let heading = permissionHeading(lines, agent: .codex) else {
+            return ("화면에서 승인 제목과 요청 본문을 확인할 수 없어 자동 승인을 보류했습니다.", fingerprint(lines.suffix(32).joined(separator: "\n")))
+        }
+        let identity = fingerprint(lines[heading.index...].joined(separator: "\n"))
+        if lines[..<heading.index].filter({ $0.hasPrefix("```") }).count % 2 == 1 {
+            return ("승인 제목 앞의 코드 블록이 닫혔는지 확인할 수 없어 자동 승인을 보류했습니다.", identity)
+        }
+        if lines[heading.index...].contains(where: { $0.contains("```") }) {
+            return ("요청에 코드 블록 표시가 있어 실제 승인 메뉴와 예시를 구분할 수 없습니다. 원래 터미널에서 확인해주세요.", identity)
+        }
+        return ("승인 제목, 선택 항목과 확인 안내가 하나의 승인 요청인지 검증할 수 없습니다.", identity)
+    }
+
     enum NativeCodexDialog {
         case absent
         case rows([String])

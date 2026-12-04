@@ -147,7 +147,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     let osPermissionServices:OSPermissionServices
     private let osPermissionMonitoringEnabled:Bool
     private var osPermissionOwnerObservers: [NSObjectProtocol] = []
-    private var osPermissionTask:Task<Void,Never>?
+    private var osPermissionTask:Task<Void,Never>? {
+        didSet { monitoring.set(.osPermissions, active: osPermissionTask != nil) }
+    }
     var osPermissionScanning=false
     var osPermissionRequests:[String:OSPermissionRequest]=[:]
     var osPermissionLaunches:[String:OSPermissionLaunch]=[:]
@@ -233,10 +235,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var lastContact: Date
         var questionEditing = false
     }
-    var liveClaudeHooks: [String: LiveClaudeHook] = [:]
+    var liveClaudeHooks: [String: LiveClaudeHook] = [:] {
+        didSet { monitoring.set(.claudeHooks, active: !liveClaudeHooks.isEmpty) }
+    }
     var projectedClaudeApprovalSessionIDs = Set<String>()
     var claudeHookSignals: [String: RemoteTerminalChangeSignal] = [:]
-    private var claudeHookWaitTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var claudeHookWaitTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:] {
+        didSet { monitoring.set(.hookWait, active: !claudeHookWaitTasks.isEmpty) }
+    }
     private var parentSaveFailed = false
     private let codexQuestions = CodexQuestionCollector()
     private var codexCompletions = CodexCompletionTracker()
@@ -246,7 +252,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var claudeWorkIDs: [String: String] = [:]
     let questionTransport: CodexReplyTransport
     let codexQueue: CodexQueueTransport
-    private var codexApprovalTasks:[String:Task<Void,Never>]=[:]
+    private var codexApprovalTasks:[String:Task<Void,Never>]=[:] {
+        didSet { monitoring.set(.codexApprovals, active: !codexApprovalTasks.isEmpty) }
+    }
     private var childParentLookup: [String: Date] = [:]
     private var codexApprovalEpochs:[String:UUID]=[:]
     private let codexConversation:CodexConversationTransport
@@ -296,7 +304,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     var groupWorkerActions = Set<String>()
     var submittingGroupQueue: [UUID: UUID] = [:]
-    var groupDeliveryTask: Task<Void, Never>?
+    var groupDeliveryTask: Task<Void, Never>? {
+        didSet { monitoring.set(.groupDelivery, active: groupDeliveryTask != nil) }
+    }
     var groupMailboxStore: SessionGroupMailbox?
     var groupWaitTimer: Task<Void, Never>?
     let groupMailboxSignal = RemoteTerminalChangeSignal()
@@ -305,7 +315,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupMailboxLastFailure: (reason: String, at: Date)?
     var clearingMessageGroups = Set<UUID>()
     var messageClearRevisions: [UUID: UUID] = [:]
-    var groupMailboxTask: Task<Void, Never>?
+    var groupMailboxTask: Task<Void, Never>? {
+        didSet { monitoring.set(.mailbox, active: groupMailboxTask != nil) }
+    }
     var activeGroupMailboxMessages: Set<UUID> = []
     var claudeGroupPrompts: [String: (prompt: String, turn: String)] = [:]
     var groupMailboxDelegations: [UUID: (sessionID: String, prompt: String, at: Date, context: String)] = [:]
@@ -510,7 +522,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var pollTask: Task<Void, Never>?
     private var historyPollTask: Task<Void, Never>?
     private var screenPollTasks: [ScreenHost: Task<Void, Never>] = [:]
-    package private(set) var sessionMonitoringActivity: NSObjectProtocol?
+    private let monitoring = MonitoringActivity()
+    package var sessionMonitoringActivity: NSObjectProtocol? { monitoring.token }
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
     var unchangedScreenReads: [ScreenHost: Int] = [:]
     // Each session keeps its own monitor cadence. One question screen must not
@@ -694,7 +707,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var pendingBrowserLogin: UUID?
     var codexNativeAttachmentFailures:Set<String>=[]
     var codexAttachmentActiveIDs:Set<String>=[] { didSet { if oldValue != codexAttachmentActiveIDs { codexHoldRevision &+= 1 } } }
-    var codexManagedServerAutomaticTask:Task<Void,Never>?
+    var codexManagedServerAutomaticTask:Task<Void,Never>? {
+        didSet { monitoring.set(.managedServer, active: codexManagedServerAutomaticTask != nil) }
+    }
     var codexManagedServerAutomaticHomes:Set<String>=[]
     var codexManagedServerStartTask:Task<CodexManagedServerStatus,Error>?
     let usesLiveDiagnosticTargets: Bool
@@ -996,7 +1011,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         snapshot.mouseActivity = mouseActivity.status
         snapshot.keepAwake = keepAwakeEnabled ? KeepAwakeStatus(phase: .checking, detail: Self.keepAwakeChecking, enabled: true, ruleFile: powerControl.ruleFile())
             : KeepAwakeStatus(phase: .off, detail: Self.keepAwakeOff, enabled: false, ruleFile: powerControl.ruleFile())
-        snapshot.health.claude = HookInstaller.isInstalled() ? "설치됨 · 세션 이벤트 대기" : "훅 설치 필요"
+        let hooksInstalled = HookInstaller.isInstalled()
+        monitoring.set(.hookListener, active: hooksInstalled)
+        snapshot.health.claude = hooksInstalled ? "설치됨 · 세션 이벤트 대기" : "훅 설치 필요"
         // Restore only a connection the user explicitly enabled from the app.
         for host in ScreenHost.allCases {
             let enabled = host == .pty || (host == .tmux ? store.value(Self.enabledKey(host)) != "false" : store.value(Self.enabledKey(host)) == "true")
@@ -1121,7 +1138,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }, disconnected: { [weak self] id in
             Task { @MainActor in self?.disconnect(id) }
         })
-        try socket.start(); server = socket; invalidateObservationTasks()
+        try socket.start(); server = socket; monitoring.start(); invalidateObservationTasks()
         questionAutomationStopped = false
         keepAwakeStopped = false
         mouseActivity.setEnabled(store.value("mouseActivity") == "true")
@@ -1271,6 +1288,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for pending in terminalChoiceTasks.values { pending.task.cancel() }; terminalChoiceTasks.removeAll()
         manuallyChangedTerminalChoices.removeAll()
         answeredTerminalChoices.removeAll()
+        monitoring.stop()
         server?.stop(); server = nil
         webService?.stop(); webService = nil
         for pending in remoteInputReplies.values { pending.continuation.resume(throwing: AppError.message("앱이 종료되어 입력 전달 결과를 확인하지 못했습니다.")) }
@@ -3553,13 +3571,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   let host = ScreenHost(kind: session.terminal) else { return false }
             return screenConnections[host]?.enabled == true
         }
-        if needed, sessionMonitoringActivity == nil {
-            sessionMonitoringActivity = ProcessInfo.processInfo.beginActivity(
-                options: .userInitiatedAllowingIdleSystemSleep, reason: "Terminal 및 iTerm2 세션 연결 감시")
-        } else if !needed, let activity = sessionMonitoringActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            sessionMonitoringActivity = nil
-        }
+        monitoring.set(.screen, active: needed)
     }
 
     private func startObservationPolling() {
@@ -5114,6 +5126,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     public func installClaude(executable: String) throws {
         _ = try HookInstaller.install(executable: executable, home: paths.directory.path)
+        monitoring.set(.hookListener, active: true)
         snapshot.health.claude = "설치됨 · 다음 세션 이벤트 대기"
     }
     public func upgradeClaudeHooks(executable: String, settingsURL:URL = HookInstaller.settingsURL) {
@@ -5131,6 +5144,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             try releaseClaudeApproval(sessionID: pending.request.sessionID, requestID: pending.request.id)
         }
         _ = try HookInstaller.install(executable: nil, url: settingsURL)
+        monitoring.set(.hookListener, active: false)
         snapshot.health.claude = "훅 연결 해제됨"
         for id in targets {
             sessions[id]?.channel = .none; sessions[id]?.automatic = false
@@ -5712,9 +5726,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[sessionID]?.pendingRequestID = nil
             if let request {
                 activityTrackers.removeValue(forKey: sessionID)
-                sessions[sessionID]?.setPhase(request.phase, detail: "터미널에서 요청에 응답해주세요.", at: now)
-                sessions[sessionID]?.pendingSummary = request.summary; sessions[sessionID]?.pendingInTerminal = true
-                sessions[sessionID]?.pendingRequestID = "screen:\(generation):\(PromptDetector.fingerprint(request.summary))"
+                let reason = analysis.permissionHold?.reason
+                let fingerprint = analysis.permissionHold?.fingerprint ?? PromptDetector.fingerprint(request.summary)
+                let requestID = "screen:\(generation):\(fingerprint)"
+                sessions[sessionID]?.setPhase(request.phase, detail: reason ?? "터미널에서 요청에 응답해주세요.", at: now)
+                sessions[sessionID]?.pendingSummary = reason.map { request.choicesOnly ? $0 : $0 + "\n" + request.summary } ?? request.summary
+                sessions[sessionID]?.pendingInTerminal = true
+                sessions[sessionID]?.pendingRequestID = requestID
+                if let reason, sessionBeforeScreen.pendingRequestID != requestID || sessionBeforeScreen.activityDetail != reason {
+                    log(AuditEvent(sessionID: sessionID, summary: "Codex 승인 화면 확인 필요", outcome: reason, source: "터미널 화면"))
+                }
                 return
             }
             if let process = records.first(where: { $0.pid == session.pid }), !process.isForeground {
@@ -7383,11 +7404,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let remaining=max(0,8-Date().timeIntervalSince(deliveredAt))
             do {try await Task.sleep(nanoseconds:UInt64(remaining*1_000_000_000))} catch {return}
-            guard let self, self.screens[id]?.prompt.requestIdentity == requestIdentity,
-                  let observed = self.screenObservedAt[id], observed > deliveredAt,
-                  Date().timeIntervalSince(observed) < 6 else { return }
+            guard let self, let state = self.screens[id], state.dispatchID == dispatchID,
+                  state.generation == generation, state.prompt.requestIdentity == requestIdentity else { return }
+            let hasRecentObservation = state.isCurrent && self.screenObservedAt[id].map {
+                $0 > deliveredAt && Date().timeIntervalSince($0) < 6
+            } == true
             self.requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: requestIdentity,
-                detail: "승인 입력을 전달했지만 같은 요청이 계속 표시됩니다. 터미널에서 입력 상태를 확인해주세요.")
+                detail: hasRecentObservation
+                    ? "승인 입력을 전달했지만 같은 요청이 계속 표시됩니다. 터미널에서 입력 상태를 확인해주세요."
+                    : "승인 입력을 전달한 뒤 최신 화면을 확인하지 못했습니다. 원래 터미널에서 처리 결과를 확인해주세요.")
             self.publish()
         }
     }

@@ -944,18 +944,28 @@ extension ApprovalTests {
             try expectEqual(field(field(tab, "from"), "want")?.typeCodeValue, code("cwin"))
             return field(subject, "seld")?.typeCodeValue ?? 0
         }
+        func list(_ items: [NSAppleEventDescriptor]) -> NSAppleEventDescriptor {
+            let result = NSAppleEventDescriptor.list()
+            for (offset, item) in items.enumerated() { result.insert(item, at: offset + 1) }
+            return result
+        }
+        let enabled = NSAppleEventDescriptor(boolean: true)
+        let multiwindow = list([list([]), list([enabled]), list([])])
+        let cases: [([String], NSAppleEventDescriptor, Bool)] = [
+            ([tty], list([enabled]), true), ([tty], multiwindow, true),
+            ([tty], list([list([]), list([])]), false),
+            ([tty], list([list([enabled]), list([enabled])]), false),
+            ([tty], list([.init(boolean: false)]), false), ([tty], .init(string: "true"), false),
+            ([tty, tty], multiwindow, false), (["/dev/neighbor"], multiwindow, false),
+        ]
         var reads = [UInt32](), writes = [UInt32]()
-        for rows in [[tty], [tty, tty], ["/dev/neighbor"]] {
+        for (rows, displayReply, succeeds) in cases {
             reads.removeAll(); writes.removeAll()
             let reader = TerminalAppleEventReader { subject, _ in
                 let name = try property(subject)
                 reads.append(name)
                 if name == code("titl") { return .init(string: title) }
-                if name == code("tdct") {
-                    let list = NSAppleEventDescriptor.list()
-                    list.insert(.init(boolean: true), at: 1)
-                    return list
-                }
+                if name == code("tdct") { return displayReply }
                 let list = NSAppleEventDescriptor.list()
                 for (index, text) in rows.enumerated() { list.insert(.init(string: text), at: index + 1) }
                 return list
@@ -968,13 +978,13 @@ extension ApprovalTests {
                     else { try expectEqual(name, code("tdct")); try expect(value.booleanValue) }
                 }
             }
-            if rows == [tty] {
+            if succeeds {
                 try expectEqual(try apply(), title)
                 try expectEqual(reads, ["ttty","tdct","titl","ttty"].map(code))
                 try expectEqual(writes, ["titl","tdct"].map(code))
             } else {
                 try expectThrows(try apply())
-                try expect(writes.isEmpty)
+                if rows != [tty] { try expect(writes.isEmpty) }
             }
         }
     }

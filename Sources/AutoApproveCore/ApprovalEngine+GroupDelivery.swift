@@ -1620,7 +1620,7 @@ extension ApprovalEngine {
                 if let checked = adapter.checkedTypeLine { return try checked(target, "", frame.contents) }
                 return try type(target, "")
             }
-            if result == .screenChanged, let messageID, let conversation = live?.conversationID {
+            if result == .screenChanged || result == .inputHeld, let messageID, let conversation = live?.conversationID {
                 try groupMailbox().releaseSubmitEnter(messageID, conversation: conversation, prompt: text)
             }
             return result
@@ -1677,8 +1677,16 @@ extension ApprovalEngine {
             } catch let error as AutomationIPC.InputNotStarted {
                 throw RemoteHTTPError(409,error.localizedDescription,diagnostics:["delivery":"not_started","retryable":"true"])
             }
-            guard delivered == .sent else {
-                throw RemoteHTTPError(409, "대상 터미널 탭을 찾지 못해 입력하지 않았습니다.", diagnostics: ["delivery": "not_started"])
+            let failure: String?
+            switch delivered {
+            case .sent: failure = nil
+            case .missingTarget: failure = "대상 터미널 탭을 찾지 못해 입력하지 않았습니다."
+            case .agentMissing: failure = "대상 탭의 CLI 프로세스를 확인하지 못해 입력하지 않았습니다."
+            case .screenChanged: failure = "대상 탭의 화면이 바뀌어 입력하지 않았습니다."
+            case .inputHeld: failure = "사용 중인 터미널의 포커스를 유지하기 위해 대상 탭 입력을 보류했습니다."
+            }
+            if let failure {
+                throw RemoteHTTPError(409, failure, diagnostics: ["delivery": "not_started", "terminalResult": delivered.rawValue])
             }
             func submitted(within seconds: Double) async -> Bool {
                 let until = Date().addingTimeInterval(seconds)
@@ -1695,7 +1703,7 @@ extension ApprovalEngine {
                     guard !Task.isCancelled, sessions[session.id]?.pendingInTerminal == false, !remoteInputStopped, !snapshot.paused else { break }
                     let result = await submitRemainingClaudeDraft(text, session: session, live: groupTarget, target: target,
                         adapter: adapter, messageID: SessionGroupMessage.terminalMessageID(text), manualQuestion: manualQuestion)
-                    if let result, result != .screenChanged { break }
+                    if let result, result != .screenChanged, result != .inputHeld { break }
                     if await submitted(within: 0.3) { return }
                 } while Date() < deadline
             }

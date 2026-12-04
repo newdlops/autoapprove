@@ -4,6 +4,7 @@ public struct PendingScreenRequest: Sendable {
     public let phase: SessionPhase
     public let summary: String
     var requiresValidatedCommand: Bool = false
+    var choicesOnly = false
 }
 
 public enum QuestionDetector {
@@ -84,7 +85,7 @@ public enum QuestionDetector {
                 (agent == .codex && text.hasPrefix("no, and tell codex what to do differently"))
         }
         guard specific else { return nil }
-        return PendingScreenRequest(phase: .approval, summary: "승인 선택지가 보입니다. 요청 본문은 원래 터미널에서 확인해주세요.")
+        return PendingScreenRequest(phase: .approval, summary: "승인 선택지가 보입니다. 요청 본문은 원래 터미널에서 확인해주세요.", choicesOnly: true)
     }
 
     enum NativeCodexQuestion {
