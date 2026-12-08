@@ -39,11 +39,11 @@ private final class MonitorReadProgress: @unchecked Sendable {
 }
 
 package final class TerminalApprovalPermit: @unchecked Sendable {
-    fileprivate let path: String
+    package let path: String
     private let lock = NSLock()
     private var revoked = false
 
-    fileprivate init() throws {
+    package init() throws {
         path = FileManager.default.temporaryDirectory.appendingPathComponent("aa-approval-" + UUID().uuidString).path
         let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -52,11 +52,16 @@ package final class TerminalApprovalPermit: @unchecked Sendable {
 
     /// Only this process and the final host write may consume the file.
     /// Keep proof when a cancellation handler wins before the awaiting task resumes.
-    fileprivate func revoke() -> Bool {
+    @discardableResult
+    package func revoke() -> Bool {
         lock.withLock {
             if !revoked { revoked = unlink(path) == 0 }
             return revoked
         }
+    }
+
+    deinit {
+        _ = revoke()
     }
 }
 
@@ -100,7 +105,7 @@ package final class FencedCodexApprovalLease: Equatable, @unchecked Sendable {
         for permit in attached { _ = permit.revoke() }
     }
 
-    func attach(_ permit: TerminalApprovalPermit) -> Bool {
+    package func attach(_ permit: TerminalApprovalPermit) -> Bool {
         let valid: Bool = lock.withLock {
             guard !revoked, Date() < expiresAt else { return false }
             permits[ObjectIdentifier(permit)] = permit
@@ -110,7 +115,63 @@ package final class FencedCodexApprovalLease: Equatable, @unchecked Sendable {
         return valid
     }
 
-    func detach(_ permit: TerminalApprovalPermit) {
+    package func detach(_ permit: TerminalApprovalPermit) {
+        lock.withLock { _ = permits.removeValue(forKey: ObjectIdentifier(permit)) }
+    }
+}
+
+/// Thread-safe expiration, live ownership/transcript revalidation, and revocation lease
+/// exclusively for `agy` 4-choice approvals. Revoking it synchronously unlinks any attached
+/// single-use osascript approval permit so an in-flight write cannot deliver after state change.
+package final class AgyApprovalLease: Equatable, @unchecked Sendable {
+    let id = UUID()
+    let expiresAt: Date
+    private let lock = NSLock()
+    private var revoked = false
+    private var permits: [ObjectIdentifier: TerminalApprovalPermit] = [:]
+    private let revalidate: @Sendable () -> Bool
+
+    package init(expiresAt: Date, revalidate: @escaping @Sendable () -> Bool = { true }) {
+        self.expiresAt = expiresAt
+        self.revalidate = revalidate
+    }
+    package static func == (lhs: AgyApprovalLease, rhs: AgyApprovalLease) -> Bool { lhs.id == rhs.id }
+
+    package func isActive(now: Date = Date()) -> Bool {
+        lock.withLock { !revoked && now < expiresAt }
+    }
+
+    package func isValid(now: Date = Date()) -> Bool {
+        let active = isActive(now: now)
+        guard active else { return false }
+        guard revalidate() else {
+            revoke()
+            return false
+        }
+        return lock.withLock { !revoked && Date() < expiresAt }
+    }
+
+    package func revoke() {
+        let attached: [TerminalApprovalPermit] = lock.withLock {
+            revoked = true
+            let current = Array(permits.values)
+            permits.removeAll()
+            return current
+        }
+        for permit in attached { _ = permit.revoke() }
+    }
+
+    package func attach(_ permit: TerminalApprovalPermit) -> Bool {
+        let valid: Bool = lock.withLock {
+            guard !revoked, Date() < expiresAt else { return false }
+            permits[ObjectIdentifier(permit)] = permit
+            return true
+        }
+        if !valid { _ = permit.revoke() }
+        return valid
+    }
+
+    package func detach(_ permit: TerminalApprovalPermit) {
         lock.withLock { _ = permits.removeValue(forKey: ObjectIdentifier(permit)) }
     }
 }
@@ -129,6 +190,8 @@ public struct ScreenTarget: Equatable, Sendable {
     /// Active server-corroboration lease for a Codex dialog containing code fences.
     /// Checked up to the final write boundary and revoked synchronously on cancel/policy change.
     package var fencedApprovalLease: FencedCodexApprovalLease? = nil
+    /// Active ownership/transcript corroboration lease for an `agy` 4-choice dialog.
+    package var agyApprovalLease: AgyApprovalLease? = nil
     /// Convenience view of `fencedApprovalLease` validity at the moment of access.
     package var serverVerifiedCodexApproval: Bool {
         get { fencedApprovalLease?.isValid() == true }
@@ -209,24 +272,40 @@ public struct ScreenHostAdapter: Sendable {
                 if let lease = target.fencedApprovalLease, !lease.isValid() {
                     throw AutomationIPC.InputNotStarted(.invalidated)
                 }
+                if agent == .agy {
+                    guard let agyLease = target.agyApprovalLease, agyLease.isValid() else {
+                        throw AutomationIPC.InputNotStarted(.invalidated)
+                    }
+                }
                 return try approve(target, screen, agent)
             }
         }
         // Both processes must unlink the same single-use file. If the timeout
-        // handler or fenced-lease revocation wins, even an osascript that wakes up later cannot send input.
-        let permit = try TerminalApprovalPermit()
+        // handler or lease revocation wins, even an osascript that wakes up later cannot send input.
         let lease = target.fencedApprovalLease
+        let agyLease = agent == .agy ? target.agyApprovalLease : nil
+        if agent == .agy, agyLease == nil {
+            throw AutomationIPC.InputNotStarted(.invalidated)
+        }
+        let permit = try TerminalApprovalPermit()
+        defer {
+            agyLease?.detach(permit)
+            lease?.detach(permit)
+            _ = permit.revoke()
+        }
         if let lease, !lease.attach(permit) {
             throw AutomationIPC.InputNotStarted(.invalidated)
         }
-        defer {
-            lease?.detach(permit)
-            _ = permit.revoke()
+        if let agyLease, !agyLease.attach(permit) {
+            throw AutomationIPC.InputNotStarted(.invalidated)
         }
         do {
             let delivery = try await withTaskCancellationHandler {
                 try await dispatchInput(host,budget:10,admissionWait:AutomationIPC.approvalWait) {
                     if let lease, !lease.isValid() {
+                        throw AutomationIPC.InputNotStarted(.invalidated)
+                    }
+                    if let agyLease, !agyLease.isValid() {
                         throw AutomationIPC.InputNotStarted(.invalidated)
                     }
                     return try guardedApproval(target, screen, agent, permit)
@@ -295,7 +374,7 @@ public struct ScreenHostAdapter: Sendable {
         switch host {
         case .terminal:
             var adapter = ScreenHostAdapter(screens: { try TerminalAdapter.screens(ttys: $0.map(\.tty), includeCursor: false, purpose: .monitor) },
-                approve: { try TerminalAdapter.approve(tty: $0.tty, expectedScreen: $1, agent: $2, permit: nil, fencedLease: $0.fencedApprovalLease) },
+                approve: { try TerminalAdapter.approve(tty: $0.tty, expectedScreen: $1, agent: $2, permit: nil, fencedLease: $0.fencedApprovalLease, agyLease: $0.agyApprovalLease, sourcePID: $0.sourcePID, sourceStarted: $0.sourceStarted) },
                 reveal: { try TerminalAdapter.reveal(tty: $0.tty) },
                 resume: { try TerminalAdapter.resume(target: $0, region: $1, text: $2) },
                 completeResume: { try TerminalAdapter.completeResume(target: $0, stop: $1) },
@@ -318,7 +397,7 @@ public struct ScreenHostAdapter: Sendable {
             adapter.usesHostIPC = terminalReader == nil
             if terminalReader == nil {
                 adapter.guardedApproval = { target, screen, agent, permit in
-                    try TerminalAdapter.approve(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit, fencedLease: target.fencedApprovalLease)
+                    try TerminalAdapter.approve(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit, fencedLease: target.fencedApprovalLease, agyLease: target.agyApprovalLease, sourcePID: target.sourcePID, sourceStarted: target.sourceStarted)
                 }
                 adapter.monitorScreens = { targets, observed in
                     let sources = Dictionary(grouping: targets, by: \.tty).compactMapValues { group -> String? in
@@ -462,7 +541,7 @@ enum AutomationScript {
         function activeDialog(text) {
           const lines = normalize(text).split('\\n');
           while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-          if (target.agent === 'claude') return lines.join('\\n');
+          if (target.agent === 'claude' || target.agent === 'agy') return lines.join('\\n');
           const heading = normalize(target.dialog).split('\\n')[0].trim();
           let start = -1;
           for (let index = 0; index < lines.length; index++) if (lines[index].trim() === heading) start = index;
@@ -470,17 +549,25 @@ enum AutomationScript {
         }
         """
     static let consumeApprovalPermit = """
+        if (target.agent === 'agy' && (typeof target.agyExpiresAt !== 'number' || !Number.isFinite(target.agyExpiresAt) || !target.permit)) return 'screenChanged';
         if (target.fencedExpiresAt && Date.now() > target.fencedExpiresAt) return 'screenChanged';
+        if (target.agyExpiresAt !== undefined && Date.now() >= target.agyExpiresAt) return 'screenChanged';
         if (target.permit) {
           ObjC.bindFunction('unlink', ['int', ['char *']]);
+          if (target.agyExpiresAt !== undefined && Date.now() >= target.agyExpiresAt) return 'screenChanged';
           if (Number($.unlink(target.permit)) !== 0) return 'missingTarget';
         }
         """
     /// Scripts compare the dialog exactly as the detector returned it.
-    static func dialogData(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit? = nil, serverVerifiedCodex: Bool = false, fencedLease: FencedCodexApprovalLease? = nil) throws -> JSONObject {
+    static func dialogData(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit? = nil, serverVerifiedCodex: Bool = false, fencedLease: FencedCodexApprovalLease? = nil, agyLease: AgyApprovalLease? = nil) throws -> JSONObject {
         guard agent != .shell else { throw AppError.message("일반 셸에는 승인 입력을 전달할 수 없습니다.") }
         if let fencedLease, !fencedLease.isValid() {
             throw AppError.message("코드 블록 승인 검증이 만료되거나 취소되었습니다.")
+        }
+        if agent == .agy {
+            guard let agyLease, agyLease.isValid() else {
+                throw AppError.message("agy 승인 검증이 없거나 만료·취소되었습니다.")
+            }
         }
         let useVerified = (fencedLease?.isValid() == true || (fencedLease == nil && serverVerifiedCodex)) && agent == .codex
         let prompt = useVerified
@@ -490,6 +577,7 @@ enum AutomationScript {
         var target: JSONObject = ["tty": tty, "dialog": prompt.dialog, "agent": agent.rawValue]
         if let permit { target["permit"] = permit.path }
         if let fencedLease { target["fencedExpiresAt"] = fencedLease.expiresAt.timeIntervalSince1970 * 1000 }
+        if agent == .agy, let agyLease { target["agyExpiresAt"] = agyLease.expiresAt.timeIntervalSince1970 * 1000 }
         return target
     }
 }
@@ -913,14 +1001,36 @@ public enum TerminalAdapter {
         })();
         """
     }
-    @discardableResult public static func approve(tty: String, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
-        try approve(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil, fencedLease: nil)
+    private static func agyProcessIsForeground(pid: Int32, started: String, tty: String) -> Bool {
+        guard let records = try? ProcessDiscovery.read(pid: pid) else { return false }
+        let expectedStarted = started.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return records.contains { record in
+            record.pid == pid &&
+                record.agent == .agy &&
+                "/dev/" + record.tty == tty &&
+                record.isForeground &&
+                record.started.split(whereSeparator: \.isWhitespace).joined(separator: " ") == expectedStarted
+        }
     }
-    fileprivate static func approve(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?, fencedLease: FencedCodexApprovalLease? = nil) throws -> TerminalDelivery {
+
+    @discardableResult public static func approve(tty: String, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
+        try approve(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil, fencedLease: nil, agyLease: nil, sourcePID: nil, sourceStarted: nil)
+    }
+    fileprivate static func approve(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?, fencedLease: FencedCodexApprovalLease? = nil, agyLease: AgyApprovalLease? = nil, sourcePID: Int32? = nil, sourceStarted: String? = nil) throws -> TerminalDelivery {
         if let fencedLease, !fencedLease.isValid() { return .screenChanged }
+        if agent == .agy {
+            guard permit != nil, let agyLease, agyLease.isValid() else { return .screenChanged }
+            guard let sourcePID, sourcePID > 0, let sourceStarted, !sourceStarted.isEmpty,
+                  agyProcessIsForeground(pid: sourcePID, started: sourceStarted, tty: tty) else { return .agentMissing }
+        }
         if NativeKeyboardActivity.live.hasPriority(terminal: .terminal, tty: tty) { return .inputHeld }
-        let script = try approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: fencedLease != nil, fencedLease: fencedLease)
+        let script = try approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: fencedLease != nil, fencedLease: fencedLease, agyLease: agyLease, sourcePID: sourcePID, sourceStarted: sourceStarted)
         if let fencedLease, !fencedLease.isValid() { return .screenChanged }
+        if agent == .agy {
+            guard let agyLease, agyLease.isValid() else { return .screenChanged }
+            guard let sourcePID, let sourceStarted,
+                  agyProcessIsForeground(pid: sourcePID, started: sourceStarted, tty: tty) else { return .agentMissing }
+        }
         let result = try javascript(script)
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
         if delivery == .inputHeld { NativeKeyboardActivity.live.holdCounts.record(.scriptGuard) }
@@ -928,10 +1038,22 @@ public enum TerminalAdapter {
     }
 
     public static func approvalScript(tty: String, expectedScreen: String, agent: AgentKind) throws -> String {
-        try approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil, serverVerifiedCodex: false, fencedLease: nil)
+        try approvalScript(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: nil, serverVerifiedCodex: false, fencedLease: nil, agyLease: nil, sourcePID: nil, sourceStarted: nil)
     }
-    package static func approvalScript(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?, serverVerifiedCodex: Bool = false, fencedLease: FencedCodexApprovalLease? = nil) throws -> String {
-        let target = try AutomationScript.dialogData(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: serverVerifiedCodex, fencedLease: fencedLease)
+    package static func approvalScript(tty: String, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?, serverVerifiedCodex: Bool = false, fencedLease: FencedCodexApprovalLease? = nil, agyLease: AgyApprovalLease? = nil, sourcePID: Int32? = nil, sourceStarted: String? = nil) throws -> String {
+        if agent == .agy, permit == nil {
+            throw AppError.message("agy 승인 허가가 필요합니다.")
+        }
+        if agent == .agy {
+            guard let sourcePID, sourcePID > 0, let sourceStarted, !sourceStarted.isEmpty else {
+                throw AppError.message("agy 대상 프로세스 정보가 필요합니다.")
+            }
+        }
+        var target = try AutomationScript.dialogData(tty: tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: serverVerifiedCodex, fencedLease: fencedLease, agyLease: agyLease)
+        if agent == .agy, let sourcePID, let sourceStarted {
+            target["agySourcePID"] = Int(sourcePID)
+            target["agySourceStarted"] = sourceStarted
+        }
         let data = try literal(target)
         return """
         (() => {
@@ -939,6 +1061,35 @@ public enum TerminalAdapter {
         \(AutomationScript.terminalTypingGuard)
         \(TerminalProfileScriptQueries.inputTabs)
         \(AutomationScript.approvalDialog)
+        function agyForegroundMatches() {
+          if (target.agent !== 'agy') return true;
+          if (!Number.isSafeInteger(target.agySourcePID) || target.agySourcePID <= 0 || typeof target.agySourceStarted !== 'string' || !target.agySourceStarted) return false;
+          try {
+            ObjC.import('Foundation');
+            const task = $.NSTask.alloc.init;
+            task.launchPath = '/bin/ps';
+            task.arguments = ['-p', String(target.agySourcePID), '-o', 'pid=,tty=,pgid=,tpgid=,lstart=,comm='];
+            task.environment = {LC_ALL: 'C', LANG: 'C'};
+            const outPipe = $.NSPipe.pipe;
+            task.standardOutput = outPipe;
+            task.standardError = $.NSPipe.pipe;
+            task.launch;
+            task.waitUntilExit;
+            if (Number(task.terminationStatus) !== 0) return false;
+            const data = outPipe.fileHandleForReading.readDataToEndOfFile;
+            const text = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)) || '';
+            const rows = String(text).split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+            if (rows.length !== 1) return false;
+            const parts = rows[0].split(/\\s+/);
+            if (parts.length < 10) return false;
+            const pid = Number(parts[0]), tty = parts[1], pgid = Number(parts[2]), tpgid = Number(parts[3]);
+            const started = parts.slice(4, 9).join(' ');
+            const comm = parts.slice(9).join(' ');
+            const expectedStarted = target.agySourceStarted.trim().replace(/\\s+/g, ' ');
+            const isAgy = comm === 'agy' || comm.endsWith('/agy');
+            return isAgy && pid === target.agySourcePID && ('/dev/' + tty) === target.tty && pgid > 0 && pgid === tpgid && started === expectedStarted;
+          } catch (_) { return false; }
+        }
         function skipClosed(read) {
           try { return read(); } catch (error) {
             if ([-1743, -1744].includes(Number(error.errorNumber || error.number)) || String(error).includes('-1743')) throw error;
@@ -950,6 +1101,7 @@ public enum TerminalAdapter {
           if (!tab.processes().some(p => p.toLowerCase().includes(target.agent))) return 'agentMissing';
           if (inputHeld(target.tty)) return 'inputHeld';
           if (tab.tty() !== target.tty || activeDialog(tab.contents()) !== normalize(target.dialog)) return 'screenChanged';
+          if (!agyForegroundMatches()) return 'agentMissing';
           \(AutomationScript.consumeApprovalPermit)
           app.doScript('', {in:tab});
           return 'sent';

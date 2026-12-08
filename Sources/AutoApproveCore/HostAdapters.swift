@@ -119,8 +119,14 @@ public enum ITermAdapter {
     }
     static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> TerminalDelivery {
         if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
+        if agent == .agy {
+            guard permit != nil, let agyLease = target.agyApprovalLease, agyLease.isValid() else { return .screenChanged }
+        }
         let script = try approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: permit)
         if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
+        if agent == .agy {
+            guard let agyLease = target.agyApprovalLease, agyLease.isValid() else { return .screenChanged }
+        }
         let result = try javascript(script)
         guard let delivery = TerminalDelivery(rawValue: result) else { throw AppError.message("승인 입력의 전달 결과를 확인하지 못했습니다.") }
         return delivery
@@ -129,7 +135,10 @@ public enum ITermAdapter {
         try approvalScript(target: target, expectedScreen: expectedScreen, agent: agent, permit: nil)
     }
     package static func approvalScript(target: ScreenTarget, expectedScreen: String, agent: AgentKind, permit: TerminalApprovalPermit?) throws -> String {
-        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)
+        if agent == .agy, permit == nil {
+            throw AppError.message("agy 승인 허가가 필요합니다.")
+        }
+        var data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, permit: permit, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease, agyLease: target.agyApprovalLease)
         data["jobPIDs"] = target.jobPIDs.map(Int.init)
         let literal = try AutomationScript.literal(data)
         return """
@@ -151,6 +160,7 @@ public enum ITermAdapter {
           let job = 0;
           try { job = Number(session.variable({named: 'jobPid'})) || 0; } catch (_) {}
           if (job > 0 && !target.jobPIDs.includes(job)) return 'agentMissing';
+          if (target.agent === 'agy' && !(job > 0 && target.jobPIDs.includes(job))) return 'agentMissing';
           if (inputHeld(target.tty)) return 'inputHeld';
           if (session.tty() !== target.tty || activeDialog(visible(session)) !== normalize(target.dialog)) return 'screenChanged';
           \(AutomationScript.consumeApprovalPermit)
@@ -339,17 +349,19 @@ public enum OrcaAdapter {
     public static func activeDialog(_ text: String, dialog: String, agent: AgentKind) -> String? {
         var lines = normalize(text).components(separatedBy: "\n")
         while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
-        if agent == .claude { return lines.joined(separator: "\n") }
+        if agent == .claude || agent == .agy { return lines.joined(separator: "\n") }
         let heading = normalize(dialog).components(separatedBy: "\n")[0].trimmingCharacters(in: .whitespaces)
         guard let start = lines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == heading }) else { return nil }
         return lines[start...].joined(separator: "\n")
     }
     /// Orca has no atomic compare-and-write, so the frame is re-read immediately before the write.
+    /// `agy` approvals require consumer-side revocation checks at the write boundary and stay manual on Orca.
     public static func approve(target: ScreenTarget, expectedScreen: String, agent: AgentKind) throws -> TerminalDelivery {
+        guard agent != .agy else { return .screenChanged }
         guard let handle = target.handle else { return .missingTarget }
         if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
         if NativeKeyboardActivity.live.hasPriority(terminal:.orca) {return .screenChanged}
-        let data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)
+        let data = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expectedScreen, agent: agent, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease, agyLease: target.agyApprovalLease)
         let dialog = data["dialog"] as? String ?? ""
         let current: String
         do { current = try readScreen(handle: handle) }

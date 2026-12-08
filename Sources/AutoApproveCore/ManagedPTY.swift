@@ -318,19 +318,36 @@ public final class ManagedPTY: @unchecked Sendable {
         lastUserInput = Date()
         notifyOutputObservers()
     }
-    private func writeBytes(_ data: Data) throws {
+    private enum WriteOutcome { case written, abortedBeforeWrite }
+
+    @discardableResult
+    private func writeBytes(_ data: Data, beforeFirstByte: (() -> Bool)? = nil) throws -> WriteOutcome {
         guard master >= 0 else { throw RemoteHTTPError(409, "PTY 연결이 종료되었습니다.") }
-        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        let initialDeadline = ProcessInfo.processInfo.systemUptime + 1
         writingInput = true
         defer { writingInput = false; deferredVTReplies.removeAll(keepingCapacity: true) }
-        func writeAll(_ bytes: Data) throws {
+        func writeAll(_ bytes: Data, deadline: TimeInterval, guardFirstByte: (() -> Bool)? = nil) throws -> WriteOutcome {
             var written = 0
-            try bytes.withUnsafeBytes { memory in
+            var activeDeadline = deadline
+            var guardDeadlineSet = false
+            return try bytes.withUnsafeBytes { memory in
                 while written < bytes.count {
+                    if written == 0, let guardFirstByte {
+                        if guardDeadlineSet && ProcessInfo.processInfo.systemUptime >= activeDeadline {
+                            return .abortedBeforeWrite
+                        }
+                        guard guardFirstByte() else { return .abortedBeforeWrite }
+                        if !guardDeadlineSet {
+                            activeDeadline = ProcessInfo.processInfo.systemUptime + 1
+                            guardDeadlineSet = true
+                        } else if ProcessInfo.processInfo.systemUptime >= activeDeadline {
+                            return .abortedBeforeWrite
+                        }
+                    }
                     let count = Darwin.write(master, memory.baseAddress!.advanced(by: written), bytes.count - written)
                     if count > 0 { written += count; continue }
                     if count < 0 && errno == EINTR { continue }
-                    if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), ProcessInfo.processInfo.systemUptime < deadline {
+                    if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), ProcessInfo.processInfo.systemUptime < activeDeadline {
                         // The child may be blocked echoing while our input fills
                         // its queue. The regular reader shares this lock, so drain
                         // output here before waiting for more input capacity.
@@ -340,23 +357,35 @@ public final class ManagedPTY: @unchecked Sendable {
                     }
                     throw AppError.message("PTY 입력 결과를 확인하지 못했습니다. 다시 보내지 말고 화면을 확인해주세요.")
                 }
+                return .written
             }
         }
-        try writeAll(data)
-        // Native terminal replies follow the complete input, never its prefix.
-        // A reply failure cannot change the receipt of fully delivered user data.
-        while !deferredVTReplies.isEmpty, ProcessInfo.processInfo.systemUptime < deadline {
+        let outcome = try writeAll(data, deadline: initialDeadline, guardFirstByte: beforeFirstByte)
+        // Non-agy callers (`beforeFirstByte == nil`) preserve the original shared 1s deadline and loop condition.
+        // Guarded `agy` calls get a fresh 1s budget for flushing deferred VT replies after pre-write checks.
+        let replyDeadline = beforeFirstByte == nil ? initialDeadline : ProcessInfo.processInfo.systemUptime + 1
+        while (beforeFirstByte == nil || (master >= 0 && !closing)), !deferredVTReplies.isEmpty, ProcessInfo.processInfo.systemUptime < replyDeadline {
             let replies = deferredVTReplies; deferredVTReplies.removeAll(keepingCapacity: true)
-            do { try writeAll(replies) } catch { break }
+            do { _ = try writeAll(replies, deadline: replyDeadline) } catch { break }
         }
+        return outcome
     }
     public func approve(expected: String, agent: AgentKind, jobPIDs: [Int32]) throws -> TerminalDelivery {
-        try approve(expected: expected, agent: agent, jobPIDs: jobPIDs, fencedLease: nil)
+        try approve(expected: expected, agent: agent, jobPIDs: jobPIDs, fencedLease: nil, agyLease: nil)
     }
-    package func approve(expected: String, agent: AgentKind, jobPIDs: [Int32], fencedLease: FencedCodexApprovalLease?) throws -> TerminalDelivery {
+    package func approve(expected: String, agent: AgentKind, jobPIDs: [Int32], fencedLease: FencedCodexApprovalLease?, agyLease: AgyApprovalLease? = nil) throws -> TerminalDelivery {
+        if agent == .agy {
+            guard let agyLease, agyLease.isValid() else { return .screenChanged }
+        }
         lock.lock(); defer { lock.unlock() }
         guard master >= 0, !closing else { return .missingTarget }
         if let fencedLease, !fencedLease.isValid() { return .screenChanged }
+        if agent == .agy {
+            readAvailable()
+            var pendingInput = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+            guard poll(&pendingInput, 1, 0) == 0, pendingInput.revents == 0 else { return .screenChanged }
+            guard let agyLease, agyLease.isActive() else { return .screenChanged }
+        }
         guard Date().timeIntervalSince(lastUserInput) >= 0.8, screen() == expected else { return .screenChanged }
         let group = tcgetpgrp(master)
         guard group > 0, jobPIDs.contains(group) else { return .agentMissing }
@@ -365,7 +394,19 @@ public final class ManagedPTY: @unchecked Sendable {
             : PromptDetector.detect(expected, agent: agent)
         guard let prompt else { return .screenChanged }
         if let fencedLease, !fencedLease.isValid() { return .screenChanged }
-        try writeBytes(Data((prompt.answer + "\r").utf8)); return .sent
+        let outcome = try writeBytes(Data((prompt.answer + "\r").utf8), beforeFirstByte: agent == .agy ? { [self] in
+            guard agyLease?.isValid() == true else { return false }
+            // Drain every queued PTY byte after revalidation so selection/screen changes
+            // that arrived during transcript verification are reflected before writing byte 0.
+            self.readAvailable()
+            var pendingInput = pollfd(fd: self.master, events: Int16(POLLIN), revents: 0)
+            guard poll(&pendingInput, 1, 0) == 0, pendingInput.revents == 0 else { return false }
+            guard self.master >= 0, !self.closing, Date().timeIntervalSince(self.lastUserInput) >= 0.8, self.screen() == expected else { return false }
+            let liveGroup = tcgetpgrp(self.master)
+            guard liveGroup > 0, jobPIDs.contains(liveGroup) else { return false }
+            return agyLease?.isActive() ?? false
+        } : nil)
+        return outcome == .written ? .sent : .screenChanged
     }
     public func recoveryInput(expected: String, input: RemoteTerminalInput, jobPIDs: [Int32], agent: AgentKind = .shell) throws -> TerminalDelivery {
         try recoveryInput(expected: expected, input: input, jobPIDs: jobPIDs, agent: agent, fencedLease: nil)
@@ -430,7 +471,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
             return TerminalScreen(tty: target.tty, contents: terminal.screen(), title: "PTY · " + terminal.descriptor.program)
         }) }, approve: { [self] target, expected, agent in
             guard let terminal = owned(tty: target.tty) else { return .missingTarget }
-            return try terminal.approve(expected: expected, agent: agent, jobPIDs: target.jobPIDs, fencedLease: target.fencedApprovalLease)
+            return try terminal.approve(expected: expected, agent: agent, jobPIDs: target.jobPIDs, fencedLease: target.fencedApprovalLease, agyLease: target.agyApprovalLease)
         }, reveal: { _ in nil }, resume: { [self] target,region,text in
             guard let terminal = owned(tty:target.tty) else { return .missingTarget }
             return try VerifiedResumeInput.deliver(region:region,text:text,read:{ terminal.screen() },write:{ expected,input in

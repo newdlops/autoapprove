@@ -63,6 +63,7 @@ test('original VT execution survives app reconnection and native input uses the 
     sockets[0].emit('connect'); heartbeat();
     const registration = sockets[0].messages.find(message => message.method === 'register').params.terminals[0];
     assert.equal(registration.streamAttached, true, 'A command started while the app is offline remains attached');
+    assert.equal(registration.agyPermitApproval, true, 'Updated extension advertises agy single-use permit support');
     const identity = registration.id;
     sockets[0].destroy(); await output('\r\nMac output while app restarts');
     reconnect(); sockets[1].emit('connect'); heartbeat();

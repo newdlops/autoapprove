@@ -118,7 +118,7 @@ async function registerTerminal(terminal: vscode.Terminal): Promise<void> {
 }
 function sendRegistration(): void {
   send('register', { terminals: Array.from(terminals.values()).map(state => ({
-    id: state.id, shellPID: state.shellPID, name: state.terminal.name, streamAttached: state.mirror?.valid === true, executionActive: state.executionActive, remoteInputVersion: 3, choiceInput: true,
+    id: state.id, shellPID: state.shellPID, name: state.terminal.name, streamAttached: state.mirror?.valid === true, executionActive: state.executionActive, remoteInputVersion: 3, choiceInput: true, agyPermitApproval: true,
     nativeWindowVersion: vscode.window.terminals.filter(terminal => terminal.name === state.terminal.name).length === 1 ? 2 : 0,
     ownerPID: Number(process.env.VSCODE_PID) || 0, windowToken,
     selected: state.native.selected, nativeGeneration: state.native.generation
@@ -244,10 +244,11 @@ function handleMessage(message: Record<string, any>): void {
     const state = Array.from(terminals.values()).find(state => state.id === message.terminalID);
     const success = connected && typeof message.id === 'string' && typeof message.fingerprint === 'string'
       && (message.dialog === undefined || typeof message.dialog === 'string')
+      && (message.agent !== 'agy' || typeof message.permit === 'string')
       && typeof message.generation === 'string' && typeof message.expiresAt === 'number'
-      && !!state?.execution && !!state.mirror?.consume(message as { id: string; fingerprint: string; generation: string; expiresAt: number; answer: string });
+      && !!state?.execution && !!state.mirror?.consume(message as { id: string; fingerprint: string; generation: string; expiresAt: number; answer: string; permit?: string });
     // No await between final validation and this write. Only the matched terminal object is used.
-    if (success) { state!.terminal.sendText('1\r', false); }
+    if (success) { state!.terminal.sendText(message.agent === 'agy' ? '\r' : '1\r', false); }
     send('actionResult', { actionID: message.id, success });
   }
 }

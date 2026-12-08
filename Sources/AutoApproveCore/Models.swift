@@ -280,6 +280,9 @@ public struct ConnectionHealth: Codable, Equatable {
     public var discoveryError: String?
     public var auditError: String?
     public var noticeError: String?
+    /// Dedicated hold message for Antigravity (agy) persistence/recovery so non-agy users
+    /// never see an unrelated global `auditError` banner.
+    public var agyHoldReason: String?
 }
 
 public struct ScreenHostHealth: Codable, Equatable {

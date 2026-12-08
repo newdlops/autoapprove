@@ -140,6 +140,64 @@ test('active dialog tolerates changed history but validates command, selection a
   }
 });
 
+test('agy accepts one Return only against the complete original screen and revocable permit', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const makePermit = (suffix: string) => {
+    const file = path.join(os.tmpdir(), `aa-approval-00000000-0000-4000-8000-${suffix}`);
+    fs.writeFileSync(file, '', { mode: 0o600 });
+    return file;
+  };
+  const mirror = new ScreenMirror();
+  const dialog = [
+    'Command',
+    '────────────────',
+    '',
+    'Requesting permission for:',
+    '   git status',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    "  2. Yes, and always allow in this conversation for commands that start with 'git status'",
+    "  3. Yes, and always allow for commands that start with 'git status' (Persist to settings.json)",
+    '  4. No, cancel',
+    '',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+    'esc to cancel'
+  ].join('\n');
+  await mirror.write(dialog.replace(/\n/g, '\r\n'));
+  const permit1 = makePermit('000000000001');
+  const permitRevoked = makePermit('000000000002');
+  fs.unlinkSync(permitRevoked);
+  const action = { id: 'agy', agent: 'agy', fingerprint: mirror.fingerprint(), dialog, generation: mirror.generation, expiresAt: Date.now() + 1000, answer: '', permit: permit1 };
+  assert.equal(mirror.consume({ ...action, dialog: undefined }), false);
+  assert.equal(mirror.consume({ ...action, permit: undefined }), false);
+  assert.equal(mirror.consume({ ...action, permit: '/tmp/not-a-permit' }), false);
+  assert.equal(mirror.consume({ ...action, id: 'revoked', permit: permitRevoked }), false);
+  const boundaryNow = Date.now();
+  assert.equal(mirror.consume({ ...action, id: 'boundary-expired', expiresAt: boundaryNow }, boundaryNow), false);
+  assert.equal(fs.existsSync(permit1), true, 'Expired agy action must not consume permit');
+  for (const answer of ['1', '2', '3']) { assert.equal(mirror.consume({ ...action, answer }), false); }
+  assert.equal(mirror.consume(action), true);
+  assert.equal(fs.existsSync(permit1), false, 'Permit must be atomically consumed on acceptance');
+  assert.equal(mirror.consume(action), false);
+  const permit2 = makePermit('000000000003');
+  await mirror.write(' changed');
+  assert.equal(mirror.consume({ ...action, id: 'changed', permit: permit2 }), false);
+  assert.equal(fs.existsSync(permit2), true, 'Rejected screen must not consume permit');
+  fs.unlinkSync(permit2);
+  mirror.dispose();
+
+  // Context above `Command` (e.g. an open code fence) must invalidate full-screen agy validation.
+  const fencedMirror = new ScreenMirror();
+  const permitFenced = makePermit('000000000004');
+  await fencedMirror.write(('```text\n' + dialog).replace(/\n/g, '\r\n'));
+  assert.equal(fencedMirror.consume({ ...action, id: 'fenced', fingerprint: fencedMirror.fingerprint(), generation: fencedMirror.generation, permit: permitFenced }), false);
+  fs.unlinkSync(permitFenced);
+  fencedMirror.dispose();
+});
+
 test('Claude validates the command preceding the permission heading', async () => {
   const dialog = 'Bash command\n  echo first\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel';
   const mirror = new ScreenMirror();

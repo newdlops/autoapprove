@@ -96,6 +96,7 @@ public final class TmuxRelay: @unchecked Sendable {
             }
             return result
         }, approve: { [self] target, expected, agent in
+            if agent == .agy { return .screenChanged }
             if let lease = target.fencedApprovalLease, !lease.isValid() { return .screenChanged }
             guard let dialog = try AutomationScript.dialogData(tty: target.tty, expectedScreen: expected, agent: agent, serverVerifiedCodex: target.serverVerifiedCodexApproval, fencedLease: target.fencedApprovalLease)["dialog"] as? String else { return .screenChanged }
             let current = try screen(target, fresh: true).contents

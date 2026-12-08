@@ -632,6 +632,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: leader tree validation, moves and legacy files",tests.testSessionGroupTreeValidationAndEdits),
             ("Session groups: reports only the assigned turn, one line",tests.testSessionGroupOrchestrationReportsOnlyTheAssignedTurn),
             ("Session groups: Claude leader resume then clear", tests.testClaudeLeaderResumeThenClear),
+            ("Antigravity: four-choice command panel", tests.testAgyFourChoiceCommandPanel),
             ("Antigravity: hook status and tool classification", tests.testAgyHookStatusAndToolClassification),
             ("Background desktop: terminals, developer and security apps are blocked",tests.testBackgroundDesktopPolicyBlocksTerminalsAndSecurityApps),
             ("Background desktop: key names and text strokes",tests.testBackgroundDesktopKeysAndStrokes),
@@ -1075,6 +1076,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Antigravity: single-use screen delivery", tests.testAgySingleUseScreenDelivery),
+            ("Antigravity: unclean crash recovery and DB startup", tests.testAgyUncleanCrashRecoveryAndDatabaseStartup),
             ("Screen scheduler: cancellation releases only the owned reservation", tests.testCancelledScreenReservationReleasesOnlyItsToken),
             ("Screen scheduler: system wake reschedules parked approvals", tests.testWakeReschedulesParkedScreenApproval),
             ("Automation IPC: focus read waits for a monitor and reuses the input slot", tests.testKeyboardTargetReadWaitsForMonitor),

@@ -1,5 +1,8 @@
 import { Terminal } from '@xterm/headless';
 import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 export function choiceInputBytes(value: string): string {
   if (/^digit:[1-9]$/.test(value)) return value.slice(6);
@@ -141,22 +144,40 @@ export class ScreenMirror {
     if (this.attempted.size > 512) { this.attempted.delete(this.attempted.values().next().value!); }
     return true;
   }
-  consume(action: { id: string; fingerprint: string; dialog?: string; agent?: string; generation: string; expiresAt: number; answer: string }, now = Date.now()): boolean {
-    if (!this.valid || this.pendingWrites !== 0 || action.generation !== this.generation || action.expiresAt < now || action.expiresAt > now + 5000 || action.answer !== '1') { return false; }
-    if (this.attempted.has(action.id)) { return false; }
+  consume(action: { id: string; fingerprint: string; dialog?: string; agent?: string; generation: string; expiresAt: number; answer: string; permit?: string }, now?: number): boolean {
+    const checkNow = now ?? Date.now();
+    if (!this.valid || this.pendingWrites !== 0 || action.generation !== this.generation || (action.agent === 'agy' ? action.expiresAt <= checkNow : action.expiresAt < checkNow) || action.expiresAt > checkNow + 5000 || action.answer !== (action.agent === 'agy' ? '' : '1')) { return false; }
+    if (this.attempted.has(action.id) || (action.agent === 'agy' && (!action.dialog || !action.permit))) { return false; }
     if (action.dialog !== undefined) {
       const normalize = (text: string) => text.normalize('NFC').replace(/\r\n?/g, '\n');
       const lines = normalize(this.snapshot()).split('\n');
       while (lines.length && !lines[lines.length - 1].trim()) { lines.pop(); }
       const expected = normalize(action.dialog);
       let start = 0;
-      if (action.agent !== 'claude') {
+      if (action.agent !== 'claude' && action.agent !== 'agy') {
         const heading = expected.split('\n')[0].trim();
         start = -1;
         for (let index = 0; index < lines.length; index++) { if (lines[index].trim() === heading) { start = index; } }
       }
       if (start < 0 || lines.slice(start).join('\n') !== expected) { return false; }
     } else if (action.fingerprint !== this.fingerprint()) { return false; }
+    if (action.agent === 'agy') {
+      const permit = action.permit!;
+      const base = path.basename(permit);
+      if (!/^aa-approval-[0-9A-Fa-f-]+$/.test(base)) { return false; }
+      try {
+        const dir = fs.realpathSync(path.dirname(permit));
+        const tmp = fs.realpathSync(os.tmpdir());
+        if (dir !== tmp) { return false; }
+        const stat = fs.lstatSync(permit);
+        if (!stat.isFile() || stat.isSymbolicLink() || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) { return false; }
+        // Re-check strict expiry immediately before consuming the single-use permit.
+        if ((now ?? Date.now()) >= action.expiresAt) { return false; }
+        fs.unlinkSync(permit);
+      } catch {
+        return false;
+      }
+    }
     this.attempted.add(action.id);
     if (this.attempted.size > 512) { this.attempted.delete(this.attempted.values().next().value!); }
     return true;

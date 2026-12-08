@@ -34,6 +34,7 @@ public struct ApprovalPrompt: Equatable, Sendable {
     var verifiedServerCommand: String? = nil
     var verifiedServerCommandCWD: String? = nil
     var verifiedServerItemKey: String? = nil
+    var agyToolName: String? = nil
 }
 
 public enum PromptDetector {
@@ -62,7 +63,12 @@ public enum PromptDetector {
     }
 
     static func detect(_ screen: String, agent: AgentKind, prepared: DetectionLines, allowFencedCodex: Bool = false) -> ApprovalPrompt? {
-        guard agent != .agy, agent != .shell else { return nil }
+        if agent == .agy {
+            guard let parsed = AgyCommandDialog.parse(screen) else { return nil }
+            return ApprovalPrompt(summary: parsed.displaySummary, answer: "", fingerprint: fingerprint(screen),
+                dialog: parsed.fullDialog, requestIdentity: fingerprint(parsed.fullDialog))
+        }
+        guard agent != .shell else { return nil }
         // Ordinary frames inspect only a bounded tail. A complete current Codex
         // menu may need its heading above that tail when the request is long.
         let rawLines: [String], lines: [String]

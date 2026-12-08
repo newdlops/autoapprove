@@ -143,11 +143,25 @@ import AutoApproveCore
                 try AgyHookInstaller.update(executable: command == "install-agy" ? executable : nil, home: paths.directory.path)
                 print("agy 훅 설정을 갱신했습니다. 실행 중인 agy 세션에서 반영되지 않으면 다시 열어주세요.")
             case "hook" where arguments.dropFirst().contains("--agy"):
-                let input = FileHandle.standardInput.readDataToEndOfFile()
-                guard input.count <= 1_000_000, let payload = (try? JSONSerialization.jsonObject(with: input)) as? JSONObject else {
-                    try printJSON(["decision":"ask"]); return
+                var input = Data()
+                do {
+                    while input.count <= 1_000_000 {
+                        guard let chunk = try FileHandle.standardInput.read(upToCount: min(65_536, 1_000_001 - input.count)),
+                              !chunk.isEmpty else { break }
+                        input.append(chunk)
+                    }
+                } catch {
+                    try printJSON(["decision": "deny", "reason": "AutoApprove 훅 입력을 읽지 못해 안전을 위해 이 도구 호출을 차단했습니다."])
+                    return
                 }
-                let fallback: JSONObject = payload["hookEventName"] as? String == "PreToolUse" ? ["decision":"ask"] : [:]
+                if input.count > 1_000_000 {
+                    try printJSON(["decision": "deny", "reason": "AutoApprove 훅 입력 크기가 1MB를 초과해 안전을 위해 이 도구 호출을 차단했습니다."])
+                    return
+                }
+                guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? JSONObject else {
+                    try printJSON(["decision": "deny", "reason": "AutoApprove 훅 입력 형식을 해석하지 못해 안전을 위해 이 도구 호출을 차단했습니다."])
+                    return
+                }
                 let fields = ["hookEventName","conversationId","fullyIdle","terminationReason","modelName","transcriptPath"]
                 var observation = payload.filter { fields.contains($0.key) }
                 if let tool = payload["toolCall"] as? JSONObject, let name = tool["name"] as? String {
@@ -162,8 +176,24 @@ import AutoApproveCore
                     }
                     observation["toolCall"] = call
                 }
-                let response = try? SocketClient.request(path: paths.socket, message: ["method":"agyHook","params":observation], timeout: payload["hookEventName"] as? String == "PreToolUse" ? 20 : 7)
-                try printJSON(response ?? fallback)
+                let isPreToolUse = payload["hookEventName"] as? String == "PreToolUse"
+                let timeout = isPreToolUse ? 20 : 7
+                let message: JSONObject = ["method":"agyHook","params":observation]
+                do {
+                    let response = try SocketClient.request(path: paths.socket, message: message, timeout: timeout)
+                    try printJSON(response)
+                } catch {
+                    if isPreToolUse {
+                        if let failure = error as? LocalSocketConnectionFailure,
+                           failure.code == ENOENT || failure.code == ECONNREFUSED {
+                            try printJSON(["decision": "ask"])
+                        } else {
+                            try printJSON(["decision": "deny", "reason": "AutoApprove 앱과 통신하지 못해 위험 명령 보류 상태를 확인할 수 없어 안전을 위해 이 도구 호출을 차단했습니다."])
+                        }
+                    } else {
+                        try printJSON([:])
+                    }
+                }
             case "hook":
                 do {
                     let input = FileHandle.standardInput.readDataToEndOfFile()

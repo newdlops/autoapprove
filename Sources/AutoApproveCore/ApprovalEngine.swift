@@ -995,7 +995,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             self.orcaSnapshotReader = { try await source.snapshot(handle: $0) }
         } else { self.orcaSnapshotReader = nil }
         try paths.prepare()
-        store = try AuditStore(path: paths.database)
+        store = try AuditStore(engineDatabasePath: paths.database)
         if let saved = store.value("childApprovalReceipts") {
             childApprovalReceipts = try JSONDecoder().decode([String: CodexChildApprovalNavigation.Receipt].self, from: Data(saved.utf8))
         }
@@ -1078,6 +1078,35 @@ private struct ScreenAnalysisStorageKey: Hashable {
             do {codexMigrationReconnectContexts=try JSONDecoder().decode([String:SessionExitRecovery].self,from:Data(saved.utf8))}
             catch {codexMigrationReconnectRecoveryError=error.localizedDescription}
         }
+        let hadPreexistingAgyArtifacts = store.value("agyStoreID") != nil ||
+            store.value("agyHookGuardsInitialized") != nil ||
+            FileManager.default.fileExists(atPath: Self.agyHookGuardCleanSealURL(in: paths.directory).path) ||
+            FileManager.default.fileExists(atPath: Self.agyHookGuardFailureMarkerURL(in: paths.directory).path) ||
+            FileManager.default.fileExists(atPath: Self.agyHookGuardInitPendingURL(in: paths.directory).path)
+        if store.engineDatabaseUsedFallback {
+            markAgyExternalConflict("파일 시스템이 원자적 DB 발행을 지원하지 않아 agy 자동 승인을 수동 보류했습니다.")
+            syncAgyGlobalHold()
+        } else if store.engineOpenedNonWALConverted && hadPreexistingAgyArtifacts {
+            markAgyExternalConflict("비-WAL 상태의 agy 데이터베이스가 감지되어 안전을 위해 agy 자동 승인을 수동 보류했습니다.")
+            syncAgyGlobalHold()
+        } else {
+            loadAgyPersistentStateFromStore(allowContentionDeferral: true)
+            if agyReceiptStoreCorrupted || agyInitReadWasContended {
+                syncAgyGlobalHold()
+            } else if !agyHookGuardsInitialized {
+                // Establish the initial baseline row and clean seal ONLY while holding `.agy-owner.lock`
+                // (`LOCK_SH`) and `.agy-persistence.lock` (`LOCK_EX`) so a second instance in `init` can never
+                // touch disk while a primary running instance owns this directory. Never acquire `LOCK_EX` on
+                // `.agy-owner.lock` or spawn background tasks during `init()`.
+                if !initializeAgyBaselineIfNeeded(preserveInitSentinel: false, allowRetryTask: false) {
+                    if !agyInitReadWasContended && !agyPersistenceDirty {
+                        markAgyExternalConflict(snapshot.health.agyHoldReason ?? "agy 초기 영속 상태를 생성하지 못했습니다.")
+                        _ = attemptDurableAgyInvalidationNow(payload: "init_failed\n")
+                    }
+                    syncAgyGlobalHold()
+                }
+            }
+        }
     }
     public func startCodexBrowserLogin(_ target: CodexAccountTransitionTarget) async throws {
         let home = try CodexAccountTransitionTarget.canonicalHome(target.home)
@@ -1154,7 +1183,88 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     public func start(poll: Bool = true, webByDefault: Bool = false) throws {
+        guard server == nil else { throw AppError.message("AutoApprove가 이미 실행 중입니다.") }
+        // Cancel and drain any pre-start persistence task on this instance BEFORE acquiring `.agy-owner.lock`
+        // so same-instance pre-start work can never race with `start()`.
+        agyPersistenceRunStop.set(true)
+        agyPersistenceRetryTask?.cancel(); agyPersistenceRetryTask = nil
+        agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+        agyDurableInvalidationTask?.cancel(); agyDurableInvalidationTask = nil
+        agyPersistenceWriteLock.withLock {}
+        var ownerLockAcquired = false
+        switch agyOwnerLock.acquire(in: paths.directory) {
+        case .acquired:
+            ownerLockAcquired = true
+        case .alreadyOwned:
+            throw AppError.message("AutoApprove가 이미 실행 중입니다.")
+        case .ioError:
+            // Lock file itself is unwritable/broken (not held by another running instance):
+            // isolate failure to agy (fail-closed) without blocking non-agy app startup.
+            agyOwnerLockBroken = true
+            agyReceiptStoreCorrupted = true
+            agyInitReadWasContended = false
+            agyLastOwnActiveToken = nil
+            snapshot.health.agyHoldReason = "agy 소유자 잠금 파일을 열지 못해 agy 자동 승인을 수동 보류했습니다."
+        }
+        var started = false
+        var armedRunToken: String?
+        var previousOwnerSlotWasClean = false
+        defer {
+            if !started {
+                if let token = armedRunToken, previousOwnerSlotWasClean {
+                    _ = agyOwnerLock.markCleanIfActive(in: paths.directory, token: token)
+                }
+                if armedRunToken != nil {
+                    agyOwnerRunToken = nil
+                }
+                agyOwnerLock.release()
+            }
+        }
+        // Pre-arm `"active:<runToken>\n"` + fsync in `.agy-owner.lock` BEFORE opening the socket so that
+        // any later failure (including clonefile CoW ENOSPC, chmod 500, SQLite lock, or SIGKILL) requires
+        // ZERO further disk writes to guarantee fail-closed recovery on restart. If arming fails because
+        // `.agy-owner.lock` itself is broken, `agyOwnerLockBroken` becomes `true` and refuses all `agyHook`
+        // PreToolUse calls (`deny`). If a previous run exited uncleanly while this run acquired `LOCK_EX`
+        // cleanly, agy automatic approval stays held (`agyReceiptStoreCorrupted = true`) while hooks still
+        // fall back safely to manual `ask` until the user explicitly resets the hold in Connection Settings.
+        var startArmFailed = !ownerLockAcquired
+        if ownerLockAcquired {
+            agyOwnerLockBroken = false
+            let slotState = agyOwnerLock.readSlotState(in: paths.directory)
+            let slotAcceptable: Bool
+            switch slotState {
+            case .clean:
+                previousOwnerSlotWasClean = true
+                slotAcceptable = true
+            case .active(let existingToken):
+                slotAcceptable = (existingToken == agyLastOwnActiveToken && agyPersistenceDirty && !agyReceiptStoreCorrupted)
+            case .dirtyOrForeign, .pathLostOrReplaced, .ioError:
+                slotAcceptable = false
+            }
+            if !slotAcceptable {
+                agyReceiptStoreCorrupted = true
+                agyInitReadWasContended = false
+                agyLastOwnActiveToken = nil
+                snapshot.health.agyHoldReason = "이전 실행이 정상 종료되지 않아 agy 자동 승인을 수동 보류했습니다. 터미널에서 직접 승인하거나 연결 설정에서 보류를 해제하세요."
+            } else if !agyReceiptStoreCorrupted {
+                let runToken = UUID().uuidString
+                if agyOwnerLock.markActive(token: runToken) {
+                    armedRunToken = runToken
+                    agyOwnerRunToken = runToken
+                    agyLastOwnActiveToken = runToken
+                } else {
+                    startArmFailed = true
+                    agyOwnerLockBroken = true
+                    agyReceiptStoreCorrupted = true
+                    agyInitReadWasContended = false
+                    agyLastOwnActiveToken = nil
+                    snapshot.health.agyHoldReason = "agy 실행 상태 표식을 기록하지 못해 안전을 위해 agy 훅과 자동 승인을 차단했습니다."
+                }
+            }
+        }
         remoteInputStopped = false
+        agyPersistenceRunStop = AgyGlobalHold()
+        syncAgyGlobalHold()
         try finishSubgroupDissolution()
         if poll { groupClearDiscoveryReady = false; startBackgroundJobMonitor() }
         if var state = try? groupOrchestration(), state.removeUndelivered() > 0 { try? saveGroupOrchestration(state) }
@@ -1167,7 +1277,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }, disconnected: { [weak self] id in
             Task { @MainActor in self?.disconnect(id) }
         })
-        try socket.start(); server = socket; monitoring.start(); invalidateObservationTasks()
+        try socket.start()
+        started = true
+        server = socket; monitoring.start(); invalidateObservationTasks()
+        if startArmFailed {
+            failClosedWithDurableAgyInvalidation(
+                snapshot.health.agyHoldReason ?? "agy 실행 상태 표식을 기록하지 못해 안전을 위해 agy 훅과 자동 승인을 차단했습니다.",
+                payload: "start_arm_failed\n"
+            )
+        }
+        recoverOrRefreshAgyStateOnStart()
+        if !isAgyGloballyHeld {
+            let pendingConvs = allUnconfirmedAgyConversations()
+            if !pendingConvs.isEmpty { scheduleAgyReceiptReconciliation(conversations: pendingConvs) }
+        }
         questionAutomationStopped = false
         keepAwakeStopped = false
         mouseActivity.setEnabled(store.value("mouseActivity") == "true")
@@ -1201,6 +1324,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                                 .union(self.fencedCodexVerificationTasks.keys)
                                 .union(self.screens.compactMap { $0.value.prompt.serverVerifiedFence ? $0.key : nil })
                             for id in fencedIDs { self.clearFencedCodexVerification(id) }
+                            for id in Set(self.agyActiveLeases.keys).union(self.agyCorroborationTasks.keys).union(self.agyVSCodePermits.values.map(\.sessionID)) { self.revokeAgyLease(id) }
                             for id in self.screens.keys { self.scheduleScreenApproval(id) }
                         }
                     }
@@ -1280,6 +1404,45 @@ private struct ScreenAnalysisStorageKey: Hashable {
         fencedCodexVerificationTasks.removeAll()
         for verified in verifiedFencedCodexApprovals.values { verified.lease.revoke() }
         verifiedFencedCodexApprovals.removeAll()
+        for id in Set(agyActiveLeases.keys).union(agyCorroborationTasks.keys).union(agyVSCodePermits.values.map(\.sessionID)) {
+            revokeAgyLease(id)
+        }
+        agyReceiptReconcileTask?.cancel(); agyReceiptReconcileTask = nil
+        agyPendingReconcileConversations.removeAll()
+        for entry in agyIdleCheckTasks.values { entry.task.cancel() }
+        agyIdleCheckTasks.removeAll()
+        for entry in agySessionStartCleanTasks.values { entry.task.cancel() }
+        agySessionStartCleanTasks.removeAll()
+        agyObservedCleanSessions.removeAll()
+        endedAgySessionKeys.removeAll()
+        endedAgySessionUptimes.removeAll()
+        endedAgyEvictionWatermark = 0
+        activeDiscoverySnapshotUptimes.removeAll()
+        agySessionObservedUptime.removeAll()
+        agyKnownProcessRecords.removeAll()
+        agyDiscoveredConversations.removeAll()
+        agyDiscoveryObserved = false
+        let hadPendingInitAgyState = !agyPendingInitGuardOps.isEmpty || agyInitPendingSentinelToken != nil
+        agyPendingInitGuardOps.removeAll()
+        agyPendingInitGuardOpsOwnerCount = 0
+        agyOnlineRiskyConversations.removeAll()
+        agyGuardRevisions.removeAll()
+        // Intentionally preserve any on-disk `agy-hook-guard-init-pending` sentinel across stop()
+        // so a restart after stopping during init-lock contention fails closed instead of losing online risky guards.
+        agyInitPendingSentinelToken = nil
+        agyPersistenceRunStop.set(true)
+        agyPersistenceRetryTask?.cancel(); agyPersistenceRetryTask = nil
+        agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+        agyDurableInvalidationTask?.cancel(); agyDurableInvalidationTask = nil
+        if agyPendingDurableInvalidation {
+            if attemptDurableAgyInvalidationNow(payload: agyPendingDurableInvalidationPayload) {
+                agyPendingDurableInvalidation = false
+            }
+        }
+        // Drain any in-flight detached agy DB write before releasing `.agy-owner.lock`
+        // so the next owner can never overlap with this instance's final persistence I/O.
+        agyPersistenceWriteLock.withLock {}
+        syncAgyGlobalHold()
         fencedCodexCheckCooldown.removeAll()
         loggedFencedCodexHold.removeAll()
         childParentLookup.removeAll()
@@ -1345,6 +1508,56 @@ private struct ScreenAnalysisStorageKey: Hashable {
         answeredTerminalChoices.removeAll()
         monitoring.stop()
         server?.stop(); server = nil
+        // Drain again after closing the socket so no late hook or detached write can race with shutdown.
+        agyPersistenceWriteLock.withLock {}
+        let agyCleanForShutdown = !agyReceiptStoreCorrupted &&
+            !agyPersistenceDirty &&
+            !agyInitReadWasContended &&
+            !agyPendingDurableInvalidation &&
+            !hadPendingInitAgyState &&
+            agyUnsealedStateBox.get() == nil
+        if let activeToken = agyOwnerRunToken {
+            if agyCleanForShutdown {
+                _ = agyOwnerLock.markCleanIfActive(in: paths.directory, token: activeToken)
+                agyLastOwnActiveToken = nil
+            } else {
+                let slotIntact = agyOwnerLock.isLiveActiveSlot(in: paths.directory, token: activeToken)
+                if !slotIntact {
+                    // Owner file was unlinked, replaced, or overwritten while dirty: never assume the old
+                    // unlinked fd protects restart recovery. Release it and write `agy-hook-guard-unsaved`
+                    // at the live directory path so the next engine fails closed.
+                    agyLastOwnActiveToken = nil
+                    agyOwnerLock.release()
+                    _ = try? agyOwnerLock.withOwnership(in: paths.directory) {
+                        _ = Self.writeExclusiveMarkerFile(
+                            at: Self.agyHookGuardFailureMarkerURL(in: paths.directory),
+                            payload: "owner_path_lost_stop\n"
+                        )
+                    }
+                } else if !agyReceiptStoreCorrupted && agyPersistenceDirty && !agyInitReadWasContended && !hadPendingInitAgyState && !agyPendingDurableInvalidation {
+                    // Keep `"active:<activeToken>\n"` on disk so any NEW process fails closed, while allowing
+                    // the SAME engine instance to resume retrying its own dirty state if restarted.
+                    agyLastOwnActiveToken = activeToken
+                } else {
+                    // Leave `"active:<activeToken>\n"` (or `"dirty\n"`) on disk and revoke same-instance reuse.
+                    agyLastOwnActiveToken = nil
+                }
+            }
+            agyOwnerRunToken = nil
+        } else {
+            if agyPersistenceDirty || agyReceiptStoreCorrupted || agyPendingDurableInvalidation {
+                // Never acquire `LOCK_EX` on `.agy-owner.lock` from an unstarted instance: write the
+                // permanent failure marker under shared ownership (`LOCK_SH`) instead.
+                _ = try? agyOwnerLock.withOwnership(in: paths.directory) {
+                    _ = Self.writeExclusiveMarkerFile(
+                        at: Self.agyHookGuardFailureMarkerURL(in: paths.directory),
+                        payload: "unstarted_dirty_stop\n"
+                    )
+                }
+            }
+            agyLastOwnActiveToken = nil
+        }
+        agyOwnerLock.release()
         webService?.stop(); webService = nil
         for pending in remoteInputReplies.values { pending.continuation.resume(throwing: AppError.message("앱이 종료되어 입력 전달 결과를 확인하지 못했습니다.")) }
         for pending in remoteRevealReplies.values { pending.continuation.resume(throwing: AppError.message("앱이 종료되어 원본 창 연결을 확인하지 못했습니다.")) }; remoteRevealReplies.removeAll()
@@ -2477,18 +2690,2690 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let observedAt: TimeInterval
         let receivedAt: Date
     }
+    struct AgyHookGuardState: Equatable, Codable {
+        static let unknownOwner = "*"
+        /// Per-callID set of owning session keys (`agent.key`); `unknownOwner` preserves legacy unknown ownership.
+        var guardedCalls: [String: Set<String>] = [:]
+        /// Set of owning session keys holding an ID-less until-idle guard (`unknownOwner` for legacy unknown ownership).
+        var guardedUntilIdleOwners: Set<String> = []
+        var isActive: Bool { !guardedUntilIdleOwners.isEmpty || !guardedCalls.isEmpty }
+
+        init(
+            guardedCallIDs: Set<String> = [],
+            guardedUntilIdle: Bool = false,
+            guardedCalls: [String: Set<String>]? = nil,
+            guardedUntilIdleOwners: Set<String>? = nil
+        ) {
+            if let guardedCalls {
+                self.guardedCalls = guardedCalls
+            } else {
+                var mapped: [String: Set<String>] = [:]
+                for id in guardedCallIDs { mapped[id] = [Self.unknownOwner] }
+                self.guardedCalls = mapped
+            }
+            if let guardedUntilIdleOwners {
+                self.guardedUntilIdleOwners = guardedUntilIdleOwners
+            } else {
+                self.guardedUntilIdleOwners = guardedUntilIdle ? [Self.unknownOwner] : []
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case guardedCalls, guardedUntilIdleOwners
+            case guardedCallIDs, guardedUntilIdle, guardedCallOwners
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let modernCalls = try c.decodeIfPresent([String: Set<String>].self, forKey: .guardedCalls) {
+                var normalized: [String: Set<String>] = [:]
+                for (id, owners) in modernCalls {
+                    normalized[id] = owners.isEmpty ? [Self.unknownOwner] : owners
+                }
+                guardedCalls = normalized
+            } else {
+                let legacyIDs = try c.decodeIfPresent(Set<String>.self, forKey: .guardedCallIDs) ?? []
+                let legacyOwners = try c.decodeIfPresent([String: String].self, forKey: .guardedCallOwners) ?? [:]
+                var mapped: [String: Set<String>] = [:]
+                for id in legacyIDs {
+                    if let owner = legacyOwners[id], !owner.isEmpty {
+                        mapped[id] = [owner]
+                    } else {
+                        mapped[id] = [Self.unknownOwner]
+                    }
+                }
+                guardedCalls = mapped
+            }
+            let decodedIdleOwners = try c.decodeIfPresent(Set<String>.self, forKey: .guardedUntilIdleOwners) ?? []
+            let legacyIdle = try c.decodeIfPresent(Bool.self, forKey: .guardedUntilIdle) ?? false
+            if legacyIdle && decodedIdleOwners.isEmpty {
+                guardedUntilIdleOwners = [Self.unknownOwner]
+            } else {
+                guardedUntilIdleOwners = decodedIdleOwners
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(guardedCalls, forKey: .guardedCalls)
+            try c.encode(guardedUntilIdleOwners, forKey: .guardedUntilIdleOwners)
+        }
+
+        mutating func addCallGuard(_ callID: String, owner: String) {
+            guardedCalls[callID, default: []].insert(owner)
+        }
+
+        mutating func addUntilIdleGuard(owner: String) {
+            guardedUntilIdleOwners.insert(owner)
+        }
+
+        mutating func merge(_ other: AgyHookGuardState) {
+            for (callID, owners) in other.guardedCalls {
+                guardedCalls[callID, default: []].formUnion(owners)
+            }
+            guardedUntilIdleOwners.formUnion(other.guardedUntilIdleOwners)
+        }
+
+        /// Removes `callID` ownership only for the matching sender PID (or previously ended PIDs when a
+        /// resumed process delivers completion), never removing another live sibling PID's or unknown legacy ownership.
+        mutating func clearCallGuard(_ callID: String, owner: String, endedOwners: Set<String>) {
+            guard var owners = guardedCalls[callID] else { return }
+            owners.remove(owner)
+            for ended in endedOwners where ended != Self.unknownOwner {
+                owners.remove(ended)
+            }
+            if owners.isEmpty {
+                guardedCalls.removeValue(forKey: callID)
+            } else {
+                guardedCalls[callID] = owners
+            }
+        }
+
+        /// Removes only guards owned by `ownerKey`, preserving sibling PID guards AND legacy unknown-owner guards.
+        mutating func clearGuardsOwned(by ownerKey: String) {
+            guard ownerKey != Self.unknownOwner else { return }
+            for callID in Array(guardedCalls.keys) {
+                guard var owners = guardedCalls[callID] else { continue }
+                owners.remove(ownerKey)
+                if owners.isEmpty {
+                    guardedCalls.removeValue(forKey: callID)
+                } else {
+                    guardedCalls[callID] = owners
+                }
+            }
+            guardedUntilIdleOwners.remove(ownerKey)
+        }
+    }
     struct AgyState {
         let revision = UUID()
         let conversationId: String
         let isIdle: Bool
         let modelName: String?
         let modelRecordedAt: Date?
+        let observedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     }
     var agyEvents: [String: AgyState] = [:]
+    /// Per-conversation unresolved hook guards; persisted across restarts and preserved across process discovery gaps.
+    var agyHookGuards: [String: AgyHookGuardState] = [:] {
+        didSet { syncAgyGuardedConversations() }
+    }
+    private enum AgyReservationState: Equatable {
+        case inFlight(UUID)
+        case delivered
+        case uncertain
+    }
+    /// Per-session map of `requestIdentity -> reservation state`.
+    private var agyScreenReservations: [String: [String: AgyReservationState]] = [:]
+    /// Completed `agy` request receipts (bounded FIFO) after verified step/turn completion.
+    private var agyApprovalReceipts: [String] = []
+    /// Unconfirmed/in-flight/uncertain `agy` request receipts; NEVER evicted by count trimming.
+    private var agyUnconfirmedReceipts: Set<String> = []
+    private final class AgyGlobalHold: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held = false
+        var isHeld: Bool { lock.withLock { held } }
+        func set(_ value: Bool) { lock.withLock { held = value } }
+    }
+    private final class AgyConversationGuardSet: @unchecked Sendable {
+        private let lock = NSLock()
+        private var conversations: Set<String> = []
+        func replace(with next: Set<String>) { lock.withLock { conversations = next } }
+        func contains(_ conversation: String) -> Bool { lock.withLock { conversations.contains(conversation.lowercased()) } }
+    }
+    private enum AgyOwnerLockError: Error { case busy }
+    private final class AgyOwnerLock: @unchecked Sendable {
+        enum AcquireResult {
+            case acquired
+            case alreadyOwned
+            case ioError(Int32)
+        }
+        enum OwnerSlotState: Equatable, Sendable {
+            case clean
+            case active(token: String)
+            case dirtyOrForeign
+            case pathLostOrReplaced
+            case ioError(Int32)
+        }
+        private static let slotSize = 64
+        private static let cleanHeader = Array("clean\n".utf8)
+        private static let dirtyHeader = Array("dirty\n".utf8)
+        private static let activePrefix = Array("active:".utf8)
+        private static let cleanSlot: [UInt8] = Array(("clean\n" + String(repeating: " ", count: 58)).utf8)
+        private static let dirtySlot: [UInt8] = Array(("dirty\n" + String(repeating: " ", count: 58)).utf8)
+        private let lock = NSLock()
+        private var fd: Int32 = -1
 
-    private func applyAgyState(_ event: AgyState, to session: inout AgentSession) {
+        private static func openRegularNonBlocking(at path: String, flags: Int32, mode: mode_t = 0) -> (fd: Int32, err: Int32) {
+            var preSt = stat()
+            if lstat(path, &preSt) == 0 {
+                guard (preSt.st_mode & S_IFMT) == S_IFREG else { return (-1, EFTYPE) }
+            } else if errno != ENOENT {
+                return (-1, errno)
+            }
+            let opened = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode)
+            guard opened >= 0 else { return (-1, errno) }
+            var fdSt = stat()
+            guard fstat(opened, &fdSt) == 0 else {
+                let err = errno
+                _ = Darwin.close(opened)
+                return (-1, err)
+            }
+            guard (fdSt.st_mode & S_IFMT) == S_IFREG else {
+                _ = Darwin.close(opened)
+                return (-1, EFTYPE)
+            }
+            return (opened, 0)
+        }
+
+        private static func activeSlot(token: String) -> [UInt8]? {
+            let raw = Array("active:\(token)\n".utf8)
+            guard raw.count <= slotSize else { return nil }
+            return raw + Array(repeating: UInt8(ascii: " "), count: slotSize - raw.count)
+        }
+
+        private static func parseSlot(_ bytes: [UInt8]) -> OwnerSlotState {
+            if bytes.isEmpty { return .clean }
+            if bytes.count >= cleanHeader.count && Array(bytes.prefix(cleanHeader.count)) == cleanHeader {
+                return .clean
+            }
+            if bytes.count > activePrefix.count && Array(bytes.prefix(activePrefix.count)) == activePrefix,
+               let nl = bytes[activePrefix.count...].firstIndex(of: 0x0A),
+               let token = String(bytes: bytes[activePrefix.count..<nl], encoding: .utf8),
+               UUID(uuidString: token) != nil {
+                return .active(token: token)
+            }
+            return .dirtyOrForeign
+        }
+
+        private static func readSlot(from targetFD: Int32) -> OwnerSlotState {
+            var buf = [UInt8](repeating: 0, count: slotSize)
+            var n: Int = -1
+            buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                repeat { n = pread(targetFD, base, slotSize, 0) } while n < 0 && errno == EINTR
+            }
+            if n < 0 { return .ioError(errno) }
+            return parseSlot(Array(buf.prefix(n)))
+        }
+
+        private static func writeAll(_ bytes: [UInt8], atOffset startOffset: off_t, to targetFD: Int32) -> Bool {
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                var offset = 0
+                while offset < bytes.count {
+                    let n = pwrite(targetFD, base.advanced(by: offset), bytes.count - offset, startOffset + off_t(offset))
+                    if n <= 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    offset += n
+                }
+                return true
+            }
+        }
+
+        static func readSlotStateStateless(in directory: URL) -> OwnerSlotState {
+            let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+            var st = stat()
+            if lstat(lockURL.path, &st) != 0 {
+                return errno == ENOENT ? .clean : .ioError(errno)
+            }
+            guard (st.st_mode & S_IFMT) == S_IFREG else { return .dirtyOrForeign }
+            if st.st_size == 0 { return .clean }
+            // Opening a separate read-only fd and closing it does NOT affect flock(2) locks
+            // held on other open file descriptions in this process.
+            let opened = openRegularNonBlocking(at: lockURL.path, flags: O_RDONLY)
+            guard opened.fd >= 0 else {
+                return opened.err == EFTYPE ? .dirtyOrForeign : .ioError(opened.err)
+            }
+            defer { _ = Darwin.close(opened.fd) }
+            return readSlot(from: opened.fd)
+        }
+
+        func readSlotState(in directory: URL) -> OwnerSlotState {
+            let openFD = lock.withLock { fd }
+            guard openFD >= 0 else {
+                return Self.readSlotStateStateless(in: directory)
+            }
+            var fdSt = stat()
+            guard fstat(openFD, &fdSt) == 0 else { return .ioError(errno) }
+            let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+            var pathSt = stat()
+            if lstat(lockURL.path, &pathSt) != 0 {
+                return errno == ENOENT ? .pathLostOrReplaced : .ioError(errno)
+            }
+            guard (pathSt.st_mode & S_IFMT) == S_IFREG,
+                  pathSt.st_dev == fdSt.st_dev,
+                  pathSt.st_ino == fdSt.st_ino else {
+                return .pathLostOrReplaced
+            }
+            return Self.readSlot(from: openFD)
+        }
+
+        /// The ONLY call site in the entire codebase that acquires `LOCK_EX` on `.agy-owner.lock`
+        /// (invoked strictly by `ApprovalEngine.start()`). Always uses `lstat` + `O_NONBLOCK` + `fstat(S_IFREG)`
+        /// so a FIFO or special file at `.agy-owner.lock` can never block app startup.
+        func acquire(in directory: URL) -> AcquireResult {
+            lock.withLock {
+                if fd >= 0 { return .acquired }
+                let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+                let opened = Self.openRegularNonBlocking(at: lockURL.path, flags: O_RDWR | O_CREAT, mode: 0o600)
+                guard opened.fd >= 0 else { return .ioError(opened.err) }
+                let newFD = opened.fd
+                func tryExclusive(_ targetFD: Int32) -> Int32 {
+                    var rc: Int32
+                    repeat { rc = flock(targetFD, LOCK_EX | LOCK_NB) } while rc != 0 && errno == EINTR
+                    return rc == 0 ? 0 : errno
+                }
+                var err = tryExclusive(newFD)
+                if err == EWOULDBLOCK || err == EAGAIN {
+                    // Distinguish a live running app (`LOCK_EX`) from a brief temporary pre-start worker (`LOCK_SH`):
+                    // if `LOCK_SH | LOCK_NB` also fails with EWOULDBLOCK/EAGAIN, a real running app owns the directory.
+                    // If `LOCK_SH | LOCK_NB` succeeds, only temporary shared holder(s) exist — yield briefly and retry
+                    // `LOCK_EX | LOCK_NB`, falling back to `.ioError` (isolating failure to agy) instead of `.alreadyOwned`.
+                    for _ in 0..<50 {
+                        var shRC: Int32
+                        repeat { shRC = flock(newFD, LOCK_SH | LOCK_NB) } while shRC != 0 && errno == EINTR
+                        if shRC != 0 {
+                            let shErr = errno
+                            _ = Darwin.close(newFD)
+                            if shErr == EWOULDBLOCK || shErr == EAGAIN { return .alreadyOwned }
+                            return .ioError(shErr)
+                        }
+                        _ = flock(newFD, LOCK_UN)
+                        usleep(10_000)
+                        err = tryExclusive(newFD)
+                        if err == 0 { break }
+                        if err != EWOULDBLOCK && err != EAGAIN {
+                            _ = Darwin.close(newFD)
+                            return .ioError(err)
+                        }
+                    }
+                    if err != 0 {
+                        _ = Darwin.close(newFD)
+                        return .ioError(err)
+                    }
+                } else if err != 0 {
+                    _ = Darwin.close(newFD)
+                    return .ioError(err)
+                }
+                fd = newFD
+                return .acquired
+            }
+        }
+
+        func markActive(token: String) -> Bool {
+            lock.withLock {
+                guard fd >= 0, let slot = Self.activeSlot(token: token) else { return false }
+                return Self.writeAll(slot, atOffset: 0, to: fd) && fsync(fd) == 0
+            }
+        }
+
+        private static func fdMatchesLivePath(_ openFD: Int32, in directory: URL) -> Bool {
+            var fdSt = stat()
+            var pathSt = stat()
+            let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+            return fstat(openFD, &fdSt) == 0 &&
+                lstat(lockURL.path, &pathSt) == 0 &&
+                (pathSt.st_mode & S_IFMT) == S_IFREG &&
+                pathSt.st_dev == fdSt.st_dev &&
+                pathSt.st_ino == fdSt.st_ino
+        }
+
+        func isHeldAtLivePath(in directory: URL) -> Bool {
+            lock.withLock { fd >= 0 && Self.fdMatchesLivePath(fd, in: directory) }
+        }
+
+        func isLiveActiveSlot(in directory: URL, token: String) -> Bool {
+            lock.withLock {
+                guard fd >= 0, Self.fdMatchesLivePath(fd, in: directory) else { return false }
+                guard case .active(let current) = Self.readSlot(from: fd), current == token else { return false }
+                return true
+            }
+        }
+
+        func markCleanIfActive(in directory: URL, token: String) -> Bool {
+            lock.withLock {
+                guard fd >= 0, Self.fdMatchesLivePath(fd, in: directory) else { return false }
+                guard case .active(let current) = Self.readSlot(from: fd), current == token else { return false }
+                return Self.writeAll(Self.cleanSlot, atOffset: 0, to: fd) && fsync(fd) == 0
+            }
+        }
+
+        /// Executes `body` while `.agy-owner.lock` is held (`LOCK_EX` if owned at the live path by `start()`,
+        /// otherwise a temporary non-blocking `LOCK_SH` on the live path that still yields immediately with
+        /// `AgyOwnerLockError.busy` when another live running app holds `LOCK_EX`, without ever blocking app
+        /// `start()` as `.alreadyOwned`). Always uses `lstat` + `O_NONBLOCK` + `fstat(S_IFREG)` so FIFOs/special
+        /// files never block startup. Mutual exclusion among all agy persistence writers is enforced by
+        /// `.agy-persistence.lock` (`LOCK_EX`).
+        func withOwnership<T>(in directory: URL, readOnly: Bool = false, _ body: () throws -> T) throws -> T {
+            let alreadyHeldAtLivePath = lock.withLock { fd >= 0 && Self.fdMatchesLivePath(fd, in: directory) }
+            if alreadyHeldAtLivePath {
+                return try body()
+            }
+            let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+            let opened: (fd: Int32, err: Int32)
+            if readOnly {
+                opened = Self.openRegularNonBlocking(at: lockURL.path, flags: O_RDONLY)
+                if opened.fd < 0 {
+                    if opened.err == ENOENT { return try body() }
+                    throw AppError.message("agy 소유자 잠금 파일을 열지 못했습니다.")
+                }
+            } else {
+                opened = Self.openRegularNonBlocking(at: lockURL.path, flags: O_RDWR | O_CREAT, mode: 0o600)
+                guard opened.fd >= 0 else {
+                    throw AppError.message("agy 소유자 잠금 파일을 열지 못했습니다.")
+                }
+            }
+            let tempFD = opened.fd
+            defer { _ = Darwin.close(tempFD) }
+            var rc: Int32
+            repeat { rc = flock(tempFD, LOCK_SH | LOCK_NB) } while rc != 0 && errno == EINTR
+            if rc != 0 {
+                if errno == EWOULDBLOCK || errno == EAGAIN { throw AgyOwnerLockError.busy }
+                throw AppError.message("agy 소유자 잠금을 획득하지 못했습니다.")
+            }
+            defer { _ = flock(tempFD, LOCK_UN) }
+            return try body()
+        }
+
+        /// Overwrites the 64-byte state slot in `.agy-owner.lock` with `"dirty\n"` ONLY using THIS instance's
+        /// already-open `O_RDWR` descriptor `fd` (NEVER opening a temporary `LOCK_EX` descriptor!).
+        /// Returns `true` ONLY if `pwrite+fsync` succeeded AND `lstat` confirms `fd` still matches the live
+        /// `.agy-owner.lock` path (so writing to an unlinked/replaced inode never masks creating `agy-hook-guard-unsaved`).
+        func markDirtyInPlace(in directory: URL) -> Bool {
+            let openFD = lock.withLock { fd }
+            guard openFD >= 0 else { return false }
+            let wrote = Self.writeAll(Self.dirtySlot, atOffset: 0, to: openFD) && fsync(openFD) == 0
+            guard wrote else { return false }
+            var fdSt = stat()
+            var pathSt = stat()
+            let lockURL = directory.appendingPathComponent(".agy-owner.lock")
+            return fstat(openFD, &fdSt) == 0 &&
+                lstat(lockURL.path, &pathSt) == 0 &&
+                (pathSt.st_mode & S_IFMT) == S_IFREG &&
+                pathSt.st_dev == fdSt.st_dev &&
+                pathSt.st_ino == fdSt.st_ino
+        }
+
+        func release() {
+            lock.withLock {
+                guard fd >= 0 else { return }
+                _ = flock(fd, LOCK_UN)
+                _ = Darwin.close(fd)
+                fd = -1
+            }
+        }
+        deinit { release() }
+    }
+    private struct AgyPersistedTag: Equatable, Sendable {
+        let storeID: String
+        let writeNonce: String
+        let digest: String
+        let fileDev: UInt64
+        let fileIno: UInt64
+        var fileIdentity: (dev: UInt64, ino: UInt64) { (fileDev, fileIno) }
+    }
+    private final class AgyUnsealedStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var state: AgyPersistedTag?
+        func get() -> AgyPersistedTag? { lock.withLock { state } }
+        func set(_ value: AgyPersistedTag?) { lock.withLock { state = value } }
+    }
+    private enum AgyFileLockError: Error { case busy }
+    private enum AgyPersistenceConflictError: LocalizedError {
+        case externalUpdate
+        var errorDescription: String? { "다른 인스턴스가 agy 영속 상태를 갱신했습니다." }
+    }
+    /// Set if stored `agy` receipts or hook guards failed to read/decode/seal-check on startup; forces fail-closed manual review.
+    private var agyReceiptStoreCorrupted = false
+    /// Set if persisting `agy` receipts or hook guards failed; forces fail-closed manual review across all agy sessions and retries off-MainActor with backoff.
+    private var agyPersistenceDirty = false
+    /// Set during `init` or `start` if another process held `.agy-owner.lock`/`.agy-persistence.lock` or SQLite was busy; retries with backoff without sticky false corruption.
+    private var agyInitReadWasContended = false
+    private var agyHookGuardsInitialized = false
+    private var agyLastKnownCleanSeal: AgyPersistedTag?
+    private enum AgyPendingInitGuardOp {
+        case addCall(conversation: String, callID: String, owner: String)
+        case addUntilIdle(conversation: String, owner: String)
+        case clearCall(conversation: String, callID: String, owner: String, endedOwnersSnapshot: Set<String>)
+        case clearOwnerIdle(conversation: String, owner: String)
+    }
+    private static let agyPendingInitGuardOpsLimit = 512
+    private static let agyPendingInitGuardOpsOwnerLimit = 2048
+    private let agyUnsealedStateBox = AgyUnsealedStateBox()
+    private var agyRestoredGuardSnapshots: [String: AgyHookGuardState] = [:]
+    private var agyPendingInitGuardOps: [AgyPendingInitGuardOp] = []
+    private var agyPendingInitGuardOpsOwnerCount = 0
+    private var agyInitPendingSentinelToken: String?
+    private var agyOwnerRunToken: String?
+    private var agyOwnerLockBroken = false
+    private var agyLastOwnActiveToken: String?
+    private var agyDurableInvalidationConfirmed = false
+    private var agyPendingDurableInvalidation = false
+    private var agyPendingDurableInvalidationPayload = "invalidation\n"
+    private var agyDurableInvalidationTask: Task<Void, Never>?
+    private var agyOnlineRiskyConversations: Set<String> = []
+    private var agyGuardRevisions: [String: UInt64] = [:]
+    private static let endedAgySessionUptimesLimit = 1_024
+    private static let endedAgySessionRetentionSeconds: TimeInterval = 60
+    private var endedAgySessionKeys: Set<String> = []
+    private var endedAgySessionUptimes: [String: TimeInterval] = [:]
+    private var endedAgyEvictionWatermark: TimeInterval = 0
+    private var activeDiscoverySnapshotUptimes: [UUID: TimeInterval] = [:]
+    package var agyEndedSessionUptimeCount: Int { endedAgySessionUptimes.count }
+    package var agyEndedSessionKeyCount: Int { endedAgySessionKeys.count }
+    package var agyTrackedMetadataCounts: (cleanSessions: Int, onlineRisky: Int, guardRevisions: Int) {
+        (agyObservedCleanSessions.count, agyOnlineRiskyConversations.count, agyGuardRevisions.count)
+    }
+    private var agySessionObservedUptime: [String: TimeInterval] = [:]
+    private var agyConversationObservedUptime: [String: TimeInterval] = [:]
+    private var agyKnownProcessRecords: [String: (record: ProcessRecord, observedUptime: TimeInterval)] = [:]
+    private var agyDiscoveredConversations: [String: String] = [:]
+    private var agyDiscoveryObserved = false
+    private var agyPersistenceRevision: UInt64 = 0
+    private var agyPersistenceRetryTask: Task<Void, Never>?
+    private var agyInitRecoveryTask: Task<Void, Never>?
+    /// `(sessionID|conversation)` keys observed in a clean boundary (Stop(fullyIdle: true) on that PID,
+    /// transcript-verified SessionStart on that PID, or transcript-corroborated idle composer)
+    /// AFTER this engine started; prevents auto-approving pre-startup dialogs opened while
+    /// AutoApprove was closed or offline, without letting a sibling PID clear an older session.
+    var agyObservedCleanSessions: Set<String> = []
+    private var agyIdleCheckTasks: [String: (conversation: String, generation: String, screenHash: String, task: Task<Void, Never>)] = [:]
+    private var agySessionStartCleanTasks: [String: (conversation: String, revision: UUID, task: Task<Void, Never>)] = [:]
+    private var agyPendingReconcileConversations: Set<String> = []
+    private let agyGlobalHold = AgyGlobalHold()
+    private let agyActiveGuardedConversations = AgyConversationGuardSet()
+    private let agyPersistenceWriteLock = NSLock()
+    private let agyOwnerLock = AgyOwnerLock()
+    private var agyPersistenceRunStop = AgyGlobalHold()
+    package var agyPersistenceRetryDelay: TimeInterval = 1
+    package var agyBeforeDetachedPersistenceWrite: (@Sendable () -> Void)?
+    package var agyBeforeDetachedPersistenceSeal: (@Sendable () -> Void)?
+    private var isAgyGloballyHeld: Bool { agyReceiptStoreCorrupted || agyPersistenceDirty || agyInitReadWasContended }
+    private func syncAgyGlobalHold() { agyGlobalHold.set(isAgyGloballyHeld) }
+    private func syncAgyGuardedConversations() {
+        let active = Set(agyHookGuards.compactMap { key, value in value.isActive ? key.lowercased() : nil })
+        agyActiveGuardedConversations.replace(with: active)
+    }
+    private static let agyOutdatedVSCodeDetail = "VS Code의 AutoApprove Bridge 확장을 최신 버전으로 업데이트하고 창을 새로고침해야 agy 자동 승인을 사용할 수 있습니다. 터미널에서 직접 확인해주세요."
+    private static let agyPreStartupReviewDetail = "AutoApprove 시작 전에 진행된 agy 대화의 승인 요청은 안전을 위해 터미널에서 직접 확인해주세요. 현재 작업이 완료되면 다음 요청부터 자동 승인됩니다."
+    private nonisolated static func agyHookGuardCleanSealURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("agy-hook-guard-clean")
+    }
+    /// Permanent failure marker (never unlinked by init-pending recovery cleanup).
+    private nonisolated static func agyHookGuardFailureMarkerURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("agy-hook-guard-unsaved")
+    }
+    /// Per-run init-contention pending marker (separate filename from permanent failure marker).
+    private nonisolated static func agyHookGuardInitPendingURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("agy-hook-guard-init-pending")
+    }
+    private nonisolated static func agyInitPendingSentinelPayload(token: String) -> String {
+        "init_pending:\(token)\n"
+    }
+    private nonisolated static func openRegularFileNonBlocking(at path: String, flags: Int32, mode: mode_t = 0) -> (fd: Int32, err: Int32) {
+        var preSt = stat()
+        if lstat(path, &preSt) == 0 {
+            guard (preSt.st_mode & S_IFMT) == S_IFREG else { return (-1, EFTYPE) }
+        } else if errno != ENOENT {
+            return (-1, errno)
+        }
+        let fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode)
+        guard fd >= 0 else { return (-1, errno) }
+        var fdSt = stat()
+        guard fstat(fd, &fdSt) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            return (-1, err)
+        }
+        guard (fdSt.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            return (-1, EFTYPE)
+        }
+        return (fd, 0)
+    }
+    private nonisolated static func writeExclusiveMarkerFile(at url: URL, payload: String) -> Bool {
+        let opened = openRegularFileNonBlocking(at: url.path, flags: O_WRONLY | O_CREAT | O_EXCL, mode: 0o600)
+        if opened.fd >= 0 {
+            let fd = opened.fd
+            defer { _ = Darwin.close(fd) }
+            let bytes = Array(payload.utf8)
+            var offset = 0
+            let ok = bytes.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                while offset < bytes.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                    if n <= 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    offset += n
+                }
+                return true
+            }
+            return ok
+        }
+        return opened.err == EEXIST
+    }
+    private nonisolated static func ensureAgyInitPendingSentinel(in directory: URL, token: String) -> Bool {
+        let url = agyHookGuardInitPendingURL(in: directory)
+        let payload = agyInitPendingSentinelPayload(token: token)
+        let opened = openRegularFileNonBlocking(at: url.path, flags: O_WRONLY | O_CREAT | O_EXCL, mode: 0o600)
+        if opened.fd >= 0 {
+            let fd = opened.fd
+            defer { _ = Darwin.close(fd) }
+            let bytes = Array(payload.utf8)
+            var written = 0
+            let ok = bytes.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                while written < bytes.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                    if n <= 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    written += n
+                }
+                return true
+            }
+            return ok
+        }
+        if opened.err == EEXIST, let existing = try? readAgyCleanSeal(at: url), existing == payload {
+            return true
+        }
+        return false
+    }
+    private enum AgyMarkerCheckResult: Equatable, Sendable {
+        case clean
+        case foreignOrDirty
+        case ownerPathLost(String)
+        case ioError(String)
+    }
+    /// Checks `.agy-owner.lock` state slot (`clean\n` or THIS run's `active:<runToken>\n`),
+    /// permanent `agy-hook-guard-unsaved` absence (`ENOENT`), and `agy-hook-guard-init-pending`
+    /// absence or exact match with THIS run's `allowedInitToken`. Distinguishes owner path loss/replacement
+    /// (`.ownerPathLost`), transient I/O errors (`.ioError`), and foreign/dirty markers (`.foreignOrDirty`).
+    private nonisolated static func checkAgyMarkers(
+        in directory: URL,
+        allowedInitToken: String?,
+        allowedOwnerRunToken: String?,
+        ownerLock: AgyOwnerLock? = nil
+    ) -> AgyMarkerCheckResult {
+        let slotState = ownerLock?.readSlotState(in: directory) ?? AgyOwnerLock.readSlotStateStateless(in: directory)
+        switch slotState {
+        case .clean:
+            break
+        case .active(let token):
+            guard let allowedOwnerRunToken, token == allowedOwnerRunToken else {
+                return .foreignOrDirty
+            }
+        case .dirtyOrForeign:
+            return .foreignOrDirty
+        case .pathLostOrReplaced:
+            return .ownerPathLost("agy 소유자 잠금 파일 경로가 변경되거나 제거되었습니다.")
+        case .ioError:
+            return .ioError("agy 소유자 잠금 상태를 읽지 못했습니다.")
+        }
+        let failureURL = agyHookGuardFailureMarkerURL(in: directory)
+        var st = stat()
+        if lstat(failureURL.path, &st) == 0 {
+            return .foreignOrDirty
+        }
+        if errno != ENOENT {
+            return .ioError("agy 실패 표식 상태를 확인하지 못했습니다.")
+        }
+        let initPendingURL = agyHookGuardInitPendingURL(in: directory)
+        if lstat(initPendingURL.path, &st) != 0 {
+            if errno == ENOENT { return .clean }
+            return .ioError("agy 초기화 보류 표식 상태를 확인하지 못했습니다.")
+        }
+        guard let token = allowedInitToken else {
+            return .foreignOrDirty
+        }
+        let text: String
+        do {
+            text = try readAgyCleanSeal(at: initPendingURL)
+        } catch {
+            return .ioError("agy 초기화 보류 표식을 읽지 못했습니다.")
+        }
+        return text == agyInitPendingSentinelPayload(token: token) ? .clean : .foreignOrDirty
+    }
+    package nonisolated static func agyCleanSealDigest(
+        storeID: String,
+        writeNonce: String,
+        completed: String,
+        unconfirmed: String,
+        guards: String
+    ) -> String {
+        PromptDetector.fingerprint([storeID, writeNonce, completed, unconfirmed, guards].joined(separator: "\n"))
+    }
+    private func recordAgyPendingInitGuardOp(_ op: AgyPendingInitGuardOp) {
+        guard !agyReceiptStoreCorrupted else { return }
+        // Order- and ownership-preserving compaction before enforcing hard memory/replay caps.
+        switch op {
+        case .clearOwnerIdle(let conv, let owner):
+            agyPendingInitGuardOps.removeAll { existing in
+                switch existing {
+                case .addCall(let c, _, let o) where c == conv && o == owner: return true
+                case .addUntilIdle(let c, let o) where c == conv && o == owner: return true
+                case .clearOwnerIdle(let c, let o) where c == conv && o == owner: return true
+                default: return false
+                }
+            }
+        case .addUntilIdle(let conv, let owner):
+            agyPendingInitGuardOps.removeAll { existing in
+                if case .addUntilIdle(let c, let o) = existing, c == conv && o == owner { return true }
+                return false
+            }
+        case .addCall(let conv, let callID, let owner):
+            agyPendingInitGuardOps.removeAll { existing in
+                if case .addCall(let c, let id, let o) = existing, c == conv && id == callID && o == owner { return true }
+                return false
+            }
+        case .clearCall:
+            break
+        }
+        let addedOwners: Int
+        if case .clearCall(_, _, _, let snap) = op { addedOwners = snap.count } else { addedOwners = 0 }
+        if agyPendingInitGuardOps.count >= Self.agyPendingInitGuardOpsLimit ||
+            agyPendingInitGuardOpsOwnerCount + addedOwners > Self.agyPendingInitGuardOpsOwnerLimit {
+            agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+            markAgyExternalConflict("초기화 잠금 경합이 장시간 지속되어 안전을 위해 agy 자동 승인을 수동 보류했습니다.")
+            return
+        }
+        agyPendingInitGuardOps.append(op)
+        agyPendingInitGuardOpsOwnerCount += addedOwners
+    }
+    /// Attempts to persist a restart-visible fail-closed invalidation without ever mutating SQLite
+    /// or unlinking `agy-hook-guard-clean` outside `compareAndSetAgyValues`:
+    ///   D) In-place `pwrite(ownerFD, "dirty\n", ...)` + `fsync` on THIS instance's already-held `.agy-owner.lock`
+    ///      (confirmed ONLY if `lstat` verifies `ownerFD` still matches the live `.agy-owner.lock` path).
+    ///   B) Exclusively create permanent `agy-hook-guard-unsaved` marker in `paths.directory`.
+    @discardableResult
+    private func attemptDurableAgyInvalidationNow(payload: String) -> Bool {
+        let directory = paths.directory
+        let markedOwnerSlotDirty = agyOwnerLock.markDirtyInPlace(in: directory)
+        let markerPresent: Bool
+        do {
+            markerPresent = try agyOwnerLock.withOwnership(in: directory) {
+                Self.writeExclusiveMarkerFile(at: Self.agyHookGuardFailureMarkerURL(in: directory), payload: payload)
+            }
+        } catch {
+            markerPresent = false
+        }
+        let confirmed = markedOwnerSlotDirty || markerPresent
+        if confirmed {
+            agyDurableInvalidationConfirmed = true
+        }
+        return confirmed
+    }
+    private func scheduleAgyDurableInvalidationRetry() {
+        let runStop = agyPersistenceRunStop
+        guard agyPendingDurableInvalidation, !remoteInputStopped, !runStop.isHeld,
+              agyDurableInvalidationTask == nil else { return }
+        let initialDelay = max(0.01, agyPersistenceRetryDelay)
+        agyDurableInvalidationTask = Task { [weak self] in
+            var backoff: TimeInterval = initialDelay
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000)) } catch { return }
+                guard !Task.isCancelled, let self, !self.remoteInputStopped, !runStop.isHeld,
+                      self.agyPersistenceRunStop === runStop else { return }
+                guard self.agyPendingDurableInvalidation else {
+                    self.agyDurableInvalidationTask = nil
+                    return
+                }
+                if self.attemptDurableAgyInvalidationNow(payload: self.agyPendingDurableInvalidationPayload) {
+                    self.agyPendingDurableInvalidation = false
+                    self.agyDurableInvalidationTask = nil
+                    return
+                }
+                backoff = min(15, backoff * 2)
+            }
+        }
+    }
+    private func failClosedWithDurableAgyInvalidation(_ message: String, payload: String) {
+        markAgyExternalConflict(message)
+        agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+        if attemptDurableAgyInvalidationNow(payload: payload) {
+            agyPendingDurableInvalidation = false
+            agyDurableInvalidationTask?.cancel(); agyDurableInvalidationTask = nil
+        } else {
+            agyPendingDurableInvalidation = true
+            agyPendingDurableInvalidationPayload = payload
+            scheduleAgyDurableInvalidationRetry()
+        }
+    }
+    private nonisolated static func tryWithAgyPersistenceFileLock<T>(in directory: URL, allowReadOnlySkip: Bool = false, _ body: () throws -> T) throws -> T {
+        let lockURL = directory.appendingPathComponent(".agy-persistence.lock")
+        let opened = openRegularFileNonBlocking(at: lockURL.path, flags: O_RDWR | O_CREAT, mode: 0o600)
+        if opened.fd < 0 {
+            if allowReadOnlySkip && (opened.err == EACCES || opened.err == EROFS || opened.err == EPERM) {
+                return try body()
+            }
+            throw AppError.message("agy 영속성 잠금 파일을 열지 못했습니다.")
+        }
+        let fd = opened.fd
+        defer { _ = Darwin.close(fd) }
+        var rc: Int32
+        repeat {
+            rc = flock(fd, LOCK_EX | LOCK_NB)
+        } while rc != 0 && errno == EINTR
+        if rc != 0 {
+            if errno == EWOULDBLOCK || errno == EAGAIN { throw AgyFileLockError.busy }
+            throw AppError.message("agy 영속성 잠금을 획득하지 못했습니다.")
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+    private nonisolated static func readAgyCleanSeal(at url: URL) throws -> String {
+        let opened = openRegularFileNonBlocking(at: url.path, flags: O_RDONLY)
+        guard opened.fd >= 0 else { throw AppError.message("agy 무결성 봉인을 읽지 못했습니다.") }
+        let handle = FileHandle(fileDescriptor: opened.fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        let maxBytes = 256
+        guard fstat(opened.fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= Int64(maxBytes),
+              let data = try handle.read(upToCount: maxBytes + 1),
+              data.count <= maxBytes,
+              data.count == Int(info.st_size),
+              let text = String(data: data, encoding: .utf8) else {
+            throw AppError.message("agy 무결성 봉인 형식이 올바르지 않습니다.")
+        }
+        return text
+    }
+    private var agyHookGuardCleanSealURL: URL { Self.agyHookGuardCleanSealURL(in: paths.directory) }
+    private var agyActiveLeases: [String: (conversation: String, generation: String, screenHash: String, cwd: String, requestIdentity: String, lease: AgyApprovalLease)] = [:]
+    private var agyVSCodePermits: [String: (sessionID: String, conversation: String, lease: AgyApprovalLease, permit: TerminalApprovalPermit)] = [:]
+    private var agyCorroborationTasks: [String: (token: UUID, conversation: String, generation: String, screenHash: String, cwd: String, task: Task<Void, Never>)] = [:]
+    private var agyReceiptReconcileTask: Task<Void, Never>?
+    var agyPendingApproval: @Sendable (String, AgyParsedDialog) -> AgyTranscript.PendingApproval? = { AgyTranscript.pendingApproval(conversation: $0, dialog: $1) }
+    var agyCompletedStepBound: @Sendable (String) -> Int? = { AgyTranscript.completedStepBound(conversation: $0) }
+    var agyConversationIsTurnIdle: @Sendable (String) -> Bool = { AgyTranscript.isTurnIdle(conversation: $0) }
+    var agyConversationIsSessionStartClean: @Sendable (String) -> Bool = { AgyTranscript.isSessionStartClean(conversation: $0) }
+    var agyConversationStaleInactive: @Sendable (String) -> Bool = { AgyTranscript.isConversationStaleInactive(conversation: $0) }
+    var agyProcessConversation: @Sendable (Int32, String) -> String? = { ProcessOpenFiles.agyConversation(pid: $0, started: $1) }
+    var agyProcessCWD: @Sendable (Int32) -> String? = { ProcessDiscovery.workingDirectories(pids: [$0])[$0] }
+
+    private func agyScreenChannel(for session: AgentSession) -> ApprovalChannel {
+        if session.channel == .vscodeScreen {
+            return (session.bridgeID.flatMap { peers[$0] } != nil && session.terminalID != nil) ? .vscodeScreen : .none
+        }
+        if let host = ScreenHost(channel: session.channel) {
+            return (screenConnections[host]?.enabled == true && screenConnections[host]?.permissionBlocked != true) ? host.channel : .none
+        }
+        if let host = ScreenHost(kind: session.terminal) {
+            return (screenConnections[host]?.enabled == true && screenConnections[host]?.permissionBlocked != true) ? host.channel : .none
+        }
+        if let peerID = session.bridgeID, peers[peerID] != nil, session.terminalID != nil {
+            return .vscodeScreen
+        }
+        return .none
+    }
+
+    private func agyVSCodeTerminalSupportsPermit(for session: AgentSession) -> Bool {
+        guard let peerID = session.bridgeID, peers[peerID] != nil,
+              let terminalID = session.terminalID,
+              let registration = bridges[peerID]?.first(where: { $0["id"] as? String == terminalID }),
+              let flag = registration["agyPermitApproval"] as? NSNumber,
+              CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue
+    }
+
+    private func agyHostSupportsAtomicPermit(_ channel: ApprovalChannel, for session: AgentSession) -> Bool {
+        guard channel.isScreen && channel != .orcaScreen && channel != .tmuxScreen else { return false }
+        if channel == .vscodeScreen { return agyVSCodeTerminalSupportsPermit(for: session) }
+        return true
+    }
+
+    private func loadAgyPersistentStateFromStore(allowContentionDeferral: Bool) {
+        do {
+            try agyOwnerLock.withOwnership(in: paths.directory, readOnly: true) {
+                try Self.tryWithLock(agyPersistenceWriteLock) {
+                    try Self.tryWithAgyPersistenceFileLock(in: paths.directory, allowReadOnlySkip: true) {
+                        if Self.checkAgyMarkers(
+                            in: paths.directory,
+                            allowedInitToken: agyInitPendingSentinelToken,
+                            allowedOwnerRunToken: agyOwnerRunToken,
+                            ownerLock: agyOwnerLock
+                        ) != .clean {
+                            agyReceiptStoreCorrupted = true
+                        }
+                        let initializedVal = try store.strictValue("agyHookGuardsInitialized")
+                        let savedStoreID = try store.strictValue("agyStoreID")
+                        let savedWriteNonce = try store.strictValue("agyWriteNonce")
+                        let cleanSealURL = Self.agyHookGuardCleanSealURL(in: paths.directory)
+                        var statBuf = stat()
+                        let cleanSealExists = lstat(cleanSealURL.path, &statBuf) == 0
+                        if !cleanSealExists && errno != ENOENT {
+                            throw AppError.message("agy 무결성 봉인 상태를 확인하지 못했습니다.")
+                        }
+                        let savedCompleted = try store.strictValue("agyApprovalReceipts")
+                        let decodedCompleted = try savedCompleted.map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
+                        let savedUnconfirmed = try store.strictValue("agyUnconfirmedReceipts")
+                        let decodedUnconfirmed = try savedUnconfirmed.map { Set(try JSONDecoder().decode([String].self, from: Data($0.utf8))) }
+                        let savedGuards = try store.strictValue("agyHookGuards")
+                        let decodedGuards = try savedGuards.map { try JSONDecoder().decode([String: AgyHookGuardState].self, from: Data($0.utf8)) }
+                        if initializedVal != nil || savedStoreID != nil || savedWriteNonce != nil ||
+                            savedGuards != nil || savedCompleted != nil || savedUnconfirmed != nil || cleanSealExists {
+                            guard initializedVal == "true",
+                                  let savedStoreID, !savedStoreID.isEmpty,
+                                  let savedWriteNonce, !savedWriteNonce.isEmpty,
+                                  let savedCompleted, let decodedCompleted,
+                                  let savedUnconfirmed, let decodedUnconfirmed,
+                                  let savedGuards, let decodedGuards,
+                                  cleanSealExists else {
+                                throw AppError.message("agy 영속 상태가 불완전합니다.")
+                            }
+                            let seal = try Self.readAgyCleanSeal(at: cleanSealURL)
+                            let expected = Self.agyCleanSealDigest(
+                                storeID: savedStoreID,
+                                writeNonce: savedWriteNonce,
+                                completed: savedCompleted,
+                                unconfirmed: savedUnconfirmed,
+                                guards: savedGuards
+                            )
+                            guard seal == expected else {
+                                throw AppError.message("agy 무결성 봉인이 일치하지 않습니다.")
+                            }
+                            guard try store.verifyOnDiskAgyMatches(
+                                expectedStoreID: savedStoreID,
+                                expectedNonce: savedWriteNonce,
+                                expectedDigest: expected,
+                                digestBuilder: { Self.agyCleanSealDigest(storeID: $0, writeNonce: $1, completed: $2, unconfirmed: $3, guards: $4) }
+                            ) == .matched else {
+                                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+                            }
+                            guard let fileID = AuditStore.agyTargetIdentity(at: paths.database) else {
+                                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+                            }
+                            agyApprovalReceipts = decodedCompleted
+                            agyUnconfirmedReceipts = decodedUnconfirmed
+                            agyHookGuards = decodedGuards
+                            agyRestoredGuardSnapshots = decodedGuards
+                            agyLastKnownCleanSeal = AgyPersistedTag(storeID: savedStoreID, writeNonce: savedWriteNonce, digest: seal, fileDev: fileID.dev, fileIno: fileID.ino)
+                            agyUnsealedStateBox.set(nil)
+                            agyHookGuardsInitialized = true
+                        } else {
+                            guard agyLastKnownCleanSeal == nil else {
+                                throw AppError.message("agy 영속 상태가 사라졌습니다.")
+                            }
+                            guard try store.verifyOnDiskAgyBaselineIsEmpty() == .matched else {
+                                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+                            }
+                            agyApprovalReceipts = []
+                            agyUnconfirmedReceipts = []
+                            agyHookGuards = [:]
+                            agyRestoredGuardSnapshots = [:]
+                            agyLastKnownCleanSeal = nil
+                            agyUnsealedStateBox.set(nil)
+                            agyHookGuardsInitialized = false
+                        }
+                    }
+                }
+            }
+        } catch AgyOwnerLockError.busy where allowContentionDeferral {
+            agyInitReadWasContended = true
+        } catch AgyFileLockError.busy where allowContentionDeferral {
+            agyInitReadWasContended = true
+        } catch AuditStore.StrictReadError.busy where allowContentionDeferral {
+            agyInitReadWasContended = true
+        } catch {
+            agyReceiptStoreCorrupted = true
+        }
+    }
+
+    private func finalizeAgyInitRecovery() {
+        guard !agyReceiptStoreCorrupted, !agyInitReadWasContended else {
+            syncAgyGlobalHold()
+            return
+        }
+        let ops = agyPendingInitGuardOps
+        agyPendingInitGuardOps.removeAll()
+        agyPendingInitGuardOpsOwnerCount = 0
+        var mergedAny = false
+        for op in ops {
+            switch op {
+            case .addCall(let conv, let callID, let owner):
+                var state = agyHookGuards[conv] ?? AgyHookGuardState()
+                let before = state
+                state.addCallGuard(callID, owner: owner)
+                if state != before {
+                    agyHookGuards[conv] = state
+                    mergedAny = true
+                }
+                agyRestoredGuardSnapshots.removeValue(forKey: conv)
+            case .addUntilIdle(let conv, let owner):
+                var state = agyHookGuards[conv] ?? AgyHookGuardState()
+                let before = state
+                state.addUntilIdleGuard(owner: owner)
+                if state != before {
+                    agyHookGuards[conv] = state
+                    mergedAny = true
+                }
+                agyRestoredGuardSnapshots.removeValue(forKey: conv)
+            case .clearCall(let conv, let callID, let owner, let endedOwnersSnapshot):
+                if var state = agyHookGuards[conv] {
+                    let before = state
+                    // Replay using the exact `endedOwnersSnapshot` captured when this PostToolUse arrived,
+                    // never widening clear scope to siblings that exited after the hook was received.
+                    state.clearCallGuard(callID, owner: owner, endedOwners: endedOwnersSnapshot)
+                    if state != before {
+                        if state.isActive {
+                            agyHookGuards[conv] = state
+                        } else {
+                            agyHookGuards.removeValue(forKey: conv)
+                            agyRestoredGuardSnapshots.removeValue(forKey: conv)
+                        }
+                        mergedAny = true
+                    }
+                }
+            case .clearOwnerIdle(let conv, let owner):
+                if var state = agyHookGuards[conv] {
+                    let before = state
+                    state.clearGuardsOwned(by: owner)
+                    if state != before {
+                        if state.isActive {
+                            agyHookGuards[conv] = state
+                        } else {
+                            agyHookGuards.removeValue(forKey: conv)
+                            agyRestoredGuardSnapshots.removeValue(forKey: conv)
+                        }
+                        mergedAny = true
+                    }
+                }
+            }
+        }
+        for conv in agyOnlineRiskyConversations {
+            agyRestoredGuardSnapshots.removeValue(forKey: conv)
+            agyGuardRevisions[conv, default: 0] &+= 1
+        }
+        if mergedAny {
+            // Persist replayed online guard operations BEFORE lifting global hold; on success,
+            // `saveAgyPersistentState()` atomically clears our own init-pending sentinel.
+            _ = saveAgyPersistentState()
+            return
+        }
+        if let token = agyInitPendingSentinelToken {
+            let initPendingURL = Self.agyHookGuardInitPendingURL(in: paths.directory)
+            do {
+                try agyOwnerLock.withOwnership(in: paths.directory) {
+                    try Self.tryWithLock(agyPersistenceWriteLock) {
+                        try Self.tryWithAgyPersistenceFileLock(in: paths.directory) {
+                            switch Self.checkAgyMarkers(
+                                in: paths.directory,
+                                allowedInitToken: token,
+                                allowedOwnerRunToken: agyOwnerRunToken,
+                                ownerLock: agyOwnerLock
+                            ) {
+                            case .clean:
+                                break
+                            case .foreignOrDirty:
+                                throw AgyPersistenceConflictError.externalUpdate
+                            case .ownerPathLost(let msg):
+                                throw AgySealReadError.ownerPathLost(msg)
+                            case .ioError(let msg):
+                                throw AgySealReadError.unreadable(msg)
+                            }
+                            if unlink(initPendingURL.path) != 0 && errno != ENOENT {
+                                throw AppError.message("agy 초기화 보류 표식을 정리하지 못했습니다.")
+                            }
+                        }
+                    }
+                }
+                agyInitPendingSentinelToken = nil
+            } catch {
+                if let sealErr = error as? AgySealReadError {
+                    if case .ownerPathLost = sealErr {
+                        agyOwnerRunToken = nil
+                        agyLastOwnActiveToken = nil
+                    }
+                    failClosedWithDurableAgyInvalidation(
+                        sealErr.localizedDescription,
+                        payload: "init_marker_io\n"
+                    )
+                } else if error is AgyPersistenceConflictError || error is AgyOwnerLockError {
+                    markAgyExternalConflict(error.localizedDescription)
+                } else {
+                    markAgyPersistenceFailed(error.localizedDescription)
+                }
+                return
+            }
+        }
+        pruneAgyConversationMetadata()
+        syncAgyGlobalHold()
+    }
+
+    private func recoverOrRefreshAgyStateOnStart() {
+        if agyPersistenceDirty && !agyReceiptStoreCorrupted {
+            if verifyNoExternalAgyUpdateBeforeRetry() {
+                scheduleAgyPersistenceRetry()
+            } else {
+                markAgyExternalConflict("다른 인스턴스가 agy 영속 상태를 갱신했습니다.")
+            }
+            return
+        }
+        guard !agyReceiptStoreCorrupted else {
+            syncAgyGlobalHold()
+            return
+        }
+        agyInitReadWasContended = false
+        loadAgyPersistentStateFromStore(allowContentionDeferral: true)
+        if !agyReceiptStoreCorrupted && !agyInitReadWasContended && !agyHookGuardsInitialized {
+            if !initializeAgyBaselineIfNeeded(preserveInitSentinel: !agyPendingInitGuardOps.isEmpty) && !agyInitReadWasContended && !agyPersistenceDirty {
+                failClosedWithDurableAgyInvalidation(
+                    snapshot.health.agyHoldReason ?? "agy 초기 영속 상태를 생성하지 못했습니다.",
+                    payload: "start_init_failed\n"
+                )
+            }
+        }
+        finalizeAgyInitRecovery()
+        if agyInitReadWasContended && !agyReceiptStoreCorrupted {
+            scheduleAgyInitRecoveryRetry()
+        }
+    }
+
+    /// Explicitly clears a prior `agy` persistence/crash hold after the user confirms recovery in Settings.
+    /// Re-verifies exclusive ownership of `.agy-owner.lock`, preserves readable approval receipts so previously
+    /// approved dialogs cannot replay, clears `agyObservedCleanSessions` so currently open `agy` sessions must
+    /// still reach a fresh idle boundary before any 4-choice dialog can auto-approve, writes a fresh verified
+    /// baseline seal + DB row, and re-arms the owner run token when running.
+    public func resetAgyApprovalHold() throws {
+        agyPersistenceRunStop.set(true)
+        agyPersistenceRetryTask?.cancel(); agyPersistenceRetryTask = nil
+        agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+        agyDurableInvalidationTask?.cancel(); agyDurableInvalidationTask = nil
+        agyPersistenceWriteLock.withLock {}
+        let wasRunning = server != nil
+        if wasRunning {
+            agyPersistenceRunStop = AgyGlobalHold()
+            if !agyOwnerLock.isHeldAtLivePath(in: paths.directory) {
+                agyOwnerLock.release()
+                switch agyOwnerLock.acquire(in: paths.directory) {
+                case .acquired: break
+                case .alreadyOwned:
+                    throw AppError.message("다른 AutoApprove 인스턴스가 실행 중이라 agy 보류를 해제할 수 없습니다.")
+                case .ioError:
+                    throw AppError.message("agy 소유자 잠금 파일에 접근할 수 없어 보류를 해제하지 못했습니다.")
+                }
+            }
+        }
+        var committedTag: AgyPersistedTag?
+        var newRunToken: String?
+        try agyOwnerLock.withOwnership(in: paths.directory) {
+            try Self.tryWithLock(agyPersistenceWriteLock) {
+                try Self.tryWithAgyPersistenceFileLock(in: paths.directory) {
+                    guard let fileID = AuditStore.agyTargetIdentity(at: store.databasePath),
+                          store.engineOpenedFileIdentity == nil ||
+                            (store.engineOpenedFileIdentity?.dev == fileID.dev && store.engineOpenedFileIdentity?.ino == fileID.ino) else {
+                        throw AppError.message("승인 기록 데이터베이스 파일이 변경되어 agy 보류를 해제할 수 없습니다.")
+                    }
+                    // Preserve any readable existing receipts so previously approved commands cannot replay.
+                    if let savedCompleted = try? store.strictValue("agyApprovalReceipts"),
+                       let list = try? JSONDecoder().decode([String].self, from: Data(savedCompleted.utf8)) {
+                        var seen = Set(agyApprovalReceipts)
+                        for item in list where seen.insert(item).inserted { agyApprovalReceipts.append(item) }
+                        if agyApprovalReceipts.count > 500 {
+                            agyApprovalReceipts.removeFirst(agyApprovalReceipts.count - 500)
+                        }
+                    }
+                    if let savedUnconfirmed = try? store.strictValue("agyUnconfirmedReceipts"),
+                       let list = try? JSONDecoder().decode([String].self, from: Data(savedUnconfirmed.utf8)) {
+                        for item in list { agyUnconfirmedReceipts.insert(item) }
+                    }
+                    agyHookGuards.removeAll()
+                    agyRestoredGuardSnapshots.removeAll()
+                    agyOnlineRiskyConversations.removeAll()
+                    agyGuardRevisions.removeAll()
+                    agyPendingInitGuardOps.removeAll()
+                    agyPendingInitGuardOpsOwnerCount = 0
+                    agyObservedCleanSessions.removeAll()
+                    revokeAllAgyLeases()
+                    pruneOrphanedEndedAgySessionKeys()
+                    let encoded = try encodeAgyPersistentSnapshot()
+                    let newStoreID = UUID().uuidString
+                    let newNonce = UUID().uuidString
+                    let newDigest = Self.agyCleanSealDigest(
+                        storeID: newStoreID,
+                        writeNonce: newNonce,
+                        completed: encoded.completed,
+                        unconfirmed: encoded.unconfirmed,
+                        guards: encoded.guards
+                    )
+                    try store.setValues([
+                        "agyStoreID": newStoreID,
+                        "agyWriteNonce": newNonce,
+                        "agyApprovalReceipts": encoded.completed,
+                        "agyUnconfirmedReceipts": encoded.unconfirmed,
+                        "agyHookGuards": encoded.guards,
+                        "agyHookGuardsInitialized": "true"
+                    ])
+                    let sealURL = Self.agyHookGuardCleanSealURL(in: paths.directory)
+                    let failURL = Self.agyHookGuardFailureMarkerURL(in: paths.directory)
+                    let initURL = Self.agyHookGuardInitPendingURL(in: paths.directory)
+                    _ = unlink(failURL.path)
+                    _ = unlink(initURL.path)
+                    _ = unlink(sealURL.path)
+                    _ = try Self.writeAgyCleanSeal(directory: paths.directory, digest: newDigest)
+                    guard let postID = AuditStore.agyTargetIdentity(at: store.databasePath),
+                          postID.dev == fileID.dev, postID.ino == fileID.ino else {
+                        throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+                    }
+                    if wasRunning {
+                        let token = UUID().uuidString
+                        guard agyOwnerLock.markActive(token: token) else {
+                            throw AppError.message("agy 실행 상태 표식을 기록하지 못해 보류를 해제하지 못했습니다.")
+                        }
+                        newRunToken = token
+                    }
+                    committedTag = AgyPersistedTag(
+                        storeID: newStoreID,
+                        writeNonce: newNonce,
+                        digest: newDigest,
+                        fileDev: postID.dev,
+                        fileIno: postID.ino
+                    )
+                }
+            }
+        }
+        agyOwnerRunToken = newRunToken
+        agyLastOwnActiveToken = newRunToken
+        agyOwnerLockBroken = false
+        agyReceiptStoreCorrupted = false
+        agyInitReadWasContended = false
+        agyPersistenceDirty = false
+        agyPendingDurableInvalidation = false
+        agyDurableInvalidationConfirmed = false
+        agyInitPendingSentinelToken = nil
+        agyUnsealedStateBox.set(nil)
+        agyLastKnownCleanSeal = committedTag
+        agyHookGuardsInitialized = true
+        snapshot.health.agyHoldReason = nil
+        syncAgyGlobalHold()
+        if wasRunning {
+            let pendingConvs = allUnconfirmedAgyConversations()
+            if !pendingConvs.isEmpty { scheduleAgyReceiptReconciliation(conversations: pendingConvs) }
+        }
+        publish()
+    }
+
+    private func scheduleAgyInitRecoveryRetry() {
+        let runStop = agyPersistenceRunStop
+        guard agyInitReadWasContended, !agyReceiptStoreCorrupted, !remoteInputStopped,
+              !runStop.isHeld, agyInitRecoveryTask == nil else { return }
+        let initialDelay = max(0.01, agyPersistenceRetryDelay)
+        agyInitRecoveryTask = Task { [weak self] in
+            var backoff: TimeInterval = initialDelay
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000)) } catch { return }
+                guard !Task.isCancelled, let self, !self.remoteInputStopped, !runStop.isHeld,
+                      self.agyPersistenceRunStop === runStop else { return }
+                guard self.agyInitReadWasContended, !self.agyReceiptStoreCorrupted else {
+                    self.agyInitRecoveryTask = nil
+                    return
+                }
+                self.agyInitReadWasContended = false
+                self.loadAgyPersistentStateFromStore(allowContentionDeferral: true)
+                if !self.agyReceiptStoreCorrupted && !self.agyInitReadWasContended && !self.agyHookGuardsInitialized {
+                    if !self.initializeAgyBaselineIfNeeded(preserveInitSentinel: !self.agyPendingInitGuardOps.isEmpty) && !self.agyInitReadWasContended && !self.agyPersistenceDirty {
+                        self.failClosedWithDurableAgyInvalidation(
+                            self.snapshot.health.agyHoldReason ?? "agy 초기 영속 상태를 생성하지 못했습니다.",
+                            payload: "retry_init_failed\n"
+                        )
+                    }
+                }
+                self.finalizeAgyInitRecovery()
+                if !self.agyInitReadWasContended || self.agyReceiptStoreCorrupted {
+                    self.agyInitRecoveryTask = nil
+                    if !self.isAgyGloballyHeld {
+                        let pendingConvs = self.allUnconfirmedAgyConversations()
+                        if !pendingConvs.isEmpty { self.scheduleAgyReceiptReconciliation(conversations: pendingConvs) }
+                    }
+                    return
+                }
+                backoff = min(15, backoff * 2)
+            }
+        }
+    }
+
+    private nonisolated static func readAgyDatabaseTag(store: AuditStore) throws -> AgyPersistedTag? {
+        guard let fileID = AuditStore.agyTargetIdentity(at: store.databasePath),
+              try store.strictValue("agyHookGuardsInitialized") == "true",
+              let storeID = try store.strictValue("agyStoreID"), !storeID.isEmpty,
+              let writeNonce = try store.strictValue("agyWriteNonce"), !writeNonce.isEmpty,
+              let savedCompleted = try store.strictValue("agyApprovalReceipts"),
+              let savedUnconfirmed = try store.strictValue("agyUnconfirmedReceipts"),
+              let savedGuards = try store.strictValue("agyHookGuards") else {
+            return nil
+        }
+        let digest = agyCleanSealDigest(
+            storeID: storeID,
+            writeNonce: writeNonce,
+            completed: savedCompleted,
+            unconfirmed: savedUnconfirmed,
+            guards: savedGuards
+        )
+        return AgyPersistedTag(storeID: storeID, writeNonce: writeNonce, digest: digest, fileDev: fileID.dev, fileIno: fileID.ino)
+    }
+
+    private func verifyNoExternalAgyUpdateBeforeRetry() -> Bool {
+        do {
+            return try Self.tryWithLock(agyPersistenceWriteLock) {
+                try Self.tryWithAgyPersistenceFileLock(in: paths.directory, allowReadOnlySkip: true) {
+                    guard Self.checkAgyMarkers(
+                        in: paths.directory,
+                        allowedInitToken: agyInitPendingSentinelToken,
+                        allowedOwnerRunToken: agyOwnerRunToken ?? agyLastOwnActiveToken,
+                        ownerLock: agyOwnerLock
+                    ) == .clean else {
+                        return false
+                    }
+                    let cleanSealURL = Self.agyHookGuardCleanSealURL(in: paths.directory)
+                    var statBuf = stat()
+                    if lstat(cleanSealURL.path, &statBuf) == 0 {
+                        let currentSeal = try Self.readAgyCleanSeal(at: cleanSealURL)
+                        guard let expected = agyLastKnownCleanSeal, currentSeal == expected.digest else {
+                            return false
+                        }
+                        guard let diskTag = try Self.readAgyDatabaseTag(store: store), diskTag == expected else {
+                            return false
+                        }
+                        return try store.verifyOnDiskAgyMatches(
+                            expectedStoreID: expected.storeID,
+                            expectedNonce: expected.writeNonce,
+                            expectedDigest: expected.digest,
+                            digestBuilder: { Self.agyCleanSealDigest(storeID: $0, writeNonce: $1, completed: $2, unconfirmed: $3, guards: $4) }
+                        ) == .matched
+                    } else if errno == ENOENT {
+                        guard let expectedUnsealed = agyUnsealedStateBox.get(),
+                              let diskTag = try Self.readAgyDatabaseTag(store: store),
+                              diskTag == expectedUnsealed else {
+                            return false
+                        }
+                        return try store.verifyOnDiskAgyMatches(
+                            expectedStoreID: expectedUnsealed.storeID,
+                            expectedNonce: expectedUnsealed.writeNonce,
+                            expectedDigest: expectedUnsealed.digest,
+                            digestBuilder: { Self.agyCleanSealDigest(storeID: $0, writeNonce: $1, completed: $2, unconfirmed: $3, guards: $4) }
+                        ) == .matched
+                    } else {
+                        return false
+                    }
+                }
+            }
+        } catch AgyFileLockError.busy {
+            return true
+        } catch AuditStore.StrictReadError.busy {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func initializeAgyBaselineIfNeeded(preserveInitSentinel: Bool = false, allowRetryTask: Bool = true) -> Bool {
+        do {
+            var alreadyPopulated = false
+            var createdTag: AgyPersistedTag?
+            try agyOwnerLock.withOwnership(in: paths.directory) {
+                try Self.tryWithLock(agyPersistenceWriteLock) {
+                    try Self.tryWithAgyPersistenceFileLock(in: paths.directory) {
+                        let existingInit = try store.strictValue("agyHookGuardsInitialized")
+                        let existingStoreID = try store.strictValue("agyStoreID")
+                        let existingNonce = try store.strictValue("agyWriteNonce")
+                        let existingGuards = try store.strictValue("agyHookGuards")
+                        let existingCompleted = try store.strictValue("agyApprovalReceipts")
+                        let existingUnconfirmed = try store.strictValue("agyUnconfirmedReceipts")
+                        var statBuf = stat()
+                        let sealExists = lstat(Self.agyHookGuardCleanSealURL(in: paths.directory).path, &statBuf) == 0
+                        if !sealExists && errno != ENOENT {
+                            throw AgySealReadError.unreadable("agy 무결성 봉인 상태를 확인하지 못했습니다.")
+                        }
+                        if existingInit != nil || existingStoreID != nil || existingNonce != nil ||
+                            existingGuards != nil || existingCompleted != nil || existingUnconfirmed != nil || sealExists {
+                            alreadyPopulated = true
+                            return
+                        }
+                        let encoded = try encodeAgyPersistentSnapshot()
+                        let outcome = Self.writeAgyDatabaseUnsealed(
+                            store: store,
+                            directory: paths.directory,
+                            completed: encoded.completed,
+                            unconfirmed: encoded.unconfirmed,
+                            guards: encoded.guards,
+                            expectedPreviousSeal: nil,
+                            expectedUnsealed: nil,
+                            requireExistingBaseline: false,
+                            allowedInitSentinelToken: agyInitPendingSentinelToken,
+                            allowedOwnerRunToken: agyOwnerRunToken,
+                            ownerLock: agyOwnerLock
+                        )
+                        switch outcome {
+                        case .written(let tag):
+                            agyUnsealedStateBox.set(tag)
+                            agyHookGuardsInitialized = true
+                            try Self.publishVerifiedAgyCleanSeal(
+                                store: store,
+                                directory: paths.directory,
+                                tag: tag,
+                                allowedInitSentinelToken: agyInitPendingSentinelToken,
+                                removeInitSentinel: !preserveInitSentinel,
+                                allowedOwnerRunToken: agyOwnerRunToken,
+                                ownerLock: agyOwnerLock
+                            )
+                            agyUnsealedStateBox.set(nil)
+                            createdTag = tag
+                        case .failedAfterUnseal(let diskTag, let error):
+                            agyUnsealedStateBox.set(diskTag)
+                            if diskTag != nil, !agyHookGuardsInitialized {
+                                agyHookGuardsInitialized = true
+                            }
+                            throw error
+                        case .failedBeforeUnseal(let error):
+                            throw error
+                        }
+                    }
+                }
+            }
+            if alreadyPopulated {
+                loadAgyPersistentStateFromStore(allowContentionDeferral: true)
+                syncAgyGlobalHold()
+                return !agyReceiptStoreCorrupted && !agyInitReadWasContended
+            }
+            if !preserveInitSentinel {
+                agyInitPendingSentinelToken = nil
+            }
+            agyLastKnownCleanSeal = createdTag
+            agyUnsealedStateBox.set(nil)
+            agyHookGuardsInitialized = true
+            agyPersistenceDirty = false
+            snapshot.health.agyHoldReason = nil
+            syncAgyGlobalHold()
+            return true
+        } catch AgyOwnerLockError.busy {
+            agyInitReadWasContended = true
+            return false
+        } catch AgyFileLockError.busy {
+            if agyHookGuardsInitialized {
+                if allowRetryTask {
+                    markAgyPersistenceFailed("agy 영속성 잠금이 사용 중입니다.")
+                } else {
+                    agyPersistenceDirty = true
+                    snapshot.health.agyHoldReason = "agy 영속성 잠금이 사용 중입니다."
+                    syncAgyGlobalHold()
+                }
+            } else {
+                agyInitReadWasContended = true
+            }
+            return false
+        } catch AuditStore.StrictReadError.busy {
+            if agyHookGuardsInitialized {
+                if allowRetryTask {
+                    markAgyPersistenceFailed("승인 기록 데이터베이스가 사용 중입니다.")
+                } else {
+                    agyPersistenceDirty = true
+                    snapshot.health.agyHoldReason = "승인 기록 데이터베이스가 사용 중입니다."
+                    syncAgyGlobalHold()
+                }
+            } else {
+                agyInitReadWasContended = true
+            }
+            return false
+        } catch {
+            snapshot.health.agyHoldReason = error.localizedDescription
+            return false
+        }
+    }
+
+    private func hasActiveAgyHookGuard(conversation: String) -> Bool {
+        agyHookGuards[conversation.lowercased()]?.isActive == true
+    }
+
+    private func agyKnownConversation(for sessionID: String) -> String? {
+        if let id = agyEvents[sessionID]?.conversationId, !id.isEmpty { return id.lowercased() }
+        if let session = sessions[sessionID], session.phase != .ended,
+           let id = session.providerID, !id.isEmpty {
+            return id.lowercased()
+        }
+        if let id = agyDiscoveredConversations[sessionID], !id.isEmpty { return id.lowercased() }
+        return nil
+    }
+
+    private var liveAgyProcessKeys: Set<String> {
+        var keys = Set<String>()
+        for (id, s) in sessions where s.agent == .agy && s.phase != .ended { keys.insert(id) }
+        for key in agyKnownProcessRecords.keys where !endedAgySessionKeys.contains(key) { keys.insert(key) }
+        for key in agyEvents.keys where !endedAgySessionKeys.contains(key) { keys.insert(key) }
+        return keys
+    }
+
+    private func isAgyOwnerReferencedInActiveGuards(_ owner: String) -> Bool {
+        for state in agyHookGuards.values {
+            if state.guardedUntilIdleOwners.contains(owner) { return true }
+            if state.guardedCalls.values.contains(where: { $0.contains(owner) }) { return true }
+        }
+        return false
+    }
+
+    private func pruneEndedAgySessions(now: TimeInterval) {
+        var pruneBefore = now - Self.endedAgySessionRetentionSeconds
+        if let earliestActive = activeDiscoverySnapshotUptimes.values.min() {
+            pruneBefore = min(pruneBefore, earliestActive)
+        }
+        var maxEvicted: TimeInterval = 0
+        if !endedAgySessionUptimes.isEmpty {
+            let expired = endedAgySessionUptimes.compactMap { key, endedAt in
+                endedAt < pruneBefore ? (key, endedAt) : nil
+            }
+            for (key, endedAt) in expired {
+                maxEvicted = max(maxEvicted, endedAt)
+                endedAgySessionUptimes.removeValue(forKey: key)
+                if !isAgyOwnerReferencedInActiveGuards(key) {
+                    endedAgySessionKeys.remove(key)
+                }
+            }
+        }
+        if endedAgySessionUptimes.count > Self.endedAgySessionUptimesLimit {
+            let overflow = endedAgySessionUptimes.count - Self.endedAgySessionUptimesLimit
+            let oldestEntries = endedAgySessionUptimes
+                .sorted { $0.value < $1.value }
+                .prefix(overflow)
+            for (key, endedAt) in oldestEntries {
+                maxEvicted = max(maxEvicted, endedAt)
+                endedAgySessionUptimes.removeValue(forKey: key)
+                if !isAgyOwnerReferencedInActiveGuards(key) {
+                    endedAgySessionKeys.remove(key)
+                }
+            }
+        }
+        if maxEvicted > endedAgyEvictionWatermark {
+            endedAgyEvictionWatermark = maxEvicted
+        }
+        pruneOrphanedEndedAgySessionKeys()
+    }
+
+    private func pruneOrphanedEndedAgySessionKeys() {
+        guard !endedAgySessionKeys.isEmpty else { return }
+        endedAgySessionKeys = endedAgySessionKeys.filter { key in
+            endedAgySessionUptimes[key] != nil || isAgyOwnerReferencedInActiveGuards(key)
+        }
+    }
+
+    private func pruneAgyCleanSessions(forSessionID sessionID: String, preservingConversationID preserving: String? = nil) {
+        let prefix = sessionID + "|"
+        let keepKey = preserving.flatMap { $0.isEmpty ? nil : Self.agyCleanSessionKey(sessionID, conversation: $0) }
+        agyObservedCleanSessions = agyObservedCleanSessions.filter { entry in
+            guard entry.hasPrefix(prefix) else { return true }
+            return keepKey != nil && entry == keepKey
+        }
+    }
+
+    private func pruneAgyConversationMetadata(for conversation: String? = nil) {
+        guard !agyInitReadWasContended else { return }
+        defer { pruneOrphanedEndedAgySessionKeys() }
+        if let conversation {
+            let conv = conversation.lowercased()
+            guard agyHookGuards[conv] == nil, agyRestoredGuardSnapshots[conv] == nil else { return }
+            agyOnlineRiskyConversations.remove(conv)
+            if !agyIdleCheckTasks.values.contains(where: { $0.conversation == conv }) {
+                agyGuardRevisions.removeValue(forKey: conv)
+            }
+            return
+        }
+        let activeIdleConvs = Set(agyIdleCheckTasks.values.map(\.conversation))
+        agyOnlineRiskyConversations = agyOnlineRiskyConversations.filter {
+            agyHookGuards[$0] != nil || agyRestoredGuardSnapshots[$0] != nil
+        }
+        agyGuardRevisions = agyGuardRevisions.filter {
+            agyHookGuards[$0.key] != nil || agyRestoredGuardSnapshots[$0.key] != nil || activeIdleConvs.contains($0.key)
+        }
+    }
+
+    private func hasOtherActiveAgySession(conversation: String, excluding sessionID: String) -> Bool {
+        let conv = conversation.lowercased()
+        for key in liveAgyProcessKeys where key != sessionID {
+            guard let known = agyKnownConversation(for: key) else {
+                // Another live agy process (managed or nested) whose conversation ID is still unknown
+                // may belong to `conversation`; treat as a potential sibling until identified or exited.
+                return true
+            }
+            if known == conv { return true }
+        }
+        return false
+    }
+
+    private func isAgyConversationReferencedByActiveSession(_ conversation: String) -> Bool {
+        let conv = conversation.lowercased()
+        return liveAgyProcessKeys.contains { agyKnownConversation(for: $0) == conv }
+    }
+
+    private func isAgyGuardRecoverableViaTranscriptIdle(conversation: String, for sessionID: String) -> Bool {
+        let conv = conversation.lowercased()
+        guard let activeGuard = agyHookGuards[conv], activeGuard.isActive else { return false }
+        guard agyRestoredGuardSnapshots[conv] == activeGuard else { return false }
+        return !hasOtherActiveAgySession(conversation: conv, excluding: sessionID)
+    }
+
+    package static func agyCleanSessionKey(_ sessionID: String, conversation: String) -> String {
+        sessionID + "|" + conversation.lowercased()
+    }
+
+    private func isAgySessionClean(_ sessionID: String, conversation: String) -> Bool {
+        agyObservedCleanSessions.contains(Self.agyCleanSessionKey(sessionID, conversation: conversation))
+    }
+
+    private func cancelAgyIdleChecks(forConversation conversation: String) {
+        let conv = conversation.lowercased()
+        for (sid, entry) in agyIdleCheckTasks where entry.conversation == conv {
+            agyIdleCheckTasks.removeValue(forKey: sid)?.task.cancel()
+        }
+        for (sid, entry) in agySessionStartCleanTasks where entry.conversation == conv {
+            agySessionStartCleanTasks.removeValue(forKey: sid)?.task.cancel()
+        }
+    }
+
+    private func scheduleAgySessionStartCleanCheck(sessionID: String, conversation: String, pid: Int32, started: String, expectedRevision: UUID) {
+        let conv = conversation.lowercased()
+        guard !isAgySessionClean(sessionID, conversation: conv),
+              !hasActiveAgyHookGuard(conversation: conv),
+              screens[sessionID]?.isCurrent != true,
+              agyCorroborationTasks[sessionID] == nil,
+              remoteObservedScreens[sessionID].map({ AgyCommandDialog.parse($0.raw) == nil }) ?? true else { return }
+        agySessionStartCleanTasks.removeValue(forKey: sessionID)?.task.cancel()
+        let checkClean = agyConversationIsSessionStartClean
+        let task = Task { [weak self] in
+            let provenClean: Bool = await Task.detached(priority: .utility) {
+                checkClean(conv)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.agySessionStartCleanTasks[sessionID]?.revision == expectedRevision else { return }
+            self.agySessionStartCleanTasks.removeValue(forKey: sessionID)
+            guard provenClean,
+                  self.agyEvents[sessionID]?.revision == expectedRevision,
+                  !self.hasActiveAgyHookGuard(conversation: conv),
+                  self.screens[sessionID]?.isCurrent != true,
+                  self.agyCorroborationTasks[sessionID] == nil,
+                  self.remoteObservedScreens[sessionID].map({ AgyCommandDialog.parse($0.raw) == nil }) ?? true else { return }
+            if let currentSession = self.sessions[sessionID] {
+                guard currentSession.phase != .ended, currentSession.pid == pid, currentSession.started == started else { return }
+            }
+            self.agyObservedCleanSessions.insert(Self.agyCleanSessionKey(sessionID, conversation: conv))
+        }
+        agySessionStartCleanTasks[sessionID] = (conv, expectedRevision, task)
+    }
+
+    private func scheduleAgyIdleBoundaryCheck(sessionID: String, conversation: String, generation: String, raw: String) {
+        let conv = conversation.lowercased()
+        let expectedRecoverableGuard: AgyHookGuardState?
+        if hasActiveAgyHookGuard(conversation: conv) {
+            guard isAgyGuardRecoverableViaTranscriptIdle(conversation: conv, for: sessionID) else { return }
+            expectedRecoverableGuard = agyHookGuards[conv]
+        } else {
+            guard !isAgySessionClean(sessionID, conversation: conv) else { return }
+            expectedRecoverableGuard = nil
+        }
+        guard let session = sessions[sessionID], session.phase != .ended else { return }
+        let screenHash = PromptDetector.fingerprint(raw)
+        if let existing = agyIdleCheckTasks[sessionID],
+           existing.conversation == conv,
+           existing.generation == generation,
+           existing.screenHash == screenHash {
+            return
+        }
+        agyIdleCheckTasks.removeValue(forKey: sessionID)?.task.cancel()
+        let pid = session.pid, started = session.started
+        let expectedGuardRevision = agyGuardRevisions[conv] ?? 0
+        let locate = agyProcessConversation, checkIdle = agyConversationIsTurnIdle
+        let task = Task { [weak self] in
+            let provenIdle: Bool = await Task.detached(priority: .utility) {
+                guard locate(pid, started) == conv else { return false }
+                return checkIdle(conv)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.agyIdleCheckTasks[sessionID]?.screenHash == screenHash else { return }
+            self.agyIdleCheckTasks.removeValue(forKey: sessionID)
+            guard provenIdle,
+                  let currentSession = self.sessions[sessionID],
+                  currentSession.phase != .ended,
+                  currentSession.pid == pid, currentSession.started == started,
+                  (currentSession.providerID ?? self.agyEvents[sessionID]?.conversationId)?.lowercased() == conv,
+                  let observed = self.remoteObservedScreens[sessionID],
+                  observed.generation == generation,
+                  ScreenTextEquality.identical(observed.raw, raw),
+                  AgyComposerReadiness.isEmpty(observed.raw) else { return }
+            if let expectedGuard = expectedRecoverableGuard {
+                guard (self.agyGuardRevisions[conv] ?? 0) == expectedGuardRevision,
+                      self.agyHookGuards[conv] == expectedGuard,
+                      self.agyRestoredGuardSnapshots[conv] == expectedGuard,
+                      !self.hasOtherActiveAgySession(conversation: conv, excluding: sessionID) else { return }
+                self.agyHookGuards.removeValue(forKey: conv)
+                self.agyRestoredGuardSnapshots.removeValue(forKey: conv)
+                self.pruneAgyConversationMetadata(for: conv)
+                guard self.saveAgyPersistentState() else { return }
+            } else if self.hasActiveAgyHookGuard(conversation: conv) {
+                return
+            }
+            self.agyObservedCleanSessions.insert(Self.agyCleanSessionKey(sessionID, conversation: conv))
+        }
+        agyIdleCheckTasks[sessionID] = (conv, generation, screenHash, task)
+    }
+
+    private func revokeAgyLeases(forConversation conversation: String) {
+        let target = conversation.lowercased()
+        var ids = Set<String>()
+        for (id, entry) in agyActiveLeases where entry.conversation.lowercased() == target { ids.insert(id) }
+        for (id, entry) in agyCorroborationTasks where entry.conversation.lowercased() == target { ids.insert(id) }
+        for (_, entry) in agyVSCodePermits where entry.conversation.lowercased() == target { ids.insert(entry.sessionID) }
+        for (id, session) in sessions where session.agent == .agy &&
+            (session.providerID?.lowercased() == target || agyEvents[id]?.conversationId.lowercased() == target) {
+            ids.insert(id)
+        }
+        for id in ids {
+            automationRuntime.cancelScreenApprovals(id)
+            revokeAgyLease(id)
+        }
+    }
+
+    private func revokeAllAgyLeases() {
+        let ids = Set(agyActiveLeases.keys)
+            .union(agyCorroborationTasks.keys)
+            .union(agyVSCodePermits.values.map(\.sessionID))
+            .union(sessions.values.lazy.filter { $0.agent == .agy }.map(\.id))
+        for id in ids {
+            automationRuntime.cancelScreenApprovals(id)
+            revokeAgyLease(id)
+        }
+    }
+
+    private func encodeAgyPersistentSnapshot() throws -> (completed: String, unconfirmed: String, guards: String) {
+        if agyApprovalReceipts.count > 500 {
+            agyApprovalReceipts = Array(agyApprovalReceipts.suffix(500))
+        }
+        let encoder = JSONEncoder()
+        let completed = String(decoding: try encoder.encode(agyApprovalReceipts), as: UTF8.self)
+        let unconfirmed = String(decoding: try encoder.encode(Array(agyUnconfirmedReceipts).sorted()), as: UTF8.self)
+        let guards = String(decoding: try encoder.encode(agyHookGuards), as: UTF8.self)
+        return (completed, unconfirmed, guards)
+    }
+
+    private enum AgySealReadError: LocalizedError {
+        case unreadable(String)
+        case ownerPathLost(String)
+        var errorDescription: String? {
+            switch self {
+            case .unreadable(let message), .ownerPathLost(let message): return message
+            }
+        }
+    }
+
+    private enum AgyUnsealFailedError: LocalizedError {
+        case failed(String)
+        var errorDescription: String? {
+            switch self { case .failed(let message): return message }
+        }
+    }
+
+    private enum AgyDatabaseWriteOutcome: Sendable {
+        case written(AgyPersistedTag)
+        case failedAfterUnseal(diskTag: AgyPersistedTag?, error: Error)
+        case failedBeforeUnseal(Error)
+    }
+
+    /// Two-phase atomic-CAS unlink-seal persistence for all `agy` durability state (receipts + hook guards).
+    /// Callers must hold `agyOwnerLock`, `agyPersistenceWriteLock`, and non-blocking `tryWithAgyPersistenceFileLock`.
+    /// Verifies permanent failure marker absence, clean seal generation, and cryptographic 6-key DB state
+    /// (`agyStoreID`, `agyWriteNonce`, digest) inside `BEGIN IMMEDIATE` + `SQLITE_OPEN_READONLY` on-disk probe.
+    /// NEVER unlinks `agy-hook-guard-clean` outside `compareAndSetAgyValues`'s `unsealBeforeWrite` callback.
+    private nonisolated static func writeAgyDatabaseUnsealed(
+        store: AuditStore,
+        directory: URL,
+        completed: String,
+        unconfirmed: String,
+        guards: String,
+        expectedPreviousSeal: AgyPersistedTag?,
+        expectedUnsealed: AgyPersistedTag?,
+        requireExistingBaseline: Bool,
+        allowedInitSentinelToken: String? = nil,
+        allowedOwnerRunToken: String? = nil,
+        ownerLock: AgyOwnerLock? = nil
+    ) -> AgyDatabaseWriteOutcome {
+        switch checkAgyMarkers(
+            in: directory,
+            allowedInitToken: allowedInitSentinelToken,
+            allowedOwnerRunToken: allowedOwnerRunToken,
+            ownerLock: ownerLock
+        ) {
+        case .clean:
+            break
+        case .foreignOrDirty:
+            return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+        case .ownerPathLost(let msg):
+            return .failedBeforeUnseal(AgySealReadError.ownerPathLost(msg))
+        case .ioError(let msg):
+            return .failedBeforeUnseal(AgySealReadError.unreadable(msg))
+        }
+        let sealURL = agyHookGuardCleanSealURL(in: directory)
+        var statBuf = stat()
+        let sealExists = lstat(sealURL.path, &statBuf) == 0
+        if !sealExists && errno != ENOENT {
+            return .failedBeforeUnseal(AgySealReadError.unreadable("agy 무결성 봉인 상태를 확인하지 못했습니다."))
+        }
+        let expectedTag: AgyPersistedTag?
+        if requireExistingBaseline {
+            if sealExists {
+                let existingSeal: String
+                do { existingSeal = try readAgyCleanSeal(at: sealURL) }
+                catch { return .failedBeforeUnseal(AgySealReadError.unreadable(error.localizedDescription)) }
+                guard let expected = expectedPreviousSeal, existingSeal == expected.digest else {
+                    return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+                }
+                expectedTag = expected
+            } else {
+                guard let expectedUnsealed else {
+                    return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+                }
+                expectedTag = expectedUnsealed
+            }
+        } else {
+            guard !sealExists else {
+                return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+            }
+            expectedTag = nil
+        }
+        var didUnseal = false
+        var unsealOwnerLost = false
+        do {
+            let outcome = try store.compareAndSetAgyValues(
+                completed: completed,
+                unconfirmed: unconfirmed,
+                guards: guards,
+                requireEmptyBaseline: !requireExistingBaseline,
+                expectedStoreID: expectedTag?.storeID,
+                expectedNonce: expectedTag?.writeNonce,
+                expectedDigest: expectedTag?.digest,
+                expectedFileIdentity: expectedTag?.fileIdentity,
+                digestBuilder: { agyCleanSealDigest(storeID: $0, writeNonce: $1, completed: $2, unconfirmed: $3, guards: $4) },
+                unsealBeforeWrite: {
+                    switch checkAgyMarkers(
+                        in: directory,
+                        allowedInitToken: allowedInitSentinelToken,
+                        allowedOwnerRunToken: allowedOwnerRunToken,
+                        ownerLock: ownerLock
+                    ) {
+                    case .clean:
+                        break
+                    case .foreignOrDirty:
+                        return .conflict
+                    case .ownerPathLost(let msg):
+                        unsealOwnerLost = true
+                        return .unreadable(msg)
+                    case .ioError(let msg):
+                        return .unreadable(msg)
+                    }
+                    var innerStat = stat()
+                    let innerExists = lstat(sealURL.path, &innerStat) == 0
+                    if !innerExists && errno != ENOENT {
+                        return .unreadable("agy 무결성 봉인 상태를 확인하지 못했습니다.")
+                    }
+                    if requireExistingBaseline {
+                        if innerExists {
+                            let currentSeal: String
+                            do { currentSeal = try readAgyCleanSeal(at: sealURL) }
+                            catch { return .unreadable(error.localizedDescription) }
+                            guard let expectedTag, currentSeal == expectedTag.digest else {
+                                return .conflict
+                            }
+                            if unlink(sealURL.path) == 0 || errno == ENOENT {
+                                didUnseal = true
+                                return .unsealed
+                            }
+                            return .failed("agy 무결성 봉인을 갱신하지 못했습니다.")
+                        } else {
+                            guard expectedUnsealed != nil else { return .conflict }
+                            didUnseal = true
+                            return .unsealed
+                        }
+                    } else {
+                        guard !innerExists else { return .conflict }
+                        didUnseal = true
+                        return .unsealed
+                    }
+                }
+            )
+            switch outcome {
+            case .updated(let storeID, let writeNonce, let digest, let fileDev, let fileIno):
+                return .written(AgyPersistedTag(storeID: storeID, writeNonce: writeNonce, digest: digest, fileDev: fileDev, fileIno: fileIno))
+            case .postCommitBusy(let storeID, let writeNonce, let digest, let fileDev, let fileIno):
+                return .failedAfterUnseal(
+                    diskTag: AgyPersistedTag(storeID: storeID, writeNonce: writeNonce, digest: digest, fileDev: fileDev, fileIno: fileIno),
+                    error: AuditStore.StrictReadError.busy
+                )
+            case .conflict:
+                return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+            case .unsealUnreadable(let message):
+                return .failedBeforeUnseal(unsealOwnerLost ? AgySealReadError.ownerPathLost(message) : AgySealReadError.unreadable(message))
+            case .unsealFailed(let message):
+                return .failedBeforeUnseal(AgyUnsealFailedError.failed(message))
+            }
+        } catch {
+            if didUnseal, let expectedTag {
+                return .failedAfterUnseal(diskTag: expectedTag, error: error)
+            }
+            return .failedBeforeUnseal(error)
+        }
+    }
+
+    private nonisolated static func writeAgyCleanSeal(directory: URL, digest: String) throws -> (dev: UInt64, ino: UInt64) {
+        let sealURL = agyHookGuardCleanSealURL(in: directory)
+        let tempSeal = directory.appendingPathComponent("agy-hook-guard-clean.\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: tempSeal.path, contents: Data(digest.utf8), attributes: [.posixPermissions: 0o600]) else {
+            throw AppError.message("agy 무결성 봉인을 저장하지 못했습니다.")
+        }
+        defer { _ = unlink(tempSeal.path) }
+        var tmpSt = stat()
+        guard lstat(tempSeal.path, &tmpSt) == 0, (tmpSt.st_mode & S_IFMT) == S_IFREG else {
+            throw AppError.message("agy 무결성 봉인 신원을 확인하지 못했습니다.")
+        }
+        let createdIdentity = (dev: UInt64(bitPattern: Int64(tmpSt.st_dev)), ino: UInt64(tmpSt.st_ino))
+        // Use POSIX link(2) rather than rename(2) so a concurrently created external clean seal
+        // fails atomically with EEXIST instead of being silently clobbered.
+        if link(tempSeal.path, sealURL.path) != 0 {
+            if errno == EEXIST {
+                throw AgyPersistenceConflictError.externalUpdate
+            }
+            throw AppError.message("agy 무결성 봉인을 교체하지 못했습니다.")
+        }
+        return createdIdentity
+    }
+
+    /// Unlinks `sealURL` ONLY if the live path's `(st_dev, st_ino)` AND digest still match THIS call's
+    /// freshly published seal (must be invoked while still holding owner/write/file/SQLite locks).
+    private nonisolated static func unlinkAgySealIfMatching(
+        at sealURL: URL,
+        expectedIdentity: (dev: UInt64, ino: UInt64)?,
+        expectedDigest: String
+    ) {
+        guard let expectedIdentity else { return }
+        var curSt = stat()
+        guard lstat(sealURL.path, &curSt) == 0,
+              (curSt.st_mode & S_IFMT) == S_IFREG,
+              UInt64(bitPattern: Int64(curSt.st_dev)) == expectedIdentity.dev,
+              UInt64(curSt.st_ino) == expectedIdentity.ino,
+              let currentDigest = try? readAgyCleanSeal(at: sealURL),
+              currentDigest == expectedDigest else {
+            return
+        }
+        _ = unlink(sealURL.path)
+    }
+
+    /// Publishes the clean seal ONLY while holding `.agy-owner.lock`, `.agy-persistence.lock`, and
+    /// a `BEGIN IMMEDIATE` SQLite write lock that verifies both connection state and live
+    /// `SQLITE_OPEN_READONLY` on-disk state match `(storeID, writeNonce, digest)` alongside marker absence,
+    /// then re-verifies on-disk state and markers AFTER publishing (rolling back ONLY our verified inode+digest).
+    private nonisolated static func publishVerifiedAgyCleanSeal(
+        store: AuditStore,
+        directory: URL,
+        tag: AgyPersistedTag,
+        allowedInitSentinelToken: String? = nil,
+        removeInitSentinel: Bool = true,
+        allowedOwnerRunToken: String? = nil,
+        ownerLock: AgyOwnerLock? = nil
+    ) throws {
+        let sealURL = agyHookGuardCleanSealURL(in: directory)
+        let initPendingURL = agyHookGuardInitPendingURL(in: directory)
+        var publishedSealIdentity: (dev: UInt64, ino: UInt64)?
+        let outcome = try store.sealAgyValuesIfMatching(
+            expectedStoreID: tag.storeID,
+            expectedNonce: tag.writeNonce,
+            expectedDigest: tag.digest,
+            expectedFileIdentity: tag.fileIdentity,
+            digestBuilder: { agyCleanSealDigest(storeID: $0, writeNonce: $1, completed: $2, unconfirmed: $3, guards: $4) },
+            verifyExternalMarkers: {
+                var statBuf = stat()
+                if lstat(sealURL.path, &statBuf) == 0 {
+                    return false
+                }
+                if errno != ENOENT {
+                    throw AgySealReadError.unreadable("agy 무결성 봉인 상태를 확인하지 못했습니다.")
+                }
+                switch checkAgyMarkers(
+                    in: directory,
+                    allowedInitToken: allowedInitSentinelToken,
+                    allowedOwnerRunToken: allowedOwnerRunToken,
+                    ownerLock: ownerLock
+                ) {
+                case .clean: return true
+                case .foreignOrDirty: return false
+                case .ownerPathLost(let msg): throw AgySealReadError.ownerPathLost(msg)
+                case .ioError(let msg): throw AgySealReadError.unreadable(msg)
+                }
+            },
+            publishSeal: {
+                let identity = try writeAgyCleanSeal(directory: directory, digest: tag.digest)
+                publishedSealIdentity = identity
+                if removeInitSentinel, allowedInitSentinelToken != nil {
+                    switch checkAgyMarkers(
+                        in: directory,
+                        allowedInitToken: allowedInitSentinelToken,
+                        allowedOwnerRunToken: allowedOwnerRunToken,
+                        ownerLock: ownerLock
+                    ) {
+                    case .clean:
+                        break
+                    case .foreignOrDirty:
+                        unlinkAgySealIfMatching(at: sealURL, expectedIdentity: identity, expectedDigest: tag.digest)
+                        throw AgyPersistenceConflictError.externalUpdate
+                    case .ownerPathLost(let msg):
+                        unlinkAgySealIfMatching(at: sealURL, expectedIdentity: identity, expectedDigest: tag.digest)
+                        throw AgySealReadError.ownerPathLost(msg)
+                    case .ioError(let msg):
+                        unlinkAgySealIfMatching(at: sealURL, expectedIdentity: identity, expectedDigest: tag.digest)
+                        throw AgySealReadError.unreadable(msg)
+                    }
+                    if unlink(initPendingURL.path) != 0 && errno != ENOENT {
+                        unlinkAgySealIfMatching(at: sealURL, expectedIdentity: identity, expectedDigest: tag.digest)
+                        throw AppError.message("agy 초기화 보류 표식을 정리하지 못했습니다.")
+                    }
+                }
+            },
+            verifyMarkersAfterSeal: {
+                let allowedAfter = (!removeInitSentinel ? allowedInitSentinelToken : nil)
+                switch checkAgyMarkers(
+                    in: directory,
+                    allowedInitToken: allowedAfter,
+                    allowedOwnerRunToken: allowedOwnerRunToken,
+                    ownerLock: ownerLock
+                ) {
+                case .clean: return true
+                case .foreignOrDirty: return false
+                case .ownerPathLost(let msg): throw AgySealReadError.ownerPathLost(msg)
+                case .ioError(let msg): throw AgySealReadError.unreadable(msg)
+                }
+            },
+            rollbackSealOnConflict: {
+                unlinkAgySealIfMatching(at: sealURL, expectedIdentity: publishedSealIdentity, expectedDigest: tag.digest)
+            }
+        )
+        guard outcome == .sealed else {
+            throw AgyPersistenceConflictError.externalUpdate
+        }
+    }
+
+    private func markAgyPersistenceFailed(_ message: String) {
+        agyPersistenceDirty = true
+        syncAgyGlobalHold()
+        revokeAllAgyLeases()
+        snapshot.health.agyHoldReason = message
+        scheduleAgyPersistenceRetry()
+    }
+
+    private func markAgyExternalConflict(_ message: String) {
+        agyReceiptStoreCorrupted = true
+        agyInitReadWasContended = false
+        agyPendingInitGuardOps.removeAll()
+        agyPendingInitGuardOpsOwnerCount = 0
+        agyOnlineRiskyConversations.removeAll()
+        agyGuardRevisions.removeAll()
+        agyRestoredGuardSnapshots.removeAll()
+        if !agyHookGuards.isEmpty { agyHookGuards.removeAll() }
+        pruneOrphanedEndedAgySessionKeys()
+        agyPersistenceRetryTask?.cancel(); agyPersistenceRetryTask = nil
+        agyInitRecoveryTask?.cancel(); agyInitRecoveryTask = nil
+        syncAgyGlobalHold()
+        revokeAllAgyLeases()
+        snapshot.health.agyHoldReason = message
+    }
+
+    @discardableResult
+    private func saveAgyPersistentState() -> Bool {
+        agyPersistenceRevision &+= 1
+        guard !agyReceiptStoreCorrupted, !agyInitReadWasContended else {
+            syncAgyGlobalHold()
+            revokeAllAgyLeases()
+            return false
+        }
+        if agyPersistenceDirty {
+            scheduleAgyPersistenceRetry()
+            return false
+        }
+        do {
+            let encoded = try encodeAgyPersistentSnapshot()
+            let allowedInitToken = agyInitPendingSentinelToken
+            let allowedOwnerToken = agyOwnerRunToken
+            var committedTag: AgyPersistedTag?
+            try agyOwnerLock.withOwnership(in: paths.directory) {
+                try Self.tryWithLock(agyPersistenceWriteLock) {
+                    try Self.tryWithAgyPersistenceFileLock(in: paths.directory) {
+                        let outcome = Self.writeAgyDatabaseUnsealed(
+                            store: store,
+                            directory: paths.directory,
+                            completed: encoded.completed,
+                            unconfirmed: encoded.unconfirmed,
+                            guards: encoded.guards,
+                            expectedPreviousSeal: agyLastKnownCleanSeal,
+                            expectedUnsealed: agyUnsealedStateBox.get(),
+                            requireExistingBaseline: agyHookGuardsInitialized,
+                            allowedInitSentinelToken: allowedInitToken,
+                            allowedOwnerRunToken: allowedOwnerToken,
+                            ownerLock: agyOwnerLock
+                        )
+                        switch outcome {
+                        case .written(let tag):
+                            agyUnsealedStateBox.set(tag)
+                            try Self.publishVerifiedAgyCleanSeal(
+                                store: store,
+                                directory: paths.directory,
+                                tag: tag,
+                                allowedInitSentinelToken: allowedInitToken,
+                                allowedOwnerRunToken: allowedOwnerToken,
+                                ownerLock: agyOwnerLock
+                            )
+                            agyUnsealedStateBox.set(nil)
+                            committedTag = tag
+                        case .failedAfterUnseal(let diskTag, let error):
+                            agyUnsealedStateBox.set(diskTag)
+                            throw error
+                        case .failedBeforeUnseal(let error):
+                            throw error
+                        }
+                    }
+                }
+            }
+            agyInitPendingSentinelToken = nil
+            agyLastKnownCleanSeal = committedTag
+            agyHookGuardsInitialized = true
+            agyPersistenceDirty = false
+            snapshot.health.agyHoldReason = nil
+            syncAgyGlobalHold()
+            agyPersistenceRetryTask?.cancel(); agyPersistenceRetryTask = nil
+            return true
+        } catch AgyOwnerLockError.busy {
+            markAgyExternalConflict("다른 AutoApprove 인스턴스가 agy 영속 저장소를 사용 중입니다.")
+            return false
+        } catch AgyFileLockError.busy {
+            // NEVER unlink `agy-hook-guard-clean` without holding `.agy-persistence.lock` + SQLite `BEGIN IMMEDIATE`!
+            // First verify `.agy-owner.lock` is still intact at the live path; if the owner path was unlinked or
+            // replaced while `.agy-persistence.lock` is contended, revoke our token, release the dead fd, and
+            // durably write `agy-hook-guard-unsaved` at the live path so restart NEVER interprets absence/replacement as clean!
+            let ownerSlot = agyOwnerLock.readSlotState(in: paths.directory)
+            let ownerIntact: Bool
+            if let activeToken = agyOwnerRunToken {
+                if case .active(let current) = ownerSlot, current == activeToken {
+                    ownerIntact = true
+                } else {
+                    ownerIntact = false
+                }
+            } else {
+                switch ownerSlot {
+                case .clean, .active: ownerIntact = true
+                case .dirtyOrForeign, .pathLostOrReplaced, .ioError: ownerIntact = false
+                }
+            }
+            if !ownerIntact {
+                agyOwnerRunToken = nil
+                agyOwnerLockBroken = true
+                agyLastOwnActiveToken = nil
+                agyOwnerLock.release()
+                failClosedWithDurableAgyInvalidation(
+                    "agy 소유 상태 파일 경로가 변경·삭제되어 안전을 위해 agy 자동 승인을 보류했습니다.",
+                    payload: "owner_path_lost_busy\n"
+                )
+                return false
+            }
+            if agyHookGuardsInitialized {
+                do {
+                    try agyOwnerLock.withOwnership(in: paths.directory) {
+                        let sealURL = Self.agyHookGuardCleanSealURL(in: paths.directory)
+                        var statBuf = stat()
+                        let exists = lstat(sealURL.path, &statBuf) == 0
+                        if !exists {
+                            if errno == ENOENT && agyUnsealedStateBox.get() != nil {
+                                markAgyPersistenceFailed("agy 영속성 잠금이 사용 중입니다.")
+                            } else {
+                                failClosedWithDurableAgyInvalidation(
+                                    "agy 무결성 봉인 상태를 확인하지 못했습니다.",
+                                    payload: "seal_missing_busy\n"
+                                )
+                            }
+                            return
+                        }
+                        let currentSeal: String
+                        do {
+                            currentSeal = try Self.readAgyCleanSeal(at: sealURL)
+                        } catch {
+                            failClosedWithDurableAgyInvalidation(
+                                error.localizedDescription,
+                                payload: "seal_unreadable_busy\n"
+                            )
+                            return
+                        }
+                        guard let prev = agyLastKnownCleanSeal, currentSeal == prev.digest else {
+                            // External writer placed a different seal — preserve both external seal and DB
+                            // while recording our own unsaved failure durably.
+                            failClosedWithDurableAgyInvalidation(
+                                "다른 인스턴스가 agy 무결성 봉인을 갱신했습니다.",
+                                payload: "external_seal_busy\n"
+                            )
+                            return
+                        }
+                        markAgyPersistenceFailed("agy 영속성 잠금이 사용 중입니다.")
+                    }
+                } catch {
+                    markAgyExternalConflict("다른 AutoApprove 인스턴스가 agy 영속 저장소를 사용 중입니다.")
+                }
+            } else {
+                failClosedWithDurableAgyInvalidation(
+                    "agy 영속성 잠금이 사용 중입니다.",
+                    payload: "lock_busy_uninit\n"
+                )
+            }
+            return false
+        } catch AuditStore.StrictReadError.busy {
+            // SQLite contention before/after transaction: first verify `.agy-owner.lock` is still intact at
+            // the live path; otherwise revoke our token, release the dead fd, and durably write unsaved marker.
+            if let activeToken = agyOwnerRunToken, !agyOwnerLock.isLiveActiveSlot(in: paths.directory, token: activeToken) {
+                agyOwnerRunToken = nil
+                agyOwnerLockBroken = true
+                agyLastOwnActiveToken = nil
+                agyOwnerLock.release()
+                failClosedWithDurableAgyInvalidation(
+                    "agy 소유 상태 파일 경로가 변경·삭제되어 안전을 위해 agy 자동 승인을 보류했습니다.",
+                    payload: "owner_path_lost_sql_busy\n"
+                )
+                return false
+            }
+            markAgyPersistenceFailed("승인 기록 데이터베이스가 사용 중입니다.")
+            return false
+        } catch {
+            if let sealErr = error as? AgySealReadError {
+                // Transient/unreadable clean seal, marker I/O error, or lost owner lock path:
+                // preserve any on-disk seal and DB while durably recording permanent failure at the live path.
+                if case .ownerPathLost = sealErr {
+                    agyOwnerRunToken = nil
+                    agyOwnerLockBroken = true
+                    agyLastOwnActiveToken = nil
+                    agyOwnerLock.release()
+                }
+                failClosedWithDurableAgyInvalidation(
+                    sealErr.localizedDescription,
+                    payload: "seal_unreadable\n"
+                )
+                return false
+            }
+            if error is AgyUnsealFailedError {
+                // SQLite already committed `agyHookGuardsInitialized = "seal_unremovable"`.
+                markAgyExternalConflict(error.localizedDescription)
+                return false
+            }
+            if error is AgyPersistenceConflictError || error is AuditStore.StrictReadError && {
+                if case AuditStore.StrictReadError.identityMismatch = error { return true }
+                return false
+            }() {
+                markAgyExternalConflict(error.localizedDescription)
+                return false
+            }
+            if agyHookGuardsInitialized && agyUnsealedStateBox.get() == nil {
+                // Previous clean seal could still be on disk; durably invalidate across restart.
+                failClosedWithDurableAgyInvalidation(error.localizedDescription, payload: "save_failed_before_unseal\n")
+                return false
+            }
+            markAgyPersistenceFailed(error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Coalesced off-MainActor retry with exponential backoff so sustained DB or lock contention
+    /// never blocks the shared MainActor on every 250ms screen tick.
+    /// Detached tasks serialize with `agyPersistenceWriteLock` + non-blocking `flock`, open ONLY the
+    /// existing DB without `SQLITE_OPEN_CREATE` (verifying `agyStoreID` + `agyWriteNonce` + digest
+    /// inside `BEGIN IMMEDIATE` and via `SQLITE_OPEN_READONLY` on-disk probe), and only write SQLite;
+    /// only the MainActor publishes the clean seal while holding `.agy-owner.lock` + `BEGIN IMMEDIATE`.
+    private nonisolated static func tryWithLock<T>(_ lock: NSLock, _ body: () throws -> T) throws -> T {
+        guard lock.try() else { throw AgyFileLockError.busy }
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    private func scheduleAgyPersistenceRetry() {
+        let runStop = agyPersistenceRunStop
+        guard agyPersistenceDirty, !agyReceiptStoreCorrupted, !agyInitReadWasContended,
+              !remoteInputStopped, !runStop.isHeld, agyPersistenceRetryTask == nil else { return }
+        let dbPath = paths.database
+        let directory = paths.directory
+        let writeLock = agyPersistenceWriteLock
+        let ownerLock = agyOwnerLock
+        let unsealedBox = agyUnsealedStateBox
+        let initialDelay = max(0.01, agyPersistenceRetryDelay)
+        agyPersistenceRetryTask = Task { [weak self] in
+            var backoff: TimeInterval = initialDelay
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000)) } catch { return }
+                guard !Task.isCancelled, let self, !self.remoteInputStopped, !runStop.isHeld, self.agyPersistenceRunStop === runStop else { return }
+                guard self.agyPersistenceDirty, !self.agyReceiptStoreCorrupted else {
+                    self.agyPersistenceRetryTask = nil
+                    return
+                }
+                let rev = self.agyPersistenceRevision
+                let expectedSeal = self.agyLastKnownCleanSeal
+                let requireExisting = self.agyHookGuardsInitialized
+                let allowedInitToken = self.agyInitPendingSentinelToken
+                let allowedOwnerToken = self.agyOwnerRunToken
+                let encoded: (completed: String, unconfirmed: String, guards: String)
+                do { encoded = try self.encodeAgyPersistentSnapshot() } catch {
+                    self.snapshot.health.agyHoldReason = error.localizedDescription
+                    backoff = min(15, backoff * 2)
+                    continue
+                }
+                let beforeWrite = self.agyBeforeDetachedPersistenceWrite
+                let beforeSeal = self.agyBeforeDetachedPersistenceSeal
+                let outcome: AgyDatabaseWriteOutcome = await Task.detached(priority: .utility) {
+                    beforeWrite?()
+                    return writeLock.withLock {
+                        guard !runStop.isHeld else { return .failedBeforeUnseal(CancellationError()) }
+                        do {
+                            // Hold `.agy-owner.lock` even for pre-start detached retries so a newer owner
+                            // can never race with an unstarted instance's background DB write.
+                            return try ownerLock.withOwnership(in: directory) {
+                                try Self.tryWithAgyPersistenceFileLock(in: directory) {
+                                    guard !runStop.isHeld else { return .failedBeforeUnseal(CancellationError()) }
+                                    let expectedID = (unsealedBox.get() ?? expectedSeal)?.fileIdentity
+                                    let detachedStore = try AuditStore.openExistingForAgy(path: dbPath, expectedIdentity: expectedID)
+                                    guard !runStop.isHeld else { return .failedBeforeUnseal(CancellationError()) }
+                                    let writeOutcome = Self.writeAgyDatabaseUnsealed(
+                                        store: detachedStore,
+                                        directory: directory,
+                                        completed: encoded.completed,
+                                        unconfirmed: encoded.unconfirmed,
+                                        guards: encoded.guards,
+                                        expectedPreviousSeal: expectedSeal,
+                                        expectedUnsealed: unsealedBox.get(),
+                                        requireExistingBaseline: requireExisting,
+                                        allowedInitSentinelToken: allowedInitToken,
+                                        allowedOwnerRunToken: allowedOwnerToken,
+                                        ownerLock: ownerLock
+                                    )
+                                    // Record the on-disk unsealed tag atomically inside `writeLock` so an
+                                    // overlapping `stop()` can never lose track of our own completed DB write.
+                                    switch writeOutcome {
+                                    case .written(let tag):
+                                        unsealedBox.set(tag)
+                                    case .failedAfterUnseal(let diskTag, _):
+                                        unsealedBox.set(diskTag)
+                                    case .failedBeforeUnseal:
+                                        break
+                                    }
+                                    return writeOutcome
+                                }
+                            }
+                        } catch AgyOwnerLockError.busy {
+                            return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+                        } catch AuditStore.StrictReadError.identityMismatch {
+                            return .failedBeforeUnseal(AgyPersistenceConflictError.externalUpdate)
+                        } catch {
+                            return .failedBeforeUnseal(error)
+                        }
+                    }
+                }.value
+                if case .written = outcome, let beforeSeal {
+                    await Task.detached(priority: .utility) { beforeSeal() }.value
+                }
+                guard !Task.isCancelled, !self.remoteInputStopped, !runStop.isHeld, self.agyPersistenceRunStop === runStop, !self.agyReceiptStoreCorrupted else { return }
+                switch outcome {
+                case .failedAfterUnseal(_, let error):
+                    self.snapshot.health.agyHoldReason = error.localizedDescription
+                    backoff = min(15, backoff * 2)
+                case .failedBeforeUnseal(let error):
+                    if let sealErr = error as? AgySealReadError {
+                        if case .ownerPathLost = sealErr {
+                            self.agyOwnerRunToken = nil
+                            self.agyOwnerLockBroken = true
+                            self.agyLastOwnActiveToken = nil
+                            self.agyOwnerLock.release()
+                        }
+                        self.failClosedWithDurableAgyInvalidation(
+                            sealErr.localizedDescription,
+                            payload: "retry_seal_unreadable\n"
+                        )
+                        return
+                    }
+                    if error is AgyPersistenceConflictError || error is AgyUnsealFailedError {
+                        self.markAgyExternalConflict(error.localizedDescription)
+                        return
+                    }
+                    self.snapshot.health.agyHoldReason = error.localizedDescription
+                    backoff = min(15, backoff * 2)
+                case .written(let tag):
+                    guard self.agyPersistenceRevision == rev else {
+                        // Newer in-memory state arrived during the detached write; leave the clean seal
+                        // absent (fail-closed) and flush the latest snapshot promptly.
+                        backoff = min(0.25, initialDelay)
+                        continue
+                    }
+                    do {
+                        try self.agyOwnerLock.withOwnership(in: directory) {
+                            try Self.tryWithLock(writeLock) {
+                                try Self.tryWithAgyPersistenceFileLock(in: directory) {
+                                    guard !runStop.isHeld, self.agyPersistenceRunStop === runStop, self.agyPersistenceRevision == rev else {
+                                        throw CancellationError()
+                                    }
+                                    try Self.publishVerifiedAgyCleanSeal(
+                                        store: self.store,
+                                        directory: directory,
+                                        tag: tag,
+                                        allowedInitSentinelToken: allowedInitToken,
+                                        allowedOwnerRunToken: allowedOwnerToken,
+                                        ownerLock: ownerLock
+                                    )
+                                    unsealedBox.set(nil)
+                                }
+                            }
+                        }
+                        self.agyInitPendingSentinelToken = nil
+                        self.agyLastKnownCleanSeal = tag
+                        self.agyHookGuardsInitialized = true
+                        self.agyPersistenceDirty = false
+                        self.snapshot.health.agyHoldReason = nil
+                        self.syncAgyGlobalHold()
+                        self.agyPersistenceRetryTask = nil
+                        if !self.isAgyGloballyHeld {
+                            let pendingConvs = self.allUnconfirmedAgyConversations()
+                            if !pendingConvs.isEmpty { self.scheduleAgyReceiptReconciliation(conversations: pendingConvs) }
+                        }
+                        return
+                    } catch {
+                        if let sealErr = error as? AgySealReadError {
+                            if case .ownerPathLost = sealErr {
+                                self.agyOwnerRunToken = nil
+                                self.agyOwnerLockBroken = true
+                                self.agyLastOwnActiveToken = nil
+                                self.agyOwnerLock.release()
+                            }
+                            self.failClosedWithDurableAgyInvalidation(
+                                sealErr.localizedDescription,
+                                payload: "retry_publish_marker_io\n"
+                            )
+                            return
+                        }
+                        if error is AgyPersistenceConflictError || error is AgyOwnerLockError {
+                            self.markAgyExternalConflict(error.localizedDescription)
+                            return
+                        }
+                        self.snapshot.health.agyHoldReason = error.localizedDescription
+                        backoff = min(15, backoff * 2)
+                    }
+                }
+            }
+        }
+    }
+
+    private func hasAgyReservation(sessionID: String, requestIdentity: String) -> Bool {
+        isAgyGloballyHeld ||
+            agyScreenReservations[sessionID]?.keys.contains(requestIdentity) == true ||
+            agyUnconfirmedReceipts.contains(requestIdentity) ||
+            agyApprovalReceipts.contains(requestIdentity)
+    }
+
+    private func reserveAgyApproval(sessionID: String, requestIdentity: String, dispatchID: UUID) -> Bool {
+        guard !isAgyGloballyHeld, agyUnconfirmedReceipts.count < 200,
+              !hasAgyReservation(sessionID: sessionID, requestIdentity: requestIdentity) else { return false }
+        agyUnconfirmedReceipts.insert(requestIdentity)
+        guard saveAgyPersistentState() else {
+            agyUnconfirmedReceipts.remove(requestIdentity)
+            agyPersistenceRevision &+= 1
+            return false
+        }
+        agyScreenReservations[sessionID, default: [:]][requestIdentity] = .inFlight(dispatchID)
+        return true
+    }
+
+    private func finalizeAgyReservation(sessionID: String, dispatchID: UUID, delivered: Bool) {
+        guard var entries = agyScreenReservations[sessionID] else { return }
+        for (request, state) in entries where state == .inFlight(dispatchID) {
+            entries[request] = delivered ? .delivered : .uncertain
+        }
+        agyScreenReservations[sessionID] = entries
+    }
+
+    private static func parseAgyRequestIdentity(_ requestIdentity: String) -> (conversation: String, step: Int)? {
+        let parts = requestIdentity.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "agy", let step = Int(parts[2]), step >= 0 else { return nil }
+        return (String(parts[1]), step)
+    }
+
+    private func isAgyRequestInFlight(_ requestIdentity: String) -> Bool {
+        agyScreenReservations.values.contains { entries in
+            if case .inFlight = entries[requestIdentity] { return true }
+            return false
+        }
+    }
+
+    private func hasUnconfirmedAgyReceipts(for conversation: String) -> Bool {
+        agyUnconfirmedReceipts.contains { identity in
+            guard let parsed = Self.parseAgyRequestIdentity(identity) else { return false }
+            return parsed.conversation == conversation && !isAgyRequestInFlight(identity)
+        }
+    }
+
+    private func allUnconfirmedAgyConversations() -> Set<String> {
+        var result = Set<String>()
+        for identity in agyUnconfirmedReceipts where !isAgyRequestInFlight(identity) {
+            if let parsed = Self.parseAgyRequestIdentity(identity) {
+                result.insert(parsed.conversation)
+            }
+        }
+        return result
+    }
+
+    private func applyAgyReceiptGraduation(conversation: String, upToStepInclusive: Int?) -> Bool {
+        guard !agyReceiptStoreCorrupted, !agyUnconfirmedReceipts.isEmpty else { return false }
+        let matched = agyUnconfirmedReceipts.filter { identity in
+            guard !isAgyRequestInFlight(identity),
+                  let parsed = Self.parseAgyRequestIdentity(identity),
+                  parsed.conversation == conversation else { return false }
+            if let limit = upToStepInclusive { return parsed.step <= limit }
+            return true
+        }
+        guard !matched.isEmpty else { return false }
+        for identity in matched.sorted() {
+            agyUnconfirmedReceipts.remove(identity)
+            if !agyApprovalReceipts.contains(identity) { agyApprovalReceipts.append(identity) }
+            for sessionID in Array(agyScreenReservations.keys) {
+                guard let state = agyScreenReservations[sessionID]?[identity] else { continue }
+                if case .inFlight = state { continue }
+                agyScreenReservations[sessionID]?.removeValue(forKey: identity)
+                if agyScreenReservations[sessionID]?.isEmpty == true {
+                    agyScreenReservations.removeValue(forKey: sessionID)
+                }
+            }
+        }
+        return true
+    }
+
+    /// Graduates unconfirmed receipts belonging to `conversation` ONLY when proven completed
+    /// (by `Stop(fullyIdle: true)` for that conversation or transcript progress past `step`).
+    /// Works directly over persisted `agyUnconfirmedReceipts` so restored pre-restart entries
+    /// can be reclaimed without losing replay protection.
+    @discardableResult
+    private func graduateAgyReceipts(conversation: String, upToStepInclusive: Int?) -> Bool {
+        let wasAtCap = agyUnconfirmedReceipts.count >= 200
+        guard applyAgyReceiptGraduation(conversation: conversation, upToStepInclusive: upToStepInclusive) else { return false }
+        let saved = saveAgyPersistentState()
+        if saved, wasAtCap, agyUnconfirmedReceipts.count < 200 {
+            for (id, session) in sessions where session.agent == .agy && session.phase != .ended {
+                scheduleScreenApproval(id)
+            }
+        }
+        return saved
+    }
+
+    private var hasUnidentifiedActiveAgySession: Bool {
+        liveAgyProcessKeys.contains { agyKnownConversation(for: $0) == nil }
+    }
+
+    private func scheduleAgyReceiptReconciliation(conversations: Set<String>) {
+        guard !agyReceiptStoreCorrupted else { return }
+        agyPendingReconcileConversations.formUnion(conversations)
+        guard !agyPendingReconcileConversations.isEmpty, agyReceiptReconcileTask == nil else { return }
+        let batch = agyPendingReconcileConversations
+        agyPendingReconcileConversations.removeAll()
+        let checkBound = agyCompletedStepBound
+        let checkStaleInactive = agyConversationStaleInactive
+        let allowStaleInactive = agyDiscoveryObserved && !hasUnidentifiedActiveAgySession && agyUnconfirmedReceipts.count >= 200
+        let activeConvs = Set(liveAgyProcessKeys.compactMap { agyKnownConversation(for: $0) })
+        agyReceiptReconcileTask = Task { [weak self] in
+            let outcome: (bounds: [String: Int], staleInactive: Set<String>) = await Task.detached(priority: .utility) {
+                var resolved: [String: Int] = [:]
+                var staleInactive: Set<String> = []
+                for conv in batch {
+                    if Task.isCancelled { break }
+                    if let bound = checkBound(conv) {
+                        resolved[conv] = bound
+                    } else if allowStaleInactive, !activeConvs.contains(conv), checkStaleInactive(conv) {
+                        staleInactive.insert(conv)
+                    }
+                }
+                return (resolved, staleInactive)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.agyReceiptReconcileTask = nil
+            let wasAtCap = self.agyUnconfirmedReceipts.count >= 200
+            var changed = false
+            for (conv, bound) in outcome.bounds {
+                if self.applyAgyReceiptGraduation(conversation: conv, upToStepInclusive: bound) {
+                    changed = true
+                }
+            }
+            // Only graduate stale-inactive conversations without a completion step when a full
+            // process discovery has succeeded, EVERY live agy process has a known conversation ID,
+            // AND 200-cap pressure still persists after proven completions.
+            if self.agyDiscoveryObserved && !self.hasUnidentifiedActiveAgySession && self.agyUnconfirmedReceipts.count >= 200 {
+                for conv in outcome.staleInactive where !self.isAgyConversationReferencedByActiveSession(conv) {
+                    if self.applyAgyReceiptGraduation(conversation: conv, upToStepInclusive: nil) {
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                let saved = self.saveAgyPersistentState()
+                if saved, wasAtCap, self.agyUnconfirmedReceipts.count < 200 {
+                    for (id, session) in self.sessions where session.agent == .agy && session.phase != .ended {
+                        self.scheduleScreenApproval(id)
+                    }
+                }
+            }
+            if !self.agyPendingReconcileConversations.isEmpty {
+                self.scheduleAgyReceiptReconciliation(conversations: [])
+            }
+        }
+    }
+
+    @discardableResult
+    private func releaseAgyReservation(sessionID: String, dispatchID: UUID) -> String? {
+        guard var entries = agyScreenReservations[sessionID],
+              let match = entries.first(where: { $0.value == .inFlight(dispatchID) })?.key else { return nil }
+        entries.removeValue(forKey: match)
+        agyScreenReservations[sessionID] = entries.isEmpty ? nil : entries
+        agyUnconfirmedReceipts.remove(match)
+        agyApprovalReceipts.removeAll { $0 == match }
+        _ = saveAgyPersistentState()
+        return match
+    }
+
+    private func releaseAgyVSCodePermit(actionID: String) {
+        guard let entry = agyVSCodePermits.removeValue(forKey: actionID) else { return }
+        entry.lease.detach(entry.permit)
+        _ = entry.permit.revoke()
+        if agyActiveLeases[entry.sessionID]?.lease == entry.lease {
+            agyActiveLeases.removeValue(forKey: entry.sessionID)?.lease.revoke()
+        }
+    }
+
+    private func revokeAgyLease(_ sessionID: String, cancelCorroboration: Bool = true) {
+        agyActiveLeases.removeValue(forKey: sessionID)?.lease.revoke()
+        for (actionID, entry) in agyVSCodePermits where entry.sessionID == sessionID {
+            agyVSCodePermits.removeValue(forKey: actionID)
+            entry.lease.detach(entry.permit)
+            _ = entry.permit.revoke()
+        }
+        if cancelCorroboration {
+            agyCorroborationTasks.removeValue(forKey: sessionID)?.task.cancel()
+        }
+    }
+
+    private func clearAgyScreenApproval(_ sessionID: String, raw: String, generation: String? = nil, at now: Date) {
+        let idle = AgyComposerReadiness.isEmpty(raw)
+        if idle, let conv = sessions[sessionID]?.providerID ?? agyEvents[sessionID]?.conversationId {
+            if hasUnconfirmedAgyReceipts(for: conv) {
+                scheduleAgyReceiptReconciliation(conversations: [conv])
+            }
+            if let generation,
+               (!isAgySessionClean(sessionID, conversation: conv) && !hasActiveAgyHookGuard(conversation: conv)) ||
+               isAgyGuardRecoverableViaTranscriptIdle(conversation: conv, for: sessionID) {
+                scheduleAgyIdleBoundaryCheck(sessionID: sessionID, conversation: conv, generation: generation, raw: raw)
+            }
+        }
+        screens[sessionID]?.isCurrent = false
+        screens[sessionID]?.scheduledID = nil
+        sessions[sessionID]?.pendingSummary = nil
+        sessions[sessionID]?.pendingRequestID = nil
+        sessions[sessionID]?.pendingInTerminal = false
+        sessions[sessionID]?.systemCommandRisk = nil
+        if let hookEvent = agyEvents[sessionID] {
+            if var current = sessions[sessionID], current.phase == .approval {
+                applyAgyState(hookEvent, to: &current, forcePhase: true)
+                sessions[sessionID] = current
+                publish()
+            }
+        } else if let session = sessions[sessionID] {
+            let next: SessionPhase = idle ? .idle : .unknown
+            if session.phase != next {
+                presentPhase(sessionID, ActivityObservation(phase: next, detail: idle ? "agy 입력 대기" : "agy 작업 상태를 확인하고 있습니다."), at: now)
+                publish()
+            }
+        }
+    }
+
+    private func applyAgyState(_ event: AgyState, to session: inout AgentSession, forcePhase: Bool = false) {
+        let previousConversation = session.providerID
         session.channel = .hook
         session.providerID = event.conversationId
+        // Preserve active screen-corroborated approval / risk state while the 4-choice panel remains live.
+        if !forcePhase,
+           screens[session.id]?.isCurrent == true,
+           session.phase == .approval,
+           session.pendingRequestID != nil,
+           previousConversation == event.conversationId {
+            return
+        }
+        if previousConversation != event.conversationId {
+            session.pendingSummary = nil
+            session.pendingRequestID = nil
+            session.pendingInTerminal = false
+            session.systemCommandRisk = nil
+            screens[session.id]?.isCurrent = false
+            screens[session.id]?.scheduledID = nil
+        }
         session.setPhase(event.isIdle ? .idle : .working,
                          detail: event.isIdle ? "agy 입력 대기" : "agy 작업 중")
     }
@@ -3414,6 +6299,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private func performDiscovery(epoch: UInt64) async {
         var publishedDiscovery = false
         let began = Date()
+        let discoveryCapturedUptime = ProcessInfo.processInfo.systemUptime
+        let discoverySnapshotToken = UUID()
+        activeDiscoverySnapshotUptimes[discoverySnapshotToken] = discoveryCapturedUptime
+        defer { activeDiscoverySnapshotUptimes.removeValue(forKey: discoverySnapshotToken) }
         let initialLive = retainedDiscoverySessionIDs ?? []
         do {
             let reader = discoveryReader, registry = claudeRegistryReader
@@ -3426,8 +6315,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             async let registrations = Task.detached(priority: .utility) { registry(discovered) }.value
             async let agyRead = Task.detached(priority: .utility) {
                 var ids: [String: String] = [:]
-                for target in found where target.agent == .agy {
-                    ids[target.id] = ProcessOpenFiles.agyConversation(pid: target.pid, started: target.started)
+                for record in discovered where record.agent == .agy {
+                    ids[record.key] = ProcessOpenFiles.agyConversation(pid: record.pid, started: record.started)
                 }
                 return ids
             }.value
@@ -3452,11 +6341,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for session in directoryTargets { workingDirectoryReadAt[session.id] = readAt }
             workingDirectoriesBySession.merge(directories) { _, latest in latest }
             if snapshot.health.discoveryError != nil { snapshot.health.discoveryError = nil }
-            for target in found where target.agent == .agy && agyRevisions[target.id] == agyEvents[target.id]?.revision {
-                if let id = agyIDs[target.id], let event = agyEvents[target.id], event.conversationId != id {
-                    agyEvents.removeValue(forKey: target.id)
-                    sessions[target.id]?.setPhase(.unknown, detail: "agy 대화 상태를 확인하고 있습니다.")
-                    sessions[target.id]?.channel = ApprovalChannel.none
+            for record in discovered where record.agent == .agy && agyRevisions[record.key] == agyEvents[record.key]?.revision {
+                let prevConvUptime = max(agyConversationObservedUptime[record.key] ?? 0, agyKnownProcessRecords[record.key]?.observedUptime ?? 0)
+                if discoveryCapturedUptime >= prevConvUptime,
+                   let id = agyIDs[record.key], !id.isEmpty,
+                   let event = agyEvents[record.key],
+                   event.observedUptime <= discoveryCapturedUptime,
+                   event.conversationId.lowercased() != id.lowercased() {
+                    pruneAgyCleanSessions(forSessionID: record.key, preservingConversationID: id)
+                    revokeAgyLease(record.key)
+                    agyEvents.removeValue(forKey: record.key)
+                    sessions[record.key]?.setPhase(.unknown, detail: "agy 대화 상태를 확인하고 있습니다.")
+                    sessions[record.key]?.channel = ApprovalChannel.none
                 }
             }
             // Hooks can discover a process after this snapshot was taken. Keep its
@@ -3478,7 +6374,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let keys = Set(recent.map(\.id))
                 currentRegistrations += claudeRegistryReader(fresh.values.filter { keys.contains($0.key) }).filter { keys.contains($0.processID) }
             }
-            updateDiscovery(current, records: currentRecords, directories: workingDirectoriesBySession, claudeRegistrations: currentRegistrations, agyIDs: agyIDs)
+            updateDiscovery(current, records: currentRecords, directories: workingDirectoriesBySession, claudeRegistrations: currentRegistrations, agyIDs: agyIDs, capturedUptime: discoveryCapturedUptime)
             publishedDiscovery = true
         } catch {
             guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return }
@@ -4317,7 +7213,49 @@ private struct ScreenAnalysisStorageKey: Hashable {
         age <= 10 || (ipcDelayed && age < 25)
     }
 
-    public func updateDiscovery(_ found: [AgentSession], records: [ProcessRecord], directories: [String: String] = [:], claudeRegistrations: [ClaudeSessionRegistration]? = nil, agyIDs: [String: String] = [:]) {
+    public func updateDiscovery(_ found: [AgentSession], records: [ProcessRecord], directories: [String: String] = [:], claudeRegistrations: [ClaudeSessionRegistration]? = nil, agyIDs: [String: String] = [:], capturedUptime: TimeInterval? = nil) {
+        let wasReadyForStaleReconcile = agyDiscoveryObserved && !hasUnidentifiedActiveAgySession
+        let cutoff = capturedUptime ?? ProcessInfo.processInfo.systemUptime
+        let isStaleEvictedAgy = { (key: String) -> Bool in
+            cutoff < self.endedAgyEvictionWatermark &&
+                self.agyKnownProcessRecords[key] == nil &&
+                (self.sessions[key]?.agent != .agy || self.sessions[key]?.phase == .ended)
+        }
+        var freshAgyDiscoveryKeys = Set<String>()
+        for record in records where record.agent == .agy {
+            if let endedAt = endedAgySessionUptimes[record.key], endedAt > cutoff { continue }
+            if isStaleEvictedAgy(record.key) { continue }
+            endedAgySessionKeys.remove(record.key)
+            endedAgySessionUptimes.removeValue(forKey: record.key)
+            let prevUptime = agyKnownProcessRecords[record.key]?.observedUptime ?? 0
+            let prevConvUptime = max(agyConversationObservedUptime[record.key] ?? 0, max(prevUptime, agySessionObservedUptime[record.key] ?? 0))
+            agyKnownProcessRecords[record.key] = (record, max(prevUptime, cutoff))
+            agySessionObservedUptime[record.key] = max(agySessionObservedUptime[record.key] ?? 0, cutoff)
+            guard cutoff >= prevConvUptime else { continue }
+            freshAgyDiscoveryKeys.insert(record.key)
+            agyConversationObservedUptime[record.key] = cutoff
+            if let id = agyIDs[record.key], !id.isEmpty {
+                let normalized = id.lowercased()
+                agyDiscoveredConversations[record.key] = normalized
+                // Invalidate any older hook conversation ID (including on nested PIDs) once a newer
+                // open-file observation proves this PID switched to a different conversation.
+                if let event = agyEvents[record.key],
+                   event.observedUptime <= cutoff,
+                   event.conversationId.lowercased() != normalized {
+                    revokeAgyLease(record.key)
+                    agyEvents.removeValue(forKey: record.key)
+                    sessions[record.key]?.setPhase(.unknown, detail: "agy 대화 상태를 확인하고 있습니다.")
+                    sessions[record.key]?.channel = ApprovalChannel.none
+                }
+                let activeConv = agyEvents[record.key]?.conversationId ?? normalized
+                pruneAgyCleanSessions(forSessionID: record.key, preservingConversationID: activeConv)
+            } else {
+                agyDiscoveredConversations.removeValue(forKey: record.key)
+                if agyEvents[record.key] == nil {
+                    pruneAgyCleanSessions(forSessionID: record.key)
+                }
+            }
+        }
         let privateTTYs=agentAccounts.privateTTYs
         let found=found.filter{!privateTTYs.contains($0.tty)}
         pruneExpiredRemoteFrames()
@@ -4334,6 +7272,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         foregroundCodexSessions = Set(records.lazy.filter { codexPIDs.contains($0.pid) && $0.isForeground }.map(\.key))
         let managed = found.filter { value in
             guard value.agent != .shell else { return false }
+            if value.agent == .agy {
+                if let endedAt = endedAgySessionUptimes[value.id], endedAt > cutoff { return false }
+                if isStaleEvictedAgy(value.id) { return false }
+            }
             if let id = ptySessionBindings[value.id], let terminal = try? managedPTY.terminal(id), !terminal.isRunning { return false }
             return true
         }.map { value -> AgentSession in
@@ -4398,8 +7340,33 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 session.detail = Self.connectionGuide(session)
             }
             if session.agent == .agy {
-                if let event = agyEvents[session.id] { applyAgyState(event, to: &session) }
-                else { session.providerID = agyIDs[session.id] }
+                endedAgySessionKeys.remove(session.id)
+                endedAgySessionUptimes.removeValue(forKey: session.id)
+                let prevManagedConvUptime = max(agyConversationObservedUptime[session.id] ?? 0, agySessionObservedUptime[session.id] ?? 0)
+                let isFreshManagedDiscovery = freshAgyDiscoveryKeys.contains(session.id) || cutoff >= prevManagedConvUptime
+                agySessionObservedUptime[session.id] = max(agySessionObservedUptime[session.id] ?? 0, cutoff)
+                let previousConversation = sessions[session.id]?.providerID
+                let previousCWD = sessions[session.id]?.cwd
+                if let event = agyEvents[session.id] {
+                    applyAgyState(event, to: &session)
+                } else if isFreshManagedDiscovery {
+                    agyConversationObservedUptime[session.id] = max(agyConversationObservedUptime[session.id] ?? 0, cutoff)
+                    session.providerID = agyIDs[session.id]
+                    if let id = agyIDs[session.id], !id.isEmpty {
+                        agyDiscoveredConversations[session.id] = id.lowercased()
+                    } else {
+                        agyDiscoveredConversations.removeValue(forKey: session.id)
+                    }
+                } else {
+                    // Stale discovery snapshot: preserve newer conversation ID already known for this live PID.
+                    session.providerID = previousConversation ?? agyDiscoveredConversations[session.id]
+                }
+                if previousConversation?.lowercased() != session.providerID?.lowercased() {
+                    pruneAgyCleanSessions(forSessionID: session.id, preservingConversationID: session.providerID)
+                    revokeAgyLease(session.id)
+                } else if previousCWD != nil && previousCWD != session.cwd {
+                    revokeAgyLease(session.id)
+                }
             }
             if let old = sessions[session.id],
                old.pid != session.pid || old.started != session.started || old.tty != session.tty || old.cwd != session.cwd || old.agent != session.agent {
@@ -4414,7 +7381,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if sessions[session.id] != session { sessions[session.id] = session }
             rememberExitContext(session,records:records,byPID:&recoveryProcesses)
         }
+        let endedUptimes = endedAgySessionUptimes
+        let liveAgyRecordKeys = Set(records.lazy.filter {
+            $0.agent == .agy && (endedUptimes[$0.key] ?? 0) <= cutoff && !isStaleEvictedAgy($0.key)
+        }.map(\.key))
         for key in Array(sessions.keys) where key.hasPrefix("process:") && !live.contains(key) {
+            if sessions[key]?.agent == .agy {
+                let observedAt = max(agySessionObservedUptime[key] ?? 0, agyEvents[key]?.observedUptime ?? 0)
+                if observedAt > cutoff { continue }
+            }
+            let stillLiveRawAgy = sessions[key]?.agent == .agy && liveAgyRecordKeys.contains(key)
             let newlyEnded = sessions[key]?.phase != .ended
             if newlyEnded {
                 prepareExitRecovery(key)
@@ -4427,10 +7403,70 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[key]?.setPhase(.ended, detail: "프로세스가 종료되었습니다."); sessions[key]?.channel = .none; sessions[key]?.automatic = false
             if sessions[key]?.queuedQuestions?.isEmpty == false { invalidateDuplicateQuestionIDs() }
             sessions[key]?.queuedQuestions = []; sessions[key]?.codexQuestionsError = nil
-            agyEvents.removeValue(forKey: key)
+            if stillLiveRawAgy {
+                // Process is still alive in raw records (e.g. excluded from managed list due to nesting/filtering);
+                // keep its hook/guard ownership alive, sync its conversation ID so the ended UI row never holds
+                // a stale `providerID`, and NEVER mark it ended in `endedAgySessionKeys`.
+                sessions[key]?.providerID = agyDiscoveredConversations[key]
+                revokeAgyLease(key)
+            } else {
+                if sessions[key]?.agent == .agy && (newlyEnded || agyKnownProcessRecords[key] != nil || agyEvents[key] != nil) {
+                    endedAgySessionKeys.insert(key)
+                    endedAgySessionUptimes[key] = max(endedAgySessionUptimes[key] ?? 0, cutoff)
+                    agySessionObservedUptime.removeValue(forKey: key)
+                    agyConversationObservedUptime.removeValue(forKey: key)
+                    agyKnownProcessRecords.removeValue(forKey: key)
+                    agyDiscoveredConversations.removeValue(forKey: key)
+                    pruneAgyCleanSessions(forSessionID: key)
+                }
+                agyEvents.removeValue(forKey: key)
+                agyScreenReservations.removeValue(forKey: key)
+                revokeAgyLease(key)
+            }
             claudeWorkIDs.removeValue(forKey: key)
             clearScreen(key, keepRemote: false); capacityStates.removeValue(forKey: key)
             if newlyEnded, sessions[key]?.interruption != nil { persistInterruption(key); saveExitRecoveries() }
+        }
+        // Clean up nested/hook-only agy processes that exited BEFORE this process snapshot was captured.
+        // Any agy process observed alive (by a newer discovery or hook) AFTER `cutoff` must stay live.
+        for (key, entry) in Array(agyKnownProcessRecords) where !live.contains(key) && !liveAgyRecordKeys.contains(key) {
+            let observedAt = max(entry.observedUptime, max(agySessionObservedUptime[key] ?? 0, agyEvents[key]?.observedUptime ?? 0))
+            guard observedAt <= cutoff else { continue }
+            agyKnownProcessRecords.removeValue(forKey: key)
+            agyDiscoveredConversations.removeValue(forKey: key)
+            agySessionObservedUptime.removeValue(forKey: key)
+            agyConversationObservedUptime.removeValue(forKey: key)
+            pruneAgyCleanSessions(forSessionID: key)
+            // Always record exit uptime even for raw-only agy records without hooks/sessions so older
+            // snapshots cannot resurrect them later.
+            endedAgySessionUptimes[key] = max(endedAgySessionUptimes[key] ?? 0, cutoff)
+            if agyEvents.removeValue(forKey: key) != nil || sessions[key]?.agent == .agy {
+                agyScreenReservations.removeValue(forKey: key)
+                revokeAgyLease(key)
+                endedAgySessionKeys.insert(key)
+            }
+        }
+        for (key, state) in Array(agyEvents) where !live.contains(key) && !liveAgyRecordKeys.contains(key) {
+            let observedAt = max(agySessionObservedUptime[key] ?? 0, state.observedUptime)
+            guard observedAt <= cutoff else { continue }
+            agyEvents.removeValue(forKey: key)
+            agySessionObservedUptime.removeValue(forKey: key)
+            agyConversationObservedUptime.removeValue(forKey: key)
+            agyKnownProcessRecords.removeValue(forKey: key)
+            agyDiscoveredConversations.removeValue(forKey: key)
+            agyScreenReservations.removeValue(forKey: key)
+            pruneAgyCleanSessions(forSessionID: key)
+            revokeAgyLease(key)
+            endedAgySessionKeys.insert(key)
+            endedAgySessionUptimes[key] = max(endedAgySessionUptimes[key] ?? 0, cutoff)
+        }
+        pruneEndedAgySessions(now: max(ProcessInfo.processInfo.systemUptime, cutoff))
+        pruneAgyConversationMetadata()
+        agyDiscoveryObserved = true
+        let nowReadyForStaleReconcile = !hasUnidentifiedActiveAgySession
+        if !wasReadyForStaleReconcile && nowReadyForStaleReconcile,
+           !isAgyGloballyHeld, agyUnconfirmedReceipts.count >= 200 {
+            scheduleAgyReceiptReconciliation(conversations: allUnconfirmedAgyConversations())
         }
         let registrations = claudeRegistrations ?? claudeRegistryReader(records)
         reconcileClaudeParents(registrations: registrations)
@@ -4661,6 +7697,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for member in groupIDs(target) {
                 automationRuntime.cancelScreenApprovals(member)
                 clearFencedCodexVerification(member)
+                revokeAgyLease(member)
                 cancelCodexProgressCheck(member);codexProgressTrackers.removeValue(forKey:member)
                 if sessions[member]?.codexProgressRecovery?.phase != .review {sessions[member]?.codexProgressRecovery=nil}
                 cancelTerminalChoice(member)
@@ -4693,6 +7730,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for id in sessions.keys {
                 automationRuntime.cancelScreenApprovals(id)
                 clearFencedCodexVerification(id)
+                revokeAgyLease(id)
             }
             invalidateHostIPC()
             cohortExecutionTasks.values.forEach{$0.cancel()}
@@ -4763,6 +7801,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 screenConnections[host]?.permissionBlocked = denied
                 screenConnections[host]?.retryAfter = Date().addingTimeInterval(5)
+                if denied {
+                    for id in Array(sessions.keys) where sessions[id]?.agent == .agy && sessions[id]?.terminal == host.kind && sessions[id]?.phase != .ended {
+                        automationNeedsFreshScreen.insert(id)
+                        automationRuntime.cancelScreenApprovals(id)
+                        revokeAgyLease(id)
+                        if sessions[id]?.channel == .hook {
+                            clearScreen(id, keepRemote: false)
+                            if let hookEvent = agyEvents[id], var current = sessions[id], current.phase == .approval {
+                                applyAgyState(hookEvent, to: &current, forcePhase: true)
+                                sessions[id] = current
+                            }
+                        } else {
+                            sessions[id]?.channel = .none
+                            sessions[id]?.setPhase(.unknown, detail: "\(host.title) 연결이 끊겨 현재 상태를 확인할 수 없습니다.")
+                            clearScreen(id, keepRemote: false)
+                        }
+                    }
+                }
                 requestScreenRefresh(host)
                 updateHealth(host) {
                     $0.requested = true; $0.connected = confirmed; $0.connecting = false
@@ -4779,7 +7835,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         requestScreenRefresh(host)
     }
     public func disconnectScreenHost(_ host: ScreenHost) {
-        for id in sessions.keys where sessions[id]?.channel == host.channel { automationRuntime.cancelScreenApprovals(id) }
+        for id in sessions.keys where sessions[id]?.channel == host.channel || (sessions[id]?.agent == .agy && sessions[id]?.terminal == host.kind) {
+            automationRuntime.cancelScreenApprovals(id)
+            if sessions[id]?.agent == .agy { revokeAgyLease(id) }
+        }
         if screenAdapters[host]?.usesHostIPC == true { AutomationIPC.shared.invalidate(host.title) }
         screenConnections[host]?.connectID = nil
         screenConnections[host]?.enabled = false; revision &+= 1
@@ -4803,6 +7862,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for id in Array(sessions.keys) where sessions[id]?.channel == host.channel {
             sessions[id]?.channel = .none; sessions[id]?.setPhase(.unknown, detail: "\(host.title) 연결이 해제되어 현재 상태를 확인할 수 없습니다."); clearScreen(id, keepRemote: false)
             capacityStates.removeValue(forKey: id)
+        }
+        for id in Array(sessions.keys) where sessions[id]?.agent == .agy && sessions[id]?.channel == .hook && sessions[id]?.terminal == host.kind {
+            clearScreen(id, keepRemote: false)
+            sessions[id]?.pendingSummary = nil
+            sessions[id]?.pendingRequestID = nil
+            sessions[id]?.pendingInTerminal = false
+            sessions[id]?.systemCommandRisk = nil
+            if let hookEvent = agyEvents[id], var current = sessions[id], current.phase == .approval {
+                applyAgyState(hookEvent, to: &current, forcePhase: true)
+                sessions[id] = current
+            }
         }
         publish()
     }
@@ -4848,10 +7918,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func markMonitorReadDelayed(_ id: String, host: ScreenHost, now: TimeInterval) {
-        guard sessions[id]?.channel == host.channel else { return }
+        let isHookAgy = sessions[id]?.agent == .agy && sessions[id]?.channel == .hook && sessions[id]?.terminal == host.kind
+        guard sessions[id]?.channel == host.channel || isHookAgy else { return }
         let observed = screenObservedAt[id]
         let ipcDelay = screenAdapters[host]?.usesHostIPC == true
         if ipcDelay { screenConnections[host]?.lastIPCReadDelay = Date() }
+        if isHookAgy {
+            automationNeedsFreshScreen.insert(id)
+            automationRuntime.cancelScreenApprovals(id)
+            revokeAgyLease(id)
+            clearScreen(id, keepRemote: true, preserveSummary: true)
+            if ipcDelay { screenObservedAt[id] = observed }
+            return
+        }
         let firstMiss = automationNeedsFreshScreen.insert(id).inserted && screenReadSucceeded.contains(id)
         let recent = screenReadSucceeded.contains(id) && lastConfirmedScreenRead[id].map { now - $0 < 20 } == true
         if !firstMiss && !recent {
@@ -5063,6 +8142,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
                                 sessions[target.id]?.pendingInTerminal == true || sessions[target.id]?.pendingRequestID != nil ||
                                 sessions[target.id]?.systemCommandRisk != nil
                             if needsClear { clearScreen(target.id, keepRemote: true) }
+                        } else if sessions[target.id]?.agent == .agy {
+                            revokeAgyLease(target.id)
+                            if screens[target.id] != nil || sessions[target.id]?.phase == .approval ||
+                                sessions[target.id]?.pendingSummary != nil || sessions[target.id]?.pendingRequestID != nil ||
+                                sessions[target.id]?.pendingInTerminal == true || sessions[target.id]?.systemCommandRisk != nil {
+                                clearScreen(target.id, keepRemote: true)
+                                if let hookEvent = agyEvents[target.id], var current = sessions[target.id], current.phase == .approval {
+                                    applyAgyState(hookEvent, to: &current, forcePhase: true)
+                                    sessions[target.id] = current
+                                }
+                                sessionProjectionChanged = true
+                            }
                         }
                         continue
                     }
@@ -5093,6 +8184,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         }
                         let contentsUnchanged = unchangedObservedAt[target.id].map { $0 == remoteObservedScreens[target.id]?.observedAt } ?? false
                         receiveScreen(sessionID: target.id, raw: screen.contents, generation: approvalGeneration(target.id, host), source: host.channel, at: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
+                    } else if sessions[target.id]?.agent == .agy {
+                        let contentsUnchanged = unchangedObservedAt[target.id].map { $0 == remoteObservedScreens[target.id]?.observedAt } ?? false
+                        receiveScreen(sessionID: target.id, raw: screen.contents, generation: approvalGeneration(target.id, host), source: host.channel, at: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt, appearance: screen.appearance, cursor: screen.cursor, display: screen.display, precomputed: analyses[target.id], screenContentsUnchanged: contentsUnchanged)
                     }
                 }
                 if sessionProjectionChanged { publish() }
@@ -5108,6 +8202,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 screenConnections[host]?.admissionMisses = reason == .busy ? min(connection.admissionMisses + 1, 2) : 0
                 screenConnections[host]?.retryAfter = Date().addingTimeInterval(AutomationIPC.shared.readRetryDelay(host.title))
+                for target in targets where sessions[target.id]?.agent == .agy && sessions[target.id]?.channel == .hook && sessions[target.id]?.terminal == host.kind && sessions[target.id]?.phase != .ended {
+                    automationNeedsFreshScreen.insert(target.id)
+                    automationRuntime.cancelScreenApprovals(target.id)
+                    revokeAgyLease(target.id)
+                    clearScreen(target.id, keepRemote: true, preserveSummary: true)
+                }
                 return nil
             }
             if TerminalAppleEvents.isTransientReadFailure(error) {
@@ -5158,6 +8258,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 sessions[id]?.channel = .none
                 if !contention { sessions[id]?.setPhase(.unknown,detail:"\(title) 연결이 끊겨 현재 상태를 확인할 수 없습니다.") }
                 clearScreen(id,keepRemote:!blocked && !contention,preserveSummary:contention)
+            }
+            let agyCleanupIDs = (selectedOnly && !blocked) ? targets.map(\.id) : Array(sessions.keys)
+            for id in agyCleanupIDs where sessions[id]?.agent == .agy && sessions[id]?.terminal == host.kind && sessions[id]?.phase != .ended {
+                let contention = error is AutomationIPC.Failure
+                automationNeedsFreshScreen.insert(id)
+                automationRuntime.cancelScreenApprovals(id)
+                revokeAgyLease(id)
+                if sessions[id]?.channel == .hook {
+                    clearScreen(id, keepRemote: !blocked && !contention, preserveSummary: contention)
+                    if !contention, let hookEvent = agyEvents[id], var current = sessions[id], current.phase == .approval {
+                        applyAgyState(hookEvent, to: &current, forcePhase: true)
+                        sessions[id] = current
+                    }
+                } else if blocked {
+                    sessions[id]?.channel = .none
+                    sessions[id]?.setPhase(.unknown, detail: "\(title) 연결이 끊겨 현재 상태를 확인할 수 없습니다.")
+                    clearScreen(id, keepRemote: false)
+                }
             }
             publish()
             unchangedScreenReads[host] = 0
@@ -5275,17 +8393,255 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     package func agyPermission(_ event: AgyHookRequest, from agent: ProcessRecord) -> JSONObject {
+        var ignored = false
+        return agyPermission(event, from: agent, didGuard: &ignored)
+    }
+
+    private func agyPermission(_ event: AgyHookRequest, from agent: ProcessRecord, didGuard: inout Bool) -> JSONObject {
         let session = sessions[agent.key]
-        return GuardPaths.$current.withValue(sessionGuardPaths(session?.cwd ?? "")) {
-            event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped,
-                                    cwd: session?.cwd) { risk in
+        let resolvedCWD = (session?.cwd.isEmpty == false ? session?.cwd : nil) ?? agyProcessCWD(agent.pid) ?? ""
+        return GuardPaths.$current.withValue(sessionGuardPaths(resolvedCWD)) {
+            event.permission(automatic: session?.automatic == true && !snapshot.paused && !remoteInputStopped && !isAgyGloballyHeld,
+                                    cwd: resolvedCWD.isEmpty ? nil : resolvedCWD) { risk in
+                didGuard = true
                 guard let id = event.toolCall?.id, !id.isEmpty else { return }
                 let original = session ?? AgentSession(id: agent.key, agent: .agy, pid: agent.pid,
-                    started: agent.started, tty: "/dev/" + agent.tty, cwd: "", terminal: .unknown)
+                    started: agent.started, tty: "/dev/" + agent.tty, cwd: resolvedCWD, terminal: .unknown)
                 recordToolGuard(risk, identity: "agy:" + event.conversationId.lowercased() + ":" + id,
                                 session: original, source: "agy 훅")
             }
         }
+    }
+
+    package func handleAgyHook(_ event: AgyHookRequest, from agent: ProcessRecord) -> JSONObject {
+        if server != nil && agyOwnerRunToken == nil && agyOwnerLockBroken {
+            // Running engine failed to pre-arm (or lost) `.agy-owner.lock`: deny every PreToolUse
+            // so zero agy command dialogs can open while unarmed, and ignore non-PreToolUse with ZERO
+            // state mutation or disk writes.
+            guard event.hookEventName == .preToolUse else { return [:] }
+            if !agyDurableInvalidationConfirmed {
+                failClosedWithDurableAgyInvalidation(
+                    snapshot.health.agyHoldReason ?? "agy 실행 상태 표식을 확보하지 못해 agy 훅을 차단했습니다.",
+                    payload: "unarmed_agy_hook\n"
+                )
+            }
+            return [
+                "decision": "deny",
+                "reason": "AutoApprove가 agy 실행 상태 표식을 확보하지 못해 안전을 위해 이 도구 호출을 차단했습니다."
+            ]
+        }
+        if let activeToken = agyOwnerRunToken,
+           !agyOwnerLock.isLiveActiveSlot(in: paths.directory, token: activeToken) {
+            // Detect `.agy-owner.lock` unlink/replacement immediately on hook entry (even for hooks
+            // that do not trigger a DB write), revoke our live token, release the dead fd, and durably
+            // record failure at the live directory path.
+            agyOwnerRunToken = nil
+            agyOwnerLockBroken = true
+            agyLastOwnActiveToken = nil
+            agyOwnerLock.release()
+            failClosedWithDurableAgyInvalidation(
+                "agy 소유 상태 파일 경로가 변경·삭제되어 안전을 위해 agy 훅을 차단했습니다.",
+                payload: "owner_path_lost_hook\n"
+            )
+            if event.hookEventName == .preToolUse {
+                return [
+                    "decision": "deny",
+                    "reason": "AutoApprove가 agy 실행 상태 표식을 확보하지 못해 안전을 위해 이 도구 호출을 차단했습니다."
+                ]
+            }
+            return [:]
+        }
+        var result: JSONObject = [:]
+        endedAgySessionKeys.remove(agent.key)
+        endedAgySessionUptimes.removeValue(forKey: agent.key)
+        let conversation = event.conversationId.lowercased()
+        let previous = agyEvents[agent.key]
+        pruneAgyCleanSessions(forSessionID: agent.key, preservingConversationID: conversation)
+        let model = event.modelName ?? (previous?.conversationId == conversation ? previous?.modelName : nil)
+        let recorded = event.modelName == nil ? (previous?.conversationId == conversation ? previous?.modelRecordedAt : nil) : Date()
+        revokeAgyLease(agent.key)
+        revokeAgyLeases(forConversation: conversation)
+        var hookGuarded = false
+        if event.hookEventName == .preToolUse {
+            result = agyPermission(event, from: agent, didGuard: &hookGuarded)
+        }
+        let previousGuard = agyHookGuards[conversation] ?? AgyHookGuardState()
+        var guardState = previousGuard
+        let turnCompletedIdle: Bool
+        let hadUnidentifiedBeforeHook = hasUnidentifiedActiveAgySession
+        if agyReceiptStoreCorrupted {
+            // Once permanently fail-closed (including init-op cap overflow), do not grow in-memory guard
+            // maps or rebuild active-conversation sets on subsequent hooks. Ensure at least one durable
+            // restart-visible invalidation is confirmed if a risky PreToolUse arrives so restart can
+            // never accept an older clean snapshot.
+            if event.hookEventName == .preToolUse, hookGuarded, !agyDurableInvalidationConfirmed {
+                failClosedWithDurableAgyInvalidation(
+                    snapshot.health.agyHoldReason ?? "보류 상태에서 위험 훅이 수신되어 agy 자동 승인을 수동 보류했습니다.",
+                    payload: "corrupted_risky_hook\n"
+                )
+            }
+            turnCompletedIdle = false
+        } else {
+            switch event.hookEventName {
+            case .stop where event.isIdle:
+                // Only clear guards owned by THIS PID so a sibling PID sharing the same conversation
+                // can never clear another PID's unresolved risky guard or legacy unknown-owner guard.
+                guardState.clearGuardsOwned(by: agent.key)
+                if agyInitReadWasContended {
+                    recordAgyPendingInitGuardOp(.clearOwnerIdle(conversation: conversation, owner: agent.key))
+                }
+                turnCompletedIdle = true
+            case .preToolUse:
+                if hookGuarded {
+                    // Any fresh online risky hook permanently revokes prior-run restored-guard auto-recovery
+                    // for this conversation, even when the callID/until-idle set value is identical OR init
+                    // recovery reloads DB rows after lock contention.
+                    agyOnlineRiskyConversations.insert(conversation)
+                    agyRestoredGuardSnapshots.removeValue(forKey: conversation)
+                    agyGuardRevisions[conversation, default: 0] &+= 1
+                    if agyInitReadWasContended {
+                        // Leave a crash/stop-safe init-pending sentinel (separate from permanent failure marker)
+                        // under `.agy-owner.lock` so stopping or crashing before init contention clears ALWAYS
+                        // fails closed on restart; if file creation fails, immediately trigger multi-channel
+                        // durable invalidation (pre-allocated ownerFD dirty + unlink clean seal + failure marker + SQLite dirty).
+                        let token = agyInitPendingSentinelToken ?? UUID().uuidString
+                        do {
+                            let created = try agyOwnerLock.withOwnership(in: paths.directory) {
+                                Self.ensureAgyInitPendingSentinel(in: paths.directory, token: token)
+                            }
+                            if created {
+                                agyInitPendingSentinelToken = token
+                            } else {
+                                failClosedWithDurableAgyInvalidation(
+                                    "초기화 경합 중 위험 보류 표식을 저장하지 못했습니다.",
+                                    payload: "init_sentinel_failed\n"
+                                )
+                            }
+                        } catch AgyOwnerLockError.busy {
+                            markAgyExternalConflict("다른 AutoApprove 인스턴스가 agy 영속 저장소를 사용 중입니다.")
+                        } catch {
+                            failClosedWithDurableAgyInvalidation(
+                                "초기화 경합 중 위험 보류 표식을 저장하지 못했습니다.",
+                                payload: "init_sentinel_failed\n"
+                            )
+                        }
+                    }
+                    if !agyReceiptStoreCorrupted {
+                        if let callID = event.toolCall?.id, !callID.isEmpty {
+                            guardState.addCallGuard(callID, owner: agent.key)
+                            if agyInitReadWasContended {
+                                recordAgyPendingInitGuardOp(.addCall(conversation: conversation, callID: callID, owner: agent.key))
+                            }
+                        } else {
+                            guardState.addUntilIdleGuard(owner: agent.key)
+                            if agyInitReadWasContended {
+                                recordAgyPendingInitGuardOp(.addUntilIdle(conversation: conversation, owner: agent.key))
+                            }
+                        }
+                    }
+                }
+                turnCompletedIdle = false
+            case .postToolUse:
+                if let callID = event.toolCall?.id, !callID.isEmpty {
+                    let endedSnapshot = endedAgySessionKeys
+                    guardState.clearCallGuard(callID, owner: agent.key, endedOwners: endedSnapshot)
+                    if agyInitReadWasContended {
+                        recordAgyPendingInitGuardOp(.clearCall(conversation: conversation, callID: callID, owner: agent.key, endedOwnersSnapshot: endedSnapshot))
+                    }
+                }
+                turnCompletedIdle = false
+            case .sessionStart, .preInvocation, .stop:
+                // Never clear unresolved hook guards on SessionStart: reconnect/resume does not prove tool completion.
+                turnCompletedIdle = false
+            }
+        }
+        var guardPersisted = !isAgyGloballyHeld && agyHookGuardsInitialized
+        if !agyReceiptStoreCorrupted && guardState != previousGuard {
+            if guardState.isActive {
+                agyHookGuards[conversation] = guardState
+            } else {
+                agyHookGuards.removeValue(forKey: conversation)
+                agyRestoredGuardSnapshots.removeValue(forKey: conversation)
+                pruneAgyConversationMetadata(for: conversation)
+            }
+            revokeAgyLeases(forConversation: conversation)
+            guardPersisted = saveAgyPersistentState()
+        } else if agyPersistenceDirty && !agyReceiptStoreCorrupted {
+            scheduleAgyPersistenceRetry()
+        }
+        if event.hookEventName == .preToolUse, hookGuarded, !guardPersisted {
+            if (result["decision"] as? String) != "deny" {
+                result = [
+                    "decision": "deny",
+                    "reason": "AutoApprove가 위험 명령 보류 상태를 저장하지 못해 안전을 위해 이 도구 호출을 차단했습니다. 저장소 상태를 확인해주세요."
+                ]
+            }
+        }
+        let state = AgyState(conversationId: conversation, isIdle: event.isIdle, modelName: model, modelRecordedAt: recorded)
+        agyEvents[agent.key] = state
+        agySessionObservedUptime[agent.key] = max(agySessionObservedUptime[agent.key] ?? 0, state.observedUptime)
+        agyConversationObservedUptime[agent.key] = max(agyConversationObservedUptime[agent.key] ?? 0, state.observedUptime)
+        agyKnownProcessRecords[agent.key] = (agent, max(agyKnownProcessRecords[agent.key]?.observedUptime ?? 0, state.observedUptime))
+        agyDiscoveredConversations[agent.key] = conversation
+        if hadUnidentifiedBeforeHook, !hasUnidentifiedActiveAgySession,
+           agyDiscoveryObserved, !isAgyGloballyHeld, agyUnconfirmedReceipts.count >= 200 {
+            scheduleAgyReceiptReconciliation(conversations: allUnconfirmedAgyConversations())
+        }
+        if event.hookEventName == .preToolUse || guardState.isActive {
+            cancelAgyIdleChecks(forConversation: conversation)
+        }
+        if !agyReceiptStoreCorrupted && turnCompletedIdle {
+            // Only the PID that actually finished its turn becomes clean — never clear a sibling PID's
+            // pre-startup hold or unresolved guards just because it shares the same conversation UUID.
+            if !guardState.isActive {
+                agyObservedCleanSessions.insert(Self.agyCleanSessionKey(agent.key, conversation: conversation))
+                // Require at least one full process discovery (`agyDiscoveryObserved`) before graduating
+                // an entire conversation's unconfirmed receipts so unseen sibling PIDs cannot be missed.
+                if agyDiscoveryObserved && !hasOtherActiveAgySession(conversation: conversation, excluding: agent.key) {
+                    graduateAgyReceipts(conversation: conversation, upToStepInclusive: nil)
+                } else if hasUnconfirmedAgyReceipts(for: conversation) {
+                    scheduleAgyReceiptReconciliation(conversations: [conversation])
+                }
+            }
+        } else if !agyReceiptStoreCorrupted, event.hookEventName == .sessionStart, !guardState.isActive {
+            scheduleAgySessionStartCleanCheck(
+                sessionID: agent.key,
+                conversation: conversation,
+                pid: agent.pid,
+                started: agent.started,
+                expectedRevision: state.revision
+            )
+        }
+        if guardState.isActive {
+            screens[agent.key]?.isCurrent = false
+            screens[agent.key]?.scheduledID = nil
+            for (sid, sess) in sessions where sess.agent == .agy &&
+                (sess.providerID?.lowercased() == conversation || agyEvents[sid]?.conversationId.lowercased() == conversation) {
+                screens[sid]?.isCurrent = false
+                screens[sid]?.scheduledID = nil
+            }
+        } else if turnCompletedIdle {
+            screens[agent.key]?.isCurrent = false
+            screens[agent.key]?.scheduledID = nil
+        }
+        if var session = sessions[agent.key], session.phase != .ended {
+            applyAgyState(state, to: &session, forcePhase: turnCompletedIdle)
+            sessions[agent.key] = session
+            if event.hookEventName == .stop, state.isIdle {
+                wakeGroupMailbox(agent.key)
+                if event.terminationReason == "NO_TOOL_CALL", let path = event.transcriptPath,
+                   let groups = try? SessionGroupStore(directory: paths.directory).load(),
+                   groups.contains(where: { group in group.members.contains { $0.agent == .agy && $0.conversationID.lowercased() == state.conversationId } }),
+                   let turn = AgyTranscript.finalTurn(path: path, conversation: state.conversationId) {
+                    let id = state.conversationId + ":" + String(turn.step)
+                    receiveGroupTurn(conversation: state.conversationId, turn: id, prompt: turn.prompt, response: turn.answer)
+                    noteGroupCompletion(agent.key, WorkCompletion(id: id, date: turn.date, summary: turn.answer),
+                                        conversation: state.conversationId, prompt: turn.prompt, turn: id)
+                }
+            }
+            publish()
+        }
+        return result
     }
 
     private func retireScreenGuard(_ sessionID: String) {
@@ -5373,36 +8729,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if let enabled = params["enabled"] as? Bool { try setNetworkIsolation(enabled) }
                 result = ["enabled": networkIsolated]
             case "agyHook":
+                if agyOwnerRunToken == nil && agyOwnerLockBroken {
+                    let rawEventName = params["hookEventName"] as? String
+                    if rawEventName == AgyHookRequest.Event.preToolUse.rawValue {
+                        if !agyDurableInvalidationConfirmed {
+                            failClosedWithDurableAgyInvalidation(
+                                snapshot.health.agyHoldReason ?? "agy 실행 상태 표식을 확보하지 못해 agy 훅을 차단했습니다.",
+                                payload: "unarmed_agy_hook\n"
+                            )
+                        }
+                        throw AppError.message("agy 실행 소유권을 확보하지 못해 안전을 위해 agy 훅을 차단했습니다.")
+                    }
+                    if let rawEventName, let parsed = AgyHookRequest.Event(rawValue: rawEventName), parsed != .preToolUse {
+                        // Non-PreToolUse hooks on an unarmed engine return `{}` with ZERO state or disk mutation.
+                        result = [:]
+                        break
+                    }
+                    throw AppError.message("agy 실행 소유권을 확보하지 못해 안전을 위해 agy 훅을 차단했습니다.")
+                }
                 guard let pid = peer.processID, let agent = try ProcessDiscovery.enclosingAgent(of: pid),
                       agent.agent == .agy, agent.tty != "??" else { throw AppError.message("agy 터미널을 확인할 수 없습니다.") }
                 let event = try JSONDecoder().decode(AgyHookRequest.self, from: JSONSerialization.data(withJSONObject: params))
                 guard UUID(uuidString: event.conversationId) != nil else { throw AppError.message("agy 대화 ID를 확인할 수 없습니다.") }
-                let conversation = event.conversationId.lowercased()
-                let previous = agyEvents[agent.key]
-                let model = event.modelName ?? (previous?.conversationId == conversation ? previous?.modelName : nil)
-                let recorded = event.modelName == nil ? (previous?.conversationId == conversation ? previous?.modelRecordedAt : nil) : Date()
-                let state = AgyState(conversationId: conversation, isIdle: event.isIdle, modelName: model, modelRecordedAt: recorded)
-                agyEvents[agent.key] = state
-                if var session = sessions[agent.key], session.phase != .ended {
-                    applyAgyState(state, to: &session)
-                    sessions[agent.key] = session
-                    if event.hookEventName == .stop, state.isIdle {
-                        wakeGroupMailbox(agent.key)
-                        if event.terminationReason == "NO_TOOL_CALL", let path = event.transcriptPath,
-                           let groups = try? SessionGroupStore(directory: paths.directory).load(),
-                           groups.contains(where: { group in group.members.contains { $0.agent == .agy && $0.conversationID.lowercased() == state.conversationId } }),
-                           let turn = AgyTranscript.finalTurn(path: path, conversation: state.conversationId) {
-                            let id = state.conversationId + ":" + String(turn.step)
-                            receiveGroupTurn(conversation: state.conversationId, turn: id, prompt: turn.prompt, response: turn.answer)
-                            noteGroupCompletion(agent.key, WorkCompletion(id: id, date: turn.date, summary: turn.answer),
-                                                conversation: state.conversationId, prompt: turn.prompt, turn: id)
-                        }
-                    }
-                    publish()
-                }
-                if event.hookEventName == .preToolUse {
-                    result = agyPermission(event, from: agent)
-                }
+                result = handleAgyHook(event, from: agent)
             case "desktopGuard":
                 if let enabled = params["enabled"] as? Bool { try setBackgroundComputerUseGuard(enabled) }
                 result = ["enabled": backgroundComputerUseGuard]
@@ -5424,6 +8773,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if bridges[peer.id].map({ NSArray(array: $0).isEqual(to: terminals) }) != true {
                     bridges[peer.id] = terminals
                     matchBridge(peer.id, terminals: terminals)
+                    for session in sessions.values where session.agent == .agy && session.bridgeID == peer.id {
+                        if !agyVSCodeTerminalSupportsPermit(for: session) {
+                            automationRuntime.cancelScreenApprovals(session.id)
+                            revokeAgyLease(session.id)
+                        } else if screens[session.id]?.reviewDetail == Self.agyOutdatedVSCodeDetail {
+                            screens[session.id]?.reviewDetail = nil
+                        }
+                    }
                     let status = "연결됨 · \(bridges.count)개 창"
                     if snapshot.health.vscode != status { snapshot.health.vscode = status }
                     publish()
@@ -5454,9 +8811,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if let id = params["actionID"] as? String, let action = pendingActions[id], action.peerID == peer.id,
                    let receipt = params["success"] as? NSNumber, CFGetTypeID(receipt) == CFBooleanGetTypeID() {
                     pendingActions.removeValue(forKey: id)
+                    releaseAgyVSCodePermit(actionID: id)
                     let succeeded = receipt.boolValue
                     if !succeeded { retryUnsentApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, delivery: .screenChanged) }
-                    if succeeded { watchDeliveredApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, requestIdentity: action.requestIdentity) }
+                    if succeeded {
+                        finalizeAgyReservation(sessionID: action.sessionID, dispatchID: action.dispatchID, delivered: true)
+                        watchDeliveredApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, requestIdentity: action.requestIdentity)
+                    }
                     var event = action.event
                     event.outcome = succeeded ? "승인 입력 전달" : "입력 미전달 · 새 화면 확인"
                     log(event)
@@ -5544,7 +8905,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
             bridgeWindowCaptures.removeValue(forKey: id)?.capture.invalidate()
         }
         for id in Array(pendingActions.keys) where pendingActions[id]?.peerID == peerID {
-            if var event = pendingActions.removeValue(forKey: id)?.event {
+            releaseAgyVSCodePermit(actionID: id)
+            if let action = pendingActions.removeValue(forKey: id) {
+                finalizeAgyReservation(sessionID: action.sessionID, dispatchID: action.dispatchID, delivered: false)
+                var event = action.event
                 event.outcome = "연결 끊김 · 입력 확인 필요"; log(event)
             }
         }
@@ -5552,6 +8916,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[id]?.bridgeID = nil; sessions[id]?.terminalID = nil
             if sessions[id]?.channel == .vscodeScreen { sessions[id]?.channel = .none; sessions[id]?.setPhase(.unknown, detail: "VS Code 연결이 끊겨 현재 상태를 확인할 수 없습니다.") }
             clearScreen(id, keepRemote: false)
+            if sessions[id]?.agent == .agy, sessions[id]?.channel == .hook,
+               let hookEvent = agyEvents[id], var current = sessions[id], current.phase == .approval {
+                applyAgyState(hookEvent, to: &current, forcePhase: true)
+                sessions[id] = current
+            }
         }
         snapshot.health.vscode = bridges.isEmpty ? "확장 연결 대기" : "연결됨 · \(bridges.count)개 창"
         publish()
@@ -5561,6 +8930,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
         groupReadScreens.removeValue(forKey: id)
         clearFencedCodexVerification(id)
+        revokeAgyLease(id)
         cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
             manuallyChangedTerminalChoices.removeValue(forKey: id); answeredTerminalChoices.removeValue(forKey: id)
@@ -5674,14 +9044,178 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         remoteObservedScreens[sessionID] = RemoteObservedScreen(raw: raw, generation: generation, observedAt: now, appearance: appearance?.validated(for: raw), cursor: cursor?.validated(for: raw), display: display?.validated())
         if session.agent == .agy {
-            if agyEvents[sessionID] == nil {
-                let idle = AgyComposerReadiness.isEmpty(raw)
-                let next: SessionPhase = idle ? .idle : .unknown
-                if session.phase != next {
-                    presentPhase(sessionID, ActivityObservation(phase: next, detail: idle ? "agy 입력 대기" : "agy 작업 상태를 확인하고 있습니다."), at: now)
-                    publish()
+            screenObservedAt[sessionID] = now
+            if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
+            // Hook-guarded risks always fail closed. Safe 4-choice command dialogs are
+            // corroborated off the MainActor against the owning conversation's live transcript.
+            let screenChannel = agyScreenChannel(for: session)
+            let hookEvent = agyEvents[sessionID]
+            let screenHash = PromptDetector.fingerprint(raw)
+            if let conversation = session.providerID ?? hookEvent?.conversationId,
+               !isAgyGloballyHeld,
+               !hasActiveAgyHookGuard(conversation: conversation),
+               !session.cwd.isEmpty,
+               screenChannel.isScreen, source == nil || source == screenChannel,
+               let parsed = AgyCommandDialog.parse(raw) {
+                let expectedCWD = session.cwd
+                if let active = agyActiveLeases[sessionID],
+                   active.conversation != conversation || active.generation != generation ||
+                       active.screenHash != screenHash || active.cwd != expectedCWD {
+                    revokeAgyLease(sessionID, cancelCorroboration: false)
                 }
+                if let inflight = agyCorroborationTasks[sessionID],
+                   inflight.conversation == conversation,
+                   inflight.generation == generation,
+                   inflight.screenHash == screenHash,
+                   inflight.cwd == expectedCWD {
+                    return
+                }
+                agyCorroborationTasks.removeValue(forKey: sessionID)?.task.cancel()
+                let token = UUID()
+                let pid = session.pid, started = session.started
+                let locate = agyProcessConversation, lookup = agyPendingApproval, readCWD = agyProcessCWD
+                let task = Task { [weak self] in
+                    let verified: AgyTranscript.PendingApproval? = await Task.detached(priority: .userInitiated) {
+                        guard locate(pid, started) == conversation,
+                              readCWD(pid) == expectedCWD else { return nil }
+                        return lookup(conversation, parsed)
+                    }.value
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.agyCorroborationTasks[sessionID]?.token == token else { return }
+                    self.agyCorroborationTasks.removeValue(forKey: sessionID)
+                    guard let currentSession = self.sessions[sessionID],
+                          currentSession.phase != .ended,
+                          currentSession.pid == pid, currentSession.started == started,
+                          currentSession.cwd == expectedCWD,
+                          !self.isAgyGloballyHeld,
+                          self.agyScreenChannel(for: currentSession) == screenChannel,
+                          (currentSession.providerID ?? self.agyEvents[sessionID]?.conversationId) == conversation,
+                          !self.hasActiveAgyHookGuard(conversation: conversation),
+                          let observed = self.remoteObservedScreens[sessionID],
+                          observed.generation == generation,
+                          ScreenTextEquality.identical(observed.raw, raw) else { return }
+                    guard let pending = verified else {
+                        self.revokeAgyLease(sessionID, cancelCorroboration: false)
+                        self.clearAgyScreenApproval(sessionID, raw: raw, generation: generation, at: now)
+                        return
+                    }
+                    let requestIdentity = "agy:\(conversation):\(pending.step):\(pending.callIndex)"
+                    if let active = self.agyActiveLeases[sessionID],
+                       active.requestIdentity != requestIdentity {
+                        self.revokeAgyLease(sessionID, cancelCorroboration: false)
+                    }
+                    if pending.step > 0 {
+                        self.graduateAgyReceipts(conversation: conversation, upToStepInclusive: pending.step - 1)
+                    }
+                    if self.agyUnconfirmedReceipts.count >= 200 {
+                        self.scheduleAgyReceiptReconciliation(conversations: self.allUnconfirmedAgyConversations())
+                    }
+                    let prompt = ApprovalPrompt(
+                        summary: pending.command,
+                        answer: "",
+                        fingerprint: screenHash,
+                        dialog: parsed.fullDialog,
+                        requestIdentity: requestIdentity,
+                        verifiedServerCommand: pending.command,
+                        verifiedServerCommandCWD: expectedCWD,
+                        agyToolName: pending.toolName
+                    )
+                    if self.screens[sessionID]?.generation != generation || self.screens[sessionID]?.prompt.requestIdentity != prompt.requestIdentity {
+                        var state = ScreenState(raw: raw, prompt: prompt, generation: generation)
+                        state.attempted = self.hasAgyReservation(sessionID: sessionID, requestIdentity: prompt.requestIdentity) ||
+                            self.resetApprovalReceipts[sessionID]?.requestIdentity == prompt.requestIdentity
+                        self.screens[sessionID] = state
+                    } else {
+                        if self.screens[sessionID]?.prompt.dialog != prompt.dialog { self.screens[sessionID]?.scheduledID = nil }
+                        self.screens[sessionID]?.raw = raw
+                        self.screens[sessionID]?.prompt = prompt
+                        self.screens[sessionID]?.isCurrent = true
+                    }
+                    if let risk = self.screenApprovalRisk(prompt, agent: .agy, cwd: currentSession.cwd) {
+                        self.revokeAgyLease(sessionID, cancelCorroboration: false)
+                        self.screens[sessionID]?.scheduledID = nil
+                        self.screens[sessionID]?.reviewDetail = risk.detail
+                        let changed = currentSession.systemCommandRisk != risk ||
+                            currentSession.pendingInTerminal != true ||
+                            currentSession.pendingSummary != prompt.summary ||
+                            currentSession.pendingRequestID != prompt.requestIdentity ||
+                            currentSession.phase != .approval ||
+                            currentSession.activityDetail != risk.detail
+                        self.sessions[sessionID]?.systemCommandRisk = risk
+                        self.sessions[sessionID]?.pendingInTerminal = true
+                        self.sessions[sessionID]?.pendingSummary = prompt.summary
+                        self.sessions[sessionID]?.pendingRequestID = prompt.requestIdentity
+                        self.sessions[sessionID]?.setPhase(.approval, detail: risk.detail, at: now)
+                        let hostTitle = ScreenHost(channel: screenChannel)?.title ?? "VS Code"
+                        self.recordGuardDecision(risk, session: currentSession, identity: prompt.requestIdentity, summary: prompt.summary, source: "\(hostTitle) 화면")
+                        if changed { self.publish() }
+                        return
+                    }
+                    if !self.isAgySessionClean(sessionID, conversation: conversation) {
+                        let detail = Self.agyPreStartupReviewDetail
+                        self.revokeAgyLease(sessionID, cancelCorroboration: false)
+                        self.screens[sessionID]?.scheduledID = nil
+                        self.screens[sessionID]?.reviewDetail = detail
+                        let changed = currentSession.systemCommandRisk != nil ||
+                            currentSession.pendingInTerminal != true ||
+                            currentSession.pendingSummary != prompt.summary ||
+                            currentSession.pendingRequestID != prompt.requestIdentity ||
+                            currentSession.phase != .approval ||
+                            currentSession.activityDetail != detail
+                        self.sessions[sessionID]?.systemCommandRisk = nil
+                        self.sessions[sessionID]?.pendingInTerminal = true
+                        self.sessions[sessionID]?.pendingSummary = prompt.summary
+                        self.sessions[sessionID]?.pendingRequestID = prompt.requestIdentity
+                        self.sessions[sessionID]?.setPhase(.approval, detail: detail, at: now)
+                        if changed { self.publish() }
+                        return
+                    }
+                    if !self.agyHostSupportsAtomicPermit(screenChannel, for: currentSession) {
+                        let detail: String
+                        if screenChannel == .vscodeScreen {
+                            detail = Self.agyOutdatedVSCodeDetail
+                        } else {
+                            let hostTitle = ScreenHost(channel: screenChannel)?.title ?? "외부"
+                            detail = "\(hostTitle) 터미널의 agy 승인은 전송 직전 화면·허가 취소를 원자 검증할 수 없어 터미널에서 직접 확인해주세요."
+                        }
+                        self.revokeAgyLease(sessionID, cancelCorroboration: false)
+                        self.screens[sessionID]?.scheduledID = nil
+                        self.screens[sessionID]?.reviewDetail = detail
+                        let changed = currentSession.systemCommandRisk != nil ||
+                            currentSession.pendingInTerminal != true ||
+                            currentSession.pendingSummary != prompt.summary ||
+                            currentSession.pendingRequestID != prompt.requestIdentity ||
+                            currentSession.phase != .approval ||
+                            currentSession.activityDetail != detail
+                        self.sessions[sessionID]?.systemCommandRisk = nil
+                        self.sessions[sessionID]?.pendingInTerminal = true
+                        self.sessions[sessionID]?.pendingSummary = prompt.summary
+                        self.sessions[sessionID]?.pendingRequestID = prompt.requestIdentity
+                        self.sessions[sessionID]?.setPhase(.approval, detail: detail, at: now)
+                        if changed { self.publish() }
+                        return
+                    }
+                    self.sessions[sessionID]?.systemCommandRisk = nil
+                    let reviewDetail = self.screens[sessionID]?.reviewDetail
+                    let detail = reviewDetail ?? "agy가 명령의 1회 실행 승인을 기다리고 있습니다."
+                    let needsTerminalReview = reviewDetail != nil
+                    if currentSession.phase != .approval || currentSession.pendingRequestID != prompt.requestIdentity ||
+                        currentSession.pendingSummary != prompt.summary || currentSession.systemCommandRisk != nil ||
+                        currentSession.pendingInTerminal != needsTerminalReview ||
+                        currentSession.activityDetail != detail {
+                        self.sessions[sessionID]?.pendingInTerminal = needsTerminalReview
+                        self.sessions[sessionID]?.setPhase(.approval, detail: detail, at: now)
+                        self.sessions[sessionID]?.pendingSummary = prompt.summary
+                        self.sessions[sessionID]?.pendingRequestID = prompt.requestIdentity
+                        self.publish()
+                    }
+                    self.scheduleScreenApproval(sessionID)
+                }
+                agyCorroborationTasks[sessionID] = (token, conversation, generation, screenHash, expectedCWD, task)
+                return
             }
+            revokeAgyLease(sessionID)
+            clearAgyScreenApproval(sessionID, raw: raw, generation: generation, at: now)
             return
         }
         // The original hook is still waiting in this app; screen input would be a second response path.
@@ -7610,7 +11144,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func retryUnsentApproval(_ id: String, dispatchID: UUID, generation: String, delivery: TerminalDelivery?) {
-        guard let state = screens[id], state.generation == generation, state.dispatchID == dispatchID else { return }
         let failure: String?
         switch delivery {
         case .missingTarget: failure = "원래 탭을 찾을 수 없습니다."
@@ -7619,14 +11152,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
         case .inputHeld, nil: failure = nil
         case .sent: return
         }
+        guard let state = screens[id], state.generation == generation, state.dispatchID == dispatchID else {
+            if let released = releaseAgyReservation(sessionID: id, dispatchID: dispatchID),
+               let newer = screens[id], newer.prompt.requestIdentity == released,
+               newer.dispatchID == nil, !hasAgyReservation(sessionID: id, requestIdentity: released) {
+                screens[id]?.attempted = false
+                screens[id]?.reviewDetail = nil
+                if newer.isCurrent { scheduleScreenApproval(id) }
+            }
+            return
+        }
         if let failure {
             screens[id]?.validationFailures += 1
             if state.validationFailures + 1 >= 5 {
+                finalizeAgyReservation(sessionID: id, dispatchID: dispatchID, delivered: false)
                 requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: state.prompt.requestIdentity,
                     detail: "승인 입력을 5회 전달하지 못했습니다. " + failure + " 터미널에서 확인해주세요.")
                 return
             }
         }
+        _ = releaseAgyReservation(sessionID: id, dispatchID: dispatchID)
         screens[id]?.dispatchID = nil
         let delay = failure == nil ? 1.5 : min(4, 0.25 * pow(2, Double(min(state.validationFailures, 4))))
         screens[id]?.retryAfter = Date().addingTimeInterval(delay)
@@ -7710,6 +11255,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard let self, let action = self.pendingActions.removeValue(forKey: actionID) else { return }
+            self.releaseAgyVSCodePermit(actionID: actionID)
+            self.finalizeAgyReservation(sessionID: action.sessionID, dispatchID: action.dispatchID, delivered: false)
             self.requireApprovalReview(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, requestIdentity: action.requestIdentity,
                 detail: "VS Code의 승인 입력 전달 확인이 8초 안에 오지 않았습니다. 터미널에서 입력 상태를 확인해주세요.")
             var event = action.event
@@ -8141,6 +11688,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private static let selectedOptionLine = try! NSRegularExpression(pattern: #"(?m)^\s*[›❯»>]\s*1\.\s+"#)
 
     private static func classifyScreenApproval(_ prompt:ApprovalPrompt,agent:AgentKind,cwd:String)->SystemCommandRisk? {
+        if agent == .agy {
+            guard !cwd.isEmpty, prompt.verifiedServerCommandCWD == cwd,
+                  let command = prompt.verifiedServerCommand, !command.isEmpty else {
+                return SystemCommandRisk(.screenIncomplete, target: "agy 실행 승인창", unresolved: true)
+            }
+            let verified = SystemCommandRisk.detect(tool: "run_command", input: ["command": command], cwd: cwd)
+            let screen = prompt.summary == command ? nil : SystemCommandRisk.detect(tool: "run_command", input: ["command": prompt.summary], cwd: cwd)
+            let risks = [verified, screen].compactMap { $0 }
+            return risks.first(where: \.blocksAutomatically) ?? risks.first
+        }
         if agent == .claude, let path = prompt.fileEditDestination {
             return SystemCommandRisk.fileWriteRisk(path, cwd: cwd)
         }
@@ -8248,10 +11805,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private func rescheduleHeldScreenApproval(_ id: String, scheduledID: UUID, delay suppliedDelay: TimeInterval? = nil) {
         guard screens[id]?.scheduledID == scheduledID else { return }
         screens[id]?.scheduledID = nil
-        guard !Task.isCancelled, let session = sessions[id], session.channel.isScreen, session.phase != .ended else { return }
+        guard !Task.isCancelled, let session = sessions[id],
+              (session.channel.isScreen || (session.agent == .agy && agyScreenChannel(for: session).isScreen)),
+              session.phase != .ended else { return }
         // A pending dialog can stay completely still after both apps are hidden.
         // Re-enter the normal validation path even if no new frame arrives.
-        let hostDelay = ScreenHost(channel: session.channel).map { AutomationIPC.shared.readRetryDelay($0.title) } ?? 1
+        let effectiveChannel = session.agent == .agy ? agyScreenChannel(for: session) : session.channel
+        let hostDelay = ScreenHost(channel: effectiveChannel).map { AutomationIPC.shared.readRetryDelay($0.title) } ?? 1
         let delay = max(suppliedDelay ?? 1, hostDelay)
         screens[id]?.retryAfter = Date().addingTimeInterval(delay)
         scheduleScreenApproval(id)
@@ -8262,9 +11822,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if systemSafetyStates[id]?.notice.isPending == true { scheduleSystemSafety(id); return }
         guard !remoteInputStopped, !automationNeedsFreshScreen.contains(id), !hasBackgroundChildren(id), claudeParents[id] == nil, !automaticInputBusy(id),
               let session = sessions[id], session.agent != .shell, session.automatic,
-              session.channel.isScreen, !snapshot.paused,
+              (session.agent == .agy ? agyHostSupportsAtomicPermit(agyScreenChannel(for: session), for: session) : session.channel.isScreen),
+              !snapshot.paused,
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
               groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
+        let effectiveChannel = session.agent == .agy ? agyScreenChannel(for: session) : session.channel
+        if session.agent == .agy {
+            if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
+            guard !isAgyGloballyHeld, agyUnconfirmedReceipts.count < 200,
+                  !session.cwd.isEmpty, state.prompt.verifiedServerCommandCWD == session.cwd,
+                  let conversation = session.providerID ?? agyEvents[id]?.conversationId,
+                  isAgySessionClean(id, conversation: conversation),
+                  !hasActiveAgyHookGuard(conversation: conversation),
+                  !hasAgyReservation(sessionID: id, requestIdentity: state.prompt.requestIdentity) else { return }
+        }
         if state.prompt.serverVerifiedFence,
            validFencedCodexVerification(for: id, generation: state.generation, dialogIdentity: state.prompt.identity) == nil {
             clearFencedCodexVerification(id)
@@ -8294,11 +11865,42 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if delay > 0 { do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return } }
             }
             guard !Task.isCancelled, let self else { return }
-            let checkTargetTab = session.channel == .terminalScreen
+            let checkTargetTab = effectiveChannel == .terminalScreen
             let inputHeld = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
             guard !Task.isCancelled, !inputHeld else {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
+            }
+            var verifiedAgyContext: (conversation: String, parsed: AgyParsedDialog, pending: AgyTranscript.PendingApproval)? = nil
+            if session.agent == .agy {
+                let locate = self.agyProcessConversation
+                let lookup = self.agyPendingApproval
+                let readCWD = self.agyProcessCWD
+                let expectedConversation = session.providerID ?? self.agyEvents[id]?.conversationId
+                let expectedCWD = session.cwd
+                guard let expectedConversation, !expectedCWD.isEmpty,
+                      let parsed = AgyCommandDialog.parse(state.raw) else { return }
+                let checked: (String?, String?, AgyTranscript.PendingApproval?) = await Task.detached(priority: .userInitiated) {
+                    let original = locate(session.pid, session.started)
+                    let liveCWD = readCWD(session.pid)
+                    guard let original, original == expectedConversation, liveCWD == expectedCWD else { return (original, liveCWD, nil) }
+                    return (original, liveCWD, lookup(original, parsed))
+                }.value
+                guard let original = checked.0, original == expectedConversation,
+                      checked.1 == expectedCWD,
+                      let latestSession = self.sessions[id],
+                      latestSession.cwd == expectedCWD,
+                      (latestSession.providerID ?? self.agyEvents[id]?.conversationId) == original,
+                      self.isAgySessionClean(id, conversation: original),
+                      !self.hasActiveAgyHookGuard(conversation: original),
+                      self.agyScreenChannel(for: latestSession) == effectiveChannel,
+                      self.agyHostSupportsAtomicPermit(effectiveChannel, for: latestSession),
+                      !self.isAgyGloballyHeld, self.agyUnconfirmedReceipts.count < 200,
+                      let pending = checked.2,
+                      state.prompt.requestIdentity == "agy:\(original):\(pending.step):\(pending.callIndex)",
+                      state.prompt.verifiedServerCommand == pending.command,
+                      state.prompt.verifiedServerCommandCWD == expectedCWD else { return }
+                verifiedAgyContext = (original, parsed, pending)
             }
             let live = try? await Task.detached(priority: .userInitiated) { try reader(session.tty, session.pid) }.value
             let heldAfterRead = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
@@ -8308,11 +11910,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             guard !Task.isCancelled, self.automationRuntime.epoch(id) == epoch, !self.automationNeedsFreshScreen.contains(id),
                   !self.hasOSPermissionWait(id),self.revision == scheduledRevision, !self.snapshot.paused, !self.automaticInputBusy(id), self.sessions[id]?.automatic == true,
-                  self.sessions[id] != nil,
-                  self.sessions[id]?.channel == session.channel,
-                  self.sessions[id]?.bridgeID == session.bridgeID,
-                  self.sessions[id]?.terminalID == session.terminalID,
-                  self.sessions[id]?.screenHandle == session.screenHandle,
+                  let liveSession = self.sessions[id],
+                  liveSession.channel == session.channel,
+                  liveSession.bridgeID == session.bridgeID,
+                  liveSession.terminalID == session.terminalID,
+                  liveSession.screenHandle == session.screenHandle,
+                  (session.agent != .agy || (liveSession.cwd == session.cwd && self.agyScreenChannel(for: liveSession) == effectiveChannel && self.agyHostSupportsAtomicPermit(effectiveChannel, for: liveSession))),
                   let current = self.screens[id], current.isCurrent, !current.attempted,
                   current.scheduledID == scheduledID,
                   current.generation == state.generation,
@@ -8325,6 +11928,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                    !self.remoteInputStopped, !self.snapshot.paused, !self.hasOSPermissionWait(id),
                    let currentSession = self.sessions[id], currentSession.phase != .ended,
                    currentSession.automatic, currentSession.channel == session.channel,
+                   (session.agent != .agy || (currentSession.cwd == session.cwd && self.agyScreenChannel(for: currentSession) == effectiveChannel && self.agyHostSupportsAtomicPermit(effectiveChannel, for: currentSession))),
                    let current = self.screens[id], current.isCurrent, !current.attempted,
                    current.scheduledID == scheduledID,
                    current.generation == state.generation,
@@ -8359,9 +11963,78 @@ private struct ScreenAnalysisStorageKey: Hashable {
             } else {
                 activeFencedVerification = nil
             }
+            let host = ScreenHost(channel: effectiveChannel)
+            var activeAgyLease: AgyApprovalLease? = nil
+            if session.agent == .agy {
+                guard let agy = verifiedAgyContext,
+                      !self.isAgyGloballyHeld, self.agyUnconfirmedReceipts.count < 200,
+                      self.isAgySessionClean(id, conversation: agy.conversation),
+                      !self.hasActiveAgyHookGuard(conversation: agy.conversation),
+                      current.prompt.verifiedServerCommandCWD == session.cwd,
+                      !self.hasAgyReservation(sessionID: id, requestIdentity: current.prompt.requestIdentity) else { return }
+                let hasHostAdapter = host.flatMap { self.screenAdapters[$0] } != nil
+                let hasVSCodePeer = effectiveChannel == .vscodeScreen && self.agyVSCodeTerminalSupportsPermit(for: session)
+                guard hasHostAdapter || hasVSCodePeer else { return }
+                let locate = self.agyProcessConversation
+                let lookup = self.agyPendingApproval
+                let readCWD = self.agyProcessCWD
+                let globalHold = self.agyGlobalHold
+                let guardedConversations = self.agyActiveGuardedConversations
+                let expectedPID = session.pid, expectedStarted = session.started, expectedCWD = session.cwd, expectedTTY = session.tty
+                let expectedConv = agy.conversation, expectedParsed = agy.parsed, expectedPending = agy.pending
+                let lease = AgyApprovalLease(expiresAt: Date().addingTimeInterval(10)) {
+                    guard !globalHold.isHeld,
+                          !guardedConversations.contains(expectedConv),
+                          locate(expectedPID, expectedStarted) == expectedConv,
+                          readCWD(expectedPID) == expectedCWD else { return false }
+                    guard let liveRecords = try? reader(expectedTTY, expectedPID),
+                          liveRecords.contains(where: {
+                              $0.pid == expectedPID && $0.started == expectedStarted && $0.agent == .agy
+                                  && "/dev/" + $0.tty == expectedTTY && $0.isForeground
+                          }) else { return false }
+                    return lookup(expectedConv, expectedParsed) == expectedPending
+                }
+                if effectiveChannel == .vscodeScreen {
+                    // Perform final ownership/CWD/transcript revalidation off-MainActor AFTER reader & typing guard,
+                    // then synchronously re-check user input priority & live state on MainActor before permit creation and peer.send.
+                    let revalidated = await Task.detached(priority: .userInitiated) { lease.isValid() }.value
+                    guard !Task.isCancelled else { return }
+                    if self.userInputHasPriority(id) {
+                        self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
+                        return
+                    }
+                    guard revalidated,
+                          self.automationRuntime.epoch(id) == epoch,
+                          !self.remoteInputStopped, !self.snapshot.paused,
+                          !self.automationNeedsFreshScreen.contains(id),
+                          !self.hasOSPermissionWait(id), !self.automaticInputBusy(id),
+                          self.revision == scheduledRevision,
+                          let freshSession = self.sessions[id], freshSession.phase != .ended,
+                          freshSession.automatic,
+                          freshSession.channel == session.channel,
+                          freshSession.bridgeID == session.bridgeID,
+                          freshSession.terminalID == session.terminalID,
+                          freshSession.cwd == session.cwd,
+                          self.agyScreenChannel(for: freshSession) == .vscodeScreen,
+                          self.agyVSCodeTerminalSupportsPermit(for: freshSession),
+                          !self.isAgyGloballyHeld,
+                          self.agyUnconfirmedReceipts.count < 200,
+                          self.isAgySessionClean(id, conversation: agy.conversation),
+                          !self.hasActiveAgyHookGuard(conversation: agy.conversation),
+                          let freshScreen = self.screens[id], freshScreen.isCurrent, !freshScreen.attempted,
+                          freshScreen.scheduledID == scheduledID,
+                          freshScreen.generation == state.generation,
+                          freshScreen.prompt.requestIdentity == current.prompt.requestIdentity,
+                          freshScreen.prompt.verifiedServerCommandCWD == session.cwd,
+                          ScreenTextEquality.identical(freshScreen.raw, current.raw),
+                          !self.hasAgyReservation(sessionID: id, requestIdentity: current.prompt.requestIdentity),
+                          self.groupHookRisk[id] == nil,
+                          self.screenApprovalRisk(freshScreen.prompt, agent: .agy, cwd: session.cwd) == nil else { return }
+                }
+                activeAgyLease = lease
+            }
             self.screens[id]?.attempted = true; self.screens[id]?.scheduledID = nil; self.screens[id]?.dispatchID = scheduledID
             self.screens[id]?.transientRetryCount = 0
-            let host = ScreenHost(channel: session.channel)
             var event = AuditEvent(sessionID: id, summary: current.prompt.summary, outcome: "승인 시도 · 결과 미확인", source: "\(host?.title ?? "VS Code") 화면",
                 context: AuditContext(session: session), request: session.agent == .codex ? current.prompt.dialog : current.prompt.summary)
             guard self.log(event) else {
@@ -8370,9 +12043,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 self.screens[id]?.reviewDetail = self.sessions[id]?.activityDetail
                 self.publish(); return
             }
+            if session.agent == .agy {
+                guard self.reserveAgyApproval(sessionID: id, requestIdentity: current.prompt.requestIdentity, dispatchID: scheduledID) else {
+                    self.sessions[id]?.pendingInTerminal = true
+                    self.sessions[id]?.activityDetail = "승인 예약을 저장하지 못했습니다. 터미널에서 요청을 확인해주세요."
+                    self.screens[id]?.reviewDetail = self.sessions[id]?.activityDetail
+                    self.publish(); return
+                }
+            }
             if let host, let adapter = self.screenAdapters[host] {
+                if let lease = activeAgyLease, let agy = verifiedAgyContext {
+                    self.agyActiveLeases.removeValue(forKey: id)?.lease.revoke()
+                    self.agyActiveLeases[id] = (agy.conversation, state.generation, PromptDetector.fingerprint(current.raw), session.cwd, current.prompt.requestIdentity, lease)
+                }
                 self.automaticInputSessions.insert(id)
-                defer { self.automaticInputSessions.remove(id); self.scheduleScreenApproval(id) }
+                defer {
+                    if let lease = activeAgyLease, self.agyActiveLeases[id]?.lease == lease {
+                        self.agyActiveLeases.removeValue(forKey: id)?.lease.revoke()
+                    }
+                    self.automaticInputSessions.remove(id); self.scheduleScreenApproval(id)
+                }
                 let job = live?.first { $0.pid == session.pid && $0.started == session.started }.map { agent in
                     (live ?? []).filter { $0.tty == agent.tty && $0.processGroup == agent.processGroup }.map(\.pid)
                 } ?? []
@@ -8382,6 +12072,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     sourcePID: session.pid, sourceStarted: session.started,
                     sourceIdentity: childDialog && host == .terminal ? self.terminalInputIdentity(session.pid) : nil)
                 target.fencedApprovalLease = activeFencedVerification?.lease
+                target.agyApprovalLease = activeAgyLease
                 do {
                     let delivery: TerminalDelivery
                     var navigatedChild: CodexChildApprovalNavigation.Outcome?
@@ -8405,8 +12096,16 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         delivery = try await adapter.dispatchApproval(host, target: target, screen: raw, agent: kind)
                     }
                     if Task.isCancelled || self.automationRuntime.epoch(id) != epoch {
+                        if delivery == .sent {
+                            self.finalizeAgyReservation(sessionID: id, dispatchID: scheduledID, delivered: true)
+                        } else {
+                            _ = self.releaseAgyReservation(sessionID: id, dispatchID: scheduledID)
+                        }
                         event.outcome = delivery == .sent ? "초기화 전 승인 입력 전달" : "초기화 전 입력 미전달 · 새 화면 확인 (\(delivery.rawValue))"
                         self.log(event); return
+                    }
+                    if delivery == .sent {
+                        self.finalizeAgyReservation(sessionID: id, dispatchID: scheduledID, delivered: true)
                     }
                     if childDialog && delivery == .agentMissing {
                         self.requireApprovalReview(id, dispatchID: scheduledID, generation: state.generation,
@@ -8437,6 +12136,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     event.outcome = "승인 입력 미전달 · 연결이 비면 자동 재시도"
                     self.log(event)
                 } catch {
+                    self.finalizeAgyReservation(sessionID: id, dispatchID: scheduledID, delivered: false)
                     if Task.isCancelled || self.automationRuntime.epoch(id) != epoch {
                         event.outcome = "초기화 전 입력 확인 필요: \(error.localizedDescription)"
                         self.log(event); return
@@ -8445,12 +12145,50 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         detail: "승인 입력 결과를 확인하지 못했습니다. 터미널을 확인해주세요.")
                     event.outcome = "입력 확인 필요: \(error.localizedDescription)"; self.log(event)
                 }
-            } else if session.channel == .vscodeScreen, let peerID = session.bridgeID, let peer = self.peers[peerID], let terminalID = session.terminalID {
+            } else if effectiveChannel == .vscodeScreen, let peerID = session.bridgeID, let peer = self.peers[peerID], let terminalID = session.terminalID {
                 let actionID = UUID().uuidString
+                var payload: JSONObject = ["method": "approve", "id": actionID, "terminalID": terminalID, "fingerprint": current.prompt.fingerprint, "dialog": current.prompt.dialog, "agent": session.agent.rawValue, "answer": current.prompt.answer, "generation": String(state.generation.dropFirst(peerID.count + 1))]
+                let now = Date()
+                var actionExpiresAt = now.addingTimeInterval(2)
+                if session.agent == .agy {
+                    guard let lease = activeAgyLease, let agy = verifiedAgyContext,
+                          self.agyVSCodeTerminalSupportsPermit(for: session) else {
+                        _ = self.releaseAgyReservation(sessionID: id, dispatchID: scheduledID)
+                        return
+                    }
+                    let permit: TerminalApprovalPermit
+                    do {
+                        permit = try TerminalApprovalPermit()
+                    } catch {
+                        _ = self.releaseAgyReservation(sessionID: id, dispatchID: scheduledID)
+                        self.requireApprovalReview(id, dispatchID: scheduledID, generation: state.generation, requestIdentity: state.prompt.requestIdentity,
+                            detail: "VS Code 승인 허가를 준비하지 못했습니다. 터미널에서 확인해주세요.")
+                        event.outcome = "승인 허가 준비 실패 · 터미널 확인 필요"; self.log(event)
+                        self.publish(); return
+                    }
+                    // Pure lock check on MainActor (ownership/CWD/transcript already verified off-MainActor above),
+                    // capping action expiry at the original lease deadline.
+                    actionExpiresAt = min(actionExpiresAt, lease.expiresAt)
+                    guard !self.isAgyGloballyHeld, actionExpiresAt > now, lease.attach(permit), lease.isActive(now: now) else {
+                        lease.detach(permit)
+                        _ = permit.revoke()
+                        _ = self.releaseAgyReservation(sessionID: id, dispatchID: scheduledID)
+                        self.retryUnsentApproval(id, dispatchID: scheduledID, generation: state.generation, delivery: .screenChanged)
+                        event.outcome = "입력 미전달 · 새 화면 확인 (screenChanged)"; self.log(event)
+                        self.publish(); return
+                    }
+                    self.agyActiveLeases.removeValue(forKey: id)?.lease.revoke()
+                    self.agyActiveLeases[id] = (agy.conversation, state.generation, PromptDetector.fingerprint(current.raw), session.cwd, current.prompt.requestIdentity, lease)
+                    self.agyVSCodePermits[actionID] = (id, agy.conversation, lease, permit)
+                    payload["permit"] = permit.path
+                }
+                payload["expiresAt"] = actionExpiresAt.timeIntervalSince1970 * 1000
                 self.pendingActions[actionID] = (id, event, peerID, scheduledID, state.generation, state.prompt.requestIdentity)
-                let sent = peer.send(["method": "approve", "id": actionID, "terminalID": terminalID, "fingerprint": current.prompt.fingerprint, "dialog": current.prompt.dialog, "agent": session.agent.rawValue, "answer": current.prompt.answer, "generation": String(state.generation.dropFirst(peerID.count + 1)), "expiresAt": Date().addingTimeInterval(2).timeIntervalSince1970 * 1000])
+                let sent = peer.send(payload)
                 if sent { self.watchApprovalAcknowledgement(actionID) }
                 else {
+                    self.releaseAgyVSCodePermit(actionID: actionID)
+                    _ = self.releaseAgyReservation(sessionID: id, dispatchID: scheduledID)
                     self.pendingActions.removeValue(forKey: actionID)
                     self.requireApprovalReview(id, dispatchID: scheduledID, generation: state.generation, requestIdentity: state.prompt.requestIdentity,
                         detail: "VS Code로 승인 입력을 전달하지 못했습니다. 터미널 연결을 확인해주세요.")
@@ -8500,7 +12238,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         do {
             let value=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
             guard let value else { return }
-            let inputHeld = await userInputHasPriority(id, backgroundOnly: original.channel == .terminalScreen)
+            let effectiveChannel = original.agent == .agy ? agyScreenChannel(for: original) : original.channel
+            let inputHeld = await userInputHasPriority(id, backgroundOnly: effectiveChannel == .terminalScreen)
             guard !Task.isCancelled,automationRuntime.epoch(id)==epoch,!remoteInputStopped,!snapshot.paused,
                   !automationNeedsFreshScreen.contains(id),!inputHeld,sessions[id]?.automatic==true,
                   sessions[id]?.pid==original.pid,sessions[id]?.started==original.started,sessions[id]?.tty==original.tty,
@@ -8510,7 +12249,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   observed.observedAt<=startedAt || (observed.generation==before.generation && ScreenTextEquality.identical(observed.raw,before.raw)) else{return}
             // Unchanged monitor ticks are not newer content. They must not
             // starve a slower original read; a changed frame still wins.
-            receiveScreen(sessionID:id,raw:value.0,generation:generation,source:original.channel,at:Date(),
+            receiveScreen(sessionID:id,raw:value.0,generation:generation,source:effectiveChannel,at:Date(),
                 precomputed:value.1,screenContentsUnchanged:false)
         } catch {
             // A failed read does not authorize input. The existing non-write

@@ -7,14 +7,362 @@ public final class AuditStore {
     private var statements: [String: OpaquePointer] = [:]
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    let databasePath: String
+    private(set) var engineOpenedFileIdentity: (dev: UInt64, ino: UInt64)?
+    private(set) var engineOpenedNonWALConverted: Bool = false
+    private(set) var engineDatabaseUsedFallback: Bool = false
 
     public init(path: String, readOnly: Bool = false) throws {
+        self.databasePath = path
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         guard sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.") }
         sqlite3_busy_timeout(db, readOnly ? 1000 : 250)
         if !readOnly {
             try execute("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, date REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_date ON events(date DESC, id DESC); CREATE TABLE IF NOT EXISTS claude_hooks (id TEXT PRIMARY KEY, logical_id TEXT, expires REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS claude_hooks_logical ON claude_hooks(logical_id);")
         }
+    }
+
+    private static let engineSchemaSQL = "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, date REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_date ON events(date DESC, id DESC); CREATE TABLE IF NOT EXISTS claude_hooks (id TEXT PRIMARY KEY, logical_id TEXT, expires REAL NOT NULL, json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS claude_hooks_logical ON claude_hooks(logical_id);"
+
+    private func isWALModeLocked() -> Bool {
+        var modeStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &modeStmt, nil) == SQLITE_OK, let modeStmt else { return false }
+        defer { sqlite3_finalize(modeStmt) }
+        guard sqlite3_step(modeStmt) == SQLITE_ROW,
+              let raw = sqlite3_column_text(modeStmt, 0) else { return false }
+        return String(cString: raw).lowercased() == "wal"
+    }
+
+    private enum EngineSchemaClassification {
+        case empty
+        case complete
+        case partialAutoApprove
+        case foreign
+    }
+
+    private func tableColumnsLocked(_ table: String) -> [(name: String, type: String, notnull: Int32, pk: Int32)]? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table))", -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        var cols: [(name: String, type: String, notnull: Int32, pk: Int32)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let rawName = sqlite3_column_text(stmt, 1) else { return nil }
+            let name = String(cString: rawName).lowercased()
+            let type = sqlite3_column_text(stmt, 2).map { String(cString: $0).uppercased() } ?? ""
+            let notnull = sqlite3_column_int(stmt, 3)
+            let pk = sqlite3_column_int(stmt, 5)
+            cols.append((name, type, notnull, pk))
+        }
+        return cols
+    }
+
+    private func classifyEngineSchemaLocked() -> EngineSchemaClassification {
+        let coreTables: Set<String> = ["settings", "events", "claude_hooks"]
+        let expectedColumns: [String: [(name: String, type: String, notnull: Int32, pk: Int32)]] = [
+            "settings": [
+                ("key", "TEXT", 0, 1),
+                ("value", "TEXT", 1, 0)
+            ],
+            "events": [
+                ("id", "TEXT", 0, 1),
+                ("date", "REAL", 1, 0),
+                ("json", "TEXT", 1, 0)
+            ],
+            "claude_hooks": [
+                ("id", "TEXT", 0, 1),
+                ("logical_id", "TEXT", 0, 0),
+                ("expires", "REAL", 1, 0),
+                ("json", "TEXT", 1, 0)
+            ],
+            "codex_migration_journals": [
+                ("id", "TEXT", 1, 1),
+                ("revision", "INTEGER", 1, 0),
+                ("terminal", "INTEGER", 1, 0),
+                ("json", "BLOB", 1, 0)
+            ],
+            "codex_migration_thread_owners": [
+                ("thread_id", "TEXT", 1, 1),
+                ("revision", "INTEGER", 1, 0),
+                ("json", "BLOB", 1, 0)
+            ]
+        ]
+        let expectedIndexes: [String: String] = [
+            "events_date": "events",
+            "claude_hooks_logical": "claude_hooks"
+        ]
+        var tblStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            -1,
+            &tblStmt,
+            nil
+        ) == SQLITE_OK, let tblStmt else { return .foreign }
+        var tables: Set<String> = []
+        while sqlite3_step(tblStmt) == SQLITE_ROW {
+            guard let raw = sqlite3_column_text(tblStmt, 0) else { sqlite3_finalize(tblStmt); return .foreign }
+            tables.insert(String(cString: raw))
+        }
+        sqlite3_finalize(tblStmt)
+        if tables.isEmpty {
+            var countStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM sqlite_master", -1, &countStmt, nil) == SQLITE_OK, let countStmt else { return .foreign }
+            let totalObjects = sqlite3_step(countStmt) == SQLITE_ROW ? sqlite3_column_int(countStmt, 0) : -1
+            sqlite3_finalize(countStmt)
+            var pageStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "PRAGMA page_count", -1, &pageStmt, nil) == SQLITE_OK, let pageStmt else { return .foreign }
+            let pages = sqlite3_step(pageStmt) == SQLITE_ROW ? sqlite3_column_int(pageStmt, 0) : -1
+            sqlite3_finalize(pageStmt)
+            return (totalObjects == 0 && pages == 0) ? .empty : .foreign
+        }
+        for table in tables {
+            guard let expected = expectedColumns[table],
+                  let actual = tableColumnsLocked(table),
+                  actual.count == expected.count,
+                  zip(actual, expected).allSatisfy({ $0.0 == $0.1 }) else {
+                return .foreign
+            }
+        }
+        var idxStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT name, tbl_name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_autoindex_%'",
+            -1,
+            &idxStmt,
+            nil
+        ) == SQLITE_OK, let idxStmt else { return .foreign }
+        var indexes: [String: String] = [:]
+        while sqlite3_step(idxStmt) == SQLITE_ROW {
+            guard let rawName = sqlite3_column_text(idxStmt, 0),
+                  let rawTbl = sqlite3_column_text(idxStmt, 1) else {
+                sqlite3_finalize(idxStmt)
+                return .foreign
+            }
+            let name = String(cString: rawName)
+            let tbl = String(cString: rawTbl)
+            guard expectedIndexes[name] == tbl else {
+                sqlite3_finalize(idxStmt)
+                return .foreign
+            }
+            indexes[name] = tbl
+        }
+        sqlite3_finalize(idxStmt)
+        if coreTables.isSubset(of: tables) && indexes.count == expectedIndexes.count {
+            return .complete
+        }
+        // Only classify a partial DB as an AutoApprove DB when an AutoApprove-specific table
+        // (`claude_hooks` or `events`) is present with its exact column schema and zero foreign
+        // objects exist. A third-party DB containing only a generic `settings` table stays `.foreign`.
+        if tables.contains("claude_hooks") || tables.contains("events") {
+            return .partialAutoApprove
+        }
+        return .foreign
+    }
+
+    private func openVerifiedExistingEngineDB(
+        path: String,
+        preIdentity: (dev: UInt64, ino: UInt64),
+        allowWALTableRepair: Bool
+    ) throws {
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db); db = nil }
+            throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.")
+        }
+        sqlite3_busy_timeout(db, 250)
+        guard let midIdentity = Self.agyTargetIdentity(at: path),
+              midIdentity.dev == preIdentity.dev, midIdentity.ino == preIdentity.ino else {
+            sqlite3_close(db); db = nil
+            throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+        }
+        let schema = classifyEngineSchemaLocked()
+        let wal = isWALModeLocked()
+        switch (wal, schema) {
+        case (true, .complete):
+            // Already-complete WAL AutoApprove DB: perform ZERO writes on open.
+            break
+        case (_, .empty):
+            // 0-byte / completely empty SQLite file (e.g. interrupted initial creation): contains
+            // zero foreign data; initialize WAL + AutoApprove schema cleanly so app startup never breaks.
+            guard let beforeInit = Self.agyTargetIdentity(at: path),
+                  beforeInit.dev == preIdentity.dev, beforeInit.ino == preIdentity.ino else {
+                sqlite3_close(db); db = nil
+                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+            }
+            try execute("PRAGMA journal_mode=WAL; " + Self.engineSchemaSQL)
+            guard isWALModeLocked() else {
+                sqlite3_close(db); db = nil
+                throw AppError.message("승인 기록 데이터베이스 형식이 올바르지 않습니다.")
+            }
+            engineOpenedNonWALConverted = true
+        case (false, .complete):
+            // Complete AutoApprove schema in a non-WAL journal mode: convert to WAL just like the
+            // public initializer so non-agy startup never regresses, while recording conversion so
+            // agy can isolate any unexpected non-WAL state without blocking Codex/Claude startup.
+            guard let beforeWAL = Self.agyTargetIdentity(at: path),
+                  beforeWAL.dev == preIdentity.dev, beforeWAL.ino == preIdentity.ino else {
+                sqlite3_close(db); db = nil
+                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+            }
+            try execute("PRAGMA journal_mode=WAL;")
+            guard isWALModeLocked() else {
+                sqlite3_close(db); db = nil
+                throw AppError.message("승인 기록 데이터베이스 형식이 올바르지 않습니다.")
+            }
+            engineOpenedNonWALConverted = true
+        case (let isWAL, .partialAutoApprove) where allowWALTableRepair:
+            // Repair missing tables on a verified partial AutoApprove DB (exact `claude_hooks` or `events`
+            // column schema present, zero foreign tables/indexes). Convert non-WAL legacy DBs to WAL first,
+            // then run DDL inside `BEGIN IMMEDIATE` checking path identity before DDL and before `COMMIT`.
+            if !isWAL {
+                guard let beforeWAL = Self.agyTargetIdentity(at: path),
+                      beforeWAL.dev == preIdentity.dev, beforeWAL.ino == preIdentity.ino else {
+                    sqlite3_close(db); db = nil
+                    throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+                }
+                try execute("PRAGMA journal_mode=WAL;")
+                guard isWALModeLocked() else {
+                    sqlite3_close(db); db = nil
+                    throw AppError.message("승인 기록 데이터베이스 형식이 올바르지 않습니다.")
+                }
+                engineOpenedNonWALConverted = true
+            }
+            try execute("BEGIN IMMEDIATE;")
+            var committed = false
+            defer { if !committed { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) } }
+            guard let beforeDDL = Self.agyTargetIdentity(at: path),
+                  beforeDDL.dev == preIdentity.dev, beforeDDL.ino == preIdentity.ino else {
+                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+            }
+            try execute(Self.engineSchemaSQL)
+            guard let beforeCommit = Self.agyTargetIdentity(at: path),
+                  beforeCommit.dev == preIdentity.dev, beforeCommit.ino == preIdentity.ino else {
+                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+            }
+            try execute("COMMIT;")
+            committed = true
+        default:
+            // Foreign DB (including third-party DBs with only a generic `settings` table):
+            // reject with ZERO writes.
+            sqlite3_close(db); db = nil
+            throw AppError.message("승인 기록 데이터베이스 형식이 올바르지 않습니다.")
+        }
+        guard let postIdentity = Self.agyTargetIdentity(at: path),
+              postIdentity.dev == preIdentity.dev, postIdentity.ino == preIdentity.ino else {
+            sqlite3_close(db); db = nil
+            throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+        }
+        self.engineOpenedFileIdentity = postIdentity
+    }
+
+    /// Engine-only initializer that creates brand-new databases via a private staging file + atomic
+    /// `link(2)` (verifying the published path matches the staging inode) and opens all complete
+    /// existing WAL databases with ZERO writes on `path`. Falls back cleanly only when the filesystem
+    /// does not support hard links (`ENOTSUP`/`EXDEV`/`EPERM`/`EMLINK`) so non-agy startup never regresses.
+    /// Uses SQLite APIs + `stat(2)` + `link(2)` only (never raw POSIX `open`/`close`/`lstat`),
+    /// leaving public `AuditStore.init(path:readOnly:)` untouched.
+    package init(engineDatabasePath path: String) throws {
+        self.databasePath = path
+        if let preIdentity = Self.agyTargetIdentity(at: path) {
+            try openVerifiedExistingEngineDB(path: path, preIdentity: preIdentity, allowWALTableRepair: true)
+            return
+        }
+        // Brand-new path: initialize WAL + schema in a private unique staging file, then publish
+        // atomically with `link(2)` (fails with `EEXIST` if any file raced into `path`).
+        // IMPORTANT: unlink `stagingPath` BEFORE opening `path` so macOS libsqlite3's vnode guard
+        // never observes a hard-link unlink while the shared inode is open!
+        let stagingPath = path + ".init.\(UUID().uuidString)"
+        var stagingCleaned = false
+        let cleanupStaging = {
+            guard !stagingCleaned else { return }
+            _ = unlink(stagingPath)
+            _ = unlink(stagingPath + "-wal")
+            _ = unlink(stagingPath + "-shm")
+            stagingCleaned = true
+        }
+        defer { cleanupStaging() }
+        var stageDB: OpaquePointer?
+        guard sqlite3_open_v2(stagingPath, &stageDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let stageDB else {
+            if let stageDB { sqlite3_close(stageDB) }
+            throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.")
+        }
+        let stageSQL = "PRAGMA journal_mode=WAL; " + Self.engineSchemaSQL
+        let execRC = sqlite3_exec(stageDB, stageSQL, nil, nil, nil)
+        let closeRC = sqlite3_close(stageDB)
+        guard execRC == SQLITE_OK, closeRC == SQLITE_OK,
+              let stagingIdentity = Self.agyTargetIdentity(at: stagingPath) else {
+            throw AppError.message("승인 기록 데이터베이스를 초기화하지 못했습니다.")
+        }
+        let linkRC = Darwin.link(stagingPath, path)
+        let linkErr = linkRC == 0 ? 0 : errno
+        cleanupStaging()
+        if linkRC == 0 {
+            guard let createdIdentity = Self.agyTargetIdentity(at: path),
+                  createdIdentity.dev == stagingIdentity.dev, createdIdentity.ino == stagingIdentity.ino else {
+                throw AppError.message("승인 기록 데이터베이스 파일이 변경되었습니다.")
+            }
+            try openVerifiedExistingEngineDB(path: path, preIdentity: stagingIdentity, allowWALTableRepair: false)
+            return
+        }
+        if linkErr == EEXIST {
+            guard let existingIdentity = Self.agyTargetIdentity(at: path) else {
+                throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.")
+            }
+            try openVerifiedExistingEngineDB(path: path, preIdentity: existingIdentity, allowWALTableRepair: false)
+            return
+        }
+        if linkErr == ENOTSUP || linkErr == EXDEV || linkErr == EPERM || linkErr == EMLINK {
+            if let existingIdentity = Self.agyTargetIdentity(at: path) {
+                try openVerifiedExistingEngineDB(path: path, preIdentity: existingIdentity, allowWALTableRepair: false)
+                return
+            }
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                if db != nil { sqlite3_close(db); db = nil }
+                throw AppError.message("승인 기록 데이터베이스를 열지 못했습니다.")
+            }
+            sqlite3_busy_timeout(db, 250)
+            try execute("PRAGMA journal_mode=WAL; " + Self.engineSchemaSQL)
+            engineDatabaseUsedFallback = true
+            engineOpenedFileIdentity = Self.agyTargetIdentity(at: path)
+            return
+        }
+        throw AppError.message("승인 기록 데이터베이스를 초기화하지 못했습니다.")
+    }
+
+    /// Reads the target file's `(st_dev, st_ino)` via `stat(2)` (following symlinks, never calling
+    /// POSIX `open`/`close`, and only invoked by `agy`-specific persistence paths — never by `AuditStore.init`).
+    static func agyTargetIdentity(at path: String) -> (dev: UInt64, ino: UInt64)? {
+        guard !path.isEmpty, path != ":memory:" else { return nil }
+        var info = stat()
+        guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return (UInt64(bitPattern: Int64(info.st_dev)), UInt64(info.st_ino))
+    }
+
+    /// Opens an existing `agy` database file WITHOUT `SQLITE_OPEN_CREATE` and without running
+    /// schema mutations, verifying `stat(2)` target identity before and after opening.
+    private init(existingAgyPath path: String, expectedIdentity: (dev: UInt64, ino: UInt64)?) throws {
+        self.databasePath = path
+        guard let before = Self.agyTargetIdentity(at: path),
+              expectedIdentity == nil || (before.dev == expectedIdentity?.dev && before.ino == expectedIdentity?.ino) else {
+            throw StrictReadError.identityMismatch
+        }
+        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK else {
+            if db != nil { sqlite3_close(db); db = nil }
+            if rc == SQLITE_BUSY || rc == SQLITE_LOCKED { throw StrictReadError.busy }
+            throw StrictReadError.identityMismatch
+        }
+        sqlite3_busy_timeout(db, 250)
+        guard let after = Self.agyTargetIdentity(at: path),
+              after.dev == before.dev, after.ino == before.ino else {
+            sqlite3_close(db)
+            db = nil
+            throw StrictReadError.identityMismatch
+        }
+    }
+
+    static func openExistingForAgy(path: String, expectedIdentity: (dev: UInt64, ino: UInt64)?) throws -> AuditStore {
+        try AuditStore(existingAgyPath: path, expectedIdentity: expectedIdentity)
     }
     deinit {
         for statement in statements.values { sqlite3_finalize(statement) }
@@ -53,6 +401,365 @@ public final class AuditStore {
         bind(key, to: statement, at: 1)
         guard sqlite3_step(statement) == SQLITE_ROW, let value = sqlite3_column_text(statement, 0) else { return nil }
         return String(cString: value)
+    }
+    enum StrictReadError: Error, LocalizedError {
+        case busy
+        case identityMismatch
+        case failed(String)
+        var errorDescription: String? {
+            switch self {
+            case .busy: return "승인 기록 데이터베이스가 사용 중입니다."
+            case .identityMismatch: return "다른 인스턴스가 agy 영속 상태를 갱신했습니다."
+            case .failed(let message): return message
+            }
+        }
+    }
+    enum AgyUnsealResult {
+        case unsealed
+        case conflict
+        case unreadable(String)
+        case failed(String)
+    }
+    enum AgyAtomicWriteOutcome {
+        case updated(storeID: String, writeNonce: String, digest: String, fileDev: UInt64, fileIno: UInt64)
+        case postCommitBusy(storeID: String, writeNonce: String, digest: String, fileDev: UInt64, fileIno: UInt64)
+        case conflict
+        case unsealUnreadable(String)
+        case unsealFailed(String)
+    }
+    enum AgySealOutcome {
+        case sealed
+        case conflict
+    }
+    enum OnDiskAgyState {
+        case empty
+        case populated(initFlag: String?, storeID: String?, writeNonce: String?, completed: String?, unconfirmed: String?, guards: String?)
+        case unavailable
+    }
+    enum OnDiskMatchResult {
+        case matched
+        case mismatch
+    }
+    private static func strictValue(on handle: OpaquePointer, key: String) throws -> String? {
+        var statement: OpaquePointer?
+        let prepareRC = sqlite3_prepare_v2(handle, "SELECT value FROM settings WHERE key = ?", -1, &statement, nil)
+        guard prepareRC == SQLITE_OK, let statement else {
+            if prepareRC == SQLITE_BUSY || prepareRC == SQLITE_LOCKED { throw StrictReadError.busy }
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        let result = sqlite3_step(statement)
+        if result == SQLITE_DONE { return nil }
+        if result == SQLITE_BUSY || result == SQLITE_LOCKED { throw StrictReadError.busy }
+        guard result == SQLITE_ROW, sqlite3_column_type(statement, 0) == SQLITE_TEXT else {
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        let byteCount = Int(sqlite3_column_bytes(statement, 0))
+        if byteCount == 0 { return "" }
+        guard let raw = sqlite3_column_text(statement, 0) else {
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        let data = Data(bytes: raw, count: byteCount)
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw StrictReadError.failed("승인 영수증 설정 형식이 올바르지 않습니다.")
+        }
+        return text
+    }
+    /// Opens `databasePath` strictly `SQLITE_OPEN_READONLY` (never creating or mutating any file,
+    /// and never calling raw POSIX `open`/`close`) to verify that the live database file currently
+    /// residing at `databasePath` matches the expected cryptographic `agyStoreID` + `agyWriteNonce` + digest.
+    func readOnDiskAgyState() throws -> OnDiskAgyState {
+        guard !databasePath.isEmpty, databasePath != ":memory:" else { return .unavailable }
+        var probe: OpaquePointer?
+        let rc = sqlite3_open_v2(databasePath, &probe, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK, let probe else {
+            if let probe { sqlite3_close(probe) }
+            if rc == SQLITE_BUSY || rc == SQLITE_LOCKED { throw StrictReadError.busy }
+            return .unavailable
+        }
+        defer { sqlite3_close(probe) }
+        sqlite3_busy_timeout(probe, 250)
+        do {
+            let initFlag = try Self.strictValue(on: probe, key: "agyHookGuardsInitialized")
+            let storeID = try Self.strictValue(on: probe, key: "agyStoreID")
+            let writeNonce = try Self.strictValue(on: probe, key: "agyWriteNonce")
+            let completed = try Self.strictValue(on: probe, key: "agyApprovalReceipts")
+            let unconfirmed = try Self.strictValue(on: probe, key: "agyUnconfirmedReceipts")
+            let guards = try Self.strictValue(on: probe, key: "agyHookGuards")
+            if initFlag == nil && storeID == nil && writeNonce == nil && completed == nil && unconfirmed == nil && guards == nil {
+                return .empty
+            }
+            return .populated(
+                initFlag: initFlag,
+                storeID: storeID,
+                writeNonce: writeNonce,
+                completed: completed,
+                unconfirmed: unconfirmed,
+                guards: guards
+            )
+        } catch StrictReadError.busy {
+            throw StrictReadError.busy
+        } catch {
+            return .unavailable
+        }
+    }
+    func verifyOnDiskAgyMatches(
+        expectedStoreID: String,
+        expectedNonce: String,
+        expectedDigest: String,
+        digestBuilder: (String, String, String, String, String) -> String
+    ) throws -> OnDiskMatchResult {
+        switch try readOnDiskAgyState() {
+        case .populated(let initFlag, let storeID, let writeNonce, let completed, let unconfirmed, let guards):
+            guard initFlag == "true",
+                  let storeID, storeID == expectedStoreID,
+                  let writeNonce, writeNonce == expectedNonce,
+                  let completed, let unconfirmed, let guards,
+                  digestBuilder(storeID, writeNonce, completed, unconfirmed, guards) == expectedDigest else {
+                return .mismatch
+            }
+            return .matched
+        case .empty, .unavailable:
+            return .mismatch
+        }
+    }
+    func verifyOnDiskAgyBaselineIsEmpty() throws -> OnDiskMatchResult {
+        switch try readOnDiskAgyState() {
+        case .empty: return .matched
+        case .populated, .unavailable: return .mismatch
+        }
+    }
+    private func strictValueLocked(_ key: String) throws -> String? {
+        guard let statement = prepared("SELECT value FROM settings WHERE key = ?") else {
+            let code = sqlite3_errcode(db)
+            if code == SQLITE_BUSY || code == SQLITE_LOCKED { throw StrictReadError.busy }
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        defer { release(statement) }
+        bind(key, to: statement, at: 1)
+        let result = sqlite3_step(statement)
+        if result == SQLITE_DONE { return nil }
+        if result == SQLITE_BUSY || result == SQLITE_LOCKED { throw StrictReadError.busy }
+        guard result == SQLITE_ROW, sqlite3_column_type(statement, 0) == SQLITE_TEXT else {
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        let byteCount = Int(sqlite3_column_bytes(statement, 0))
+        if byteCount == 0 { return "" }
+        guard let raw = sqlite3_column_text(statement, 0) else {
+            throw StrictReadError.failed("승인 영수증 설정을 읽지 못했습니다.")
+        }
+        let data = Data(bytes: raw, count: byteCount)
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw StrictReadError.failed("승인 영수증 설정 형식이 올바르지 않습니다.")
+        }
+        return text
+    }
+    /// Strict settings lookup that reads the full `sqlite3_column_bytes` byte range (rejecting embedded NULs
+    /// and invalid UTF-8) and distinguishes an absent row (`nil`), transient busy/locked contention
+    /// (`StrictReadError.busy`), and other SQLite read errors (`StrictReadError.failed`).
+    func strictValue(_ key: String) throws -> String? {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        return try strictValueLocked(key)
+    }
+    private func strictExecuteLocked(_ sql: String, failureMessage: String) throws {
+        let rc = sqlite3_exec(db, sql, nil, nil, nil)
+        if rc == SQLITE_OK { return }
+        if rc == SQLITE_BUSY || rc == SQLITE_LOCKED { throw StrictReadError.busy }
+        throw StrictReadError.failed(failureMessage)
+    }
+    private func strictSetLocked(_ key: String, _ value: String) throws {
+        guard let statement = prepared("INSERT OR REPLACE INTO settings VALUES (?, ?)") else {
+            let code = sqlite3_errcode(db)
+            if code == SQLITE_BUSY || code == SQLITE_LOCKED { throw StrictReadError.busy }
+            throw StrictReadError.failed("설정을 저장하지 못했습니다.")
+        }
+        defer { release(statement) }
+        bind(key, to: statement, at: 1); bind(value, to: statement, at: 2)
+        let rc = sqlite3_step(statement)
+        if rc == SQLITE_DONE { return }
+        if rc == SQLITE_BUSY || rc == SQLITE_LOCKED { throw StrictReadError.busy }
+        throw StrictReadError.failed("설정을 저장하지 못했습니다.")
+    }
+    /// Atomically verifies the persisted 6-key `agy` state (`agyStoreID`, `agyWriteNonce`, receipts, guards)
+    /// inside a `BEGIN IMMEDIATE` transaction and against a `SQLITE_OPEN_READONLY` probe of `databasePath`
+    /// before unlinking the clean seal and committing new values with a fresh random `agyWriteNonce`.
+    /// Post-commit `SQLITE_OPEN_READONLY` verification cryptographically proves `self` wrote to the
+    /// live file currently at `databasePath` (without `lstat` TOCTOU or POSIX `open`/`close`).
+    func compareAndSetAgyValues(
+        completed: String,
+        unconfirmed: String,
+        guards: String,
+        requireEmptyBaseline: Bool,
+        expectedStoreID: String?,
+        expectedNonce: String?,
+        expectedDigest: String?,
+        expectedFileIdentity: (dev: UInt64, ino: UInt64)? = nil,
+        digestBuilder: (String, String, String, String, String) -> String,
+        unsealBeforeWrite: () -> AgyUnsealResult
+    ) throws -> AgyAtomicWriteOutcome {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        try strictExecuteLocked("BEGIN IMMEDIATE", failureMessage: "설정 또는 승인 기록 저장을 시작하지 못했습니다.")
+        var committed = false
+        defer { if !committed { _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
+        guard let preFileID = Self.agyTargetIdentity(at: databasePath),
+              expectedFileIdentity == nil || (preFileID.dev == expectedFileIdentity?.dev && preFileID.ino == expectedFileIdentity?.ino) else {
+            return .conflict
+        }
+        let existingInit = try strictValueLocked("agyHookGuardsInitialized")
+        let existingStoreID = try strictValueLocked("agyStoreID")
+        let existingNonce = try strictValueLocked("agyWriteNonce")
+        let existingCompleted = try strictValueLocked("agyApprovalReceipts")
+        let existingUnconfirmed = try strictValueLocked("agyUnconfirmedReceipts")
+        let existingGuards = try strictValueLocked("agyHookGuards")
+        let nextStoreID: String
+        if requireEmptyBaseline {
+            if existingInit != nil || existingStoreID != nil || existingNonce != nil ||
+                existingCompleted != nil || existingUnconfirmed != nil || existingGuards != nil {
+                return .conflict
+            }
+            guard try verifyOnDiskAgyBaselineIsEmpty() == .matched else {
+                return .conflict
+            }
+            nextStoreID = UUID().uuidString
+        } else {
+            guard existingInit == "true",
+                  let existingStoreID, !existingStoreID.isEmpty,
+                  let existingNonce, !existingNonce.isEmpty,
+                  let existingCompleted, let existingUnconfirmed, let existingGuards,
+                  let expectedStoreID, existingStoreID == expectedStoreID,
+                  let expectedNonce, existingNonce == expectedNonce,
+                  let expectedDigest,
+                  digestBuilder(existingStoreID, existingNonce, existingCompleted, existingUnconfirmed, existingGuards) == expectedDigest else {
+                return .conflict
+            }
+            guard try verifyOnDiskAgyMatches(
+                expectedStoreID: expectedStoreID,
+                expectedNonce: expectedNonce,
+                expectedDigest: expectedDigest,
+                digestBuilder: digestBuilder
+            ) == .matched else {
+                return .conflict
+            }
+            nextStoreID = existingStoreID
+        }
+        let nextNonce = UUID().uuidString
+        switch unsealBeforeWrite() {
+        case .unsealed:
+            break
+        case .conflict:
+            return .conflict
+        case .unreadable(let message):
+            return .unsealUnreadable(message)
+        case .failed(let message):
+            try strictSetLocked("agyStoreID", nextStoreID)
+            try strictSetLocked("agyWriteNonce", nextNonce)
+            try strictSetLocked("agyApprovalReceipts", completed)
+            try strictSetLocked("agyUnconfirmedReceipts", unconfirmed)
+            try strictSetLocked("agyHookGuards", guards)
+            try strictSetLocked("agyHookGuardsInitialized", "seal_unremovable")
+            try strictExecuteLocked("COMMIT", failureMessage: "agy 상태 무효화를 저장하지 못했습니다.")
+            committed = true
+            return .unsealFailed(message)
+        }
+        try strictSetLocked("agyStoreID", nextStoreID)
+        try strictSetLocked("agyWriteNonce", nextNonce)
+        try strictSetLocked("agyApprovalReceipts", completed)
+        try strictSetLocked("agyUnconfirmedReceipts", unconfirmed)
+        try strictSetLocked("agyHookGuards", guards)
+        try strictSetLocked("agyHookGuardsInitialized", "true")
+        try strictExecuteLocked("COMMIT", failureMessage: "설정 또는 승인 기록 저장에 실패했습니다.")
+        committed = true
+        guard let postFileID = Self.agyTargetIdentity(at: databasePath),
+              postFileID.dev == preFileID.dev, postFileID.ino == preFileID.ino else {
+            return .conflict
+        }
+        let newDigest = digestBuilder(nextStoreID, nextNonce, completed, unconfirmed, guards)
+        do {
+            guard try verifyOnDiskAgyMatches(
+                expectedStoreID: nextStoreID,
+                expectedNonce: nextNonce,
+                expectedDigest: newDigest,
+                digestBuilder: digestBuilder
+            ) == .matched else {
+                return .conflict
+            }
+            return .updated(storeID: nextStoreID, writeNonce: nextNonce, digest: newDigest, fileDev: postFileID.dev, fileIno: postFileID.ino)
+        } catch StrictReadError.busy {
+            return .postCommitBusy(storeID: nextStoreID, writeNonce: nextNonce, digest: newDigest, fileDev: postFileID.dev, fileIno: postFileID.ino)
+        }
+    }
+
+    /// Acquires a `BEGIN IMMEDIATE` SQLite write lock to serialize against external SQLite writers,
+    /// verifies target file identity (`stat(2)`), connection state, live `SQLITE_OPEN_READONLY`
+    /// on-disk state matching `(expectedStoreID, expectedNonce, expectedDigest)`, and external marker
+    /// absence, publishes the clean seal while holding the write lock, and re-verifies identity,
+    /// on-disk DB state, and markers afterwards (rolling back the seal on any conflict or error).
+    func sealAgyValuesIfMatching(
+        expectedStoreID: String,
+        expectedNonce: String,
+        expectedDigest: String,
+        expectedFileIdentity: (dev: UInt64, ino: UInt64)? = nil,
+        digestBuilder: (String, String, String, String, String) -> String,
+        verifyExternalMarkers: () throws -> Bool,
+        publishSeal: () throws -> Void,
+        verifyMarkersAfterSeal: () throws -> Bool,
+        rollbackSealOnConflict: () -> Void
+    ) throws -> AgySealOutcome {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        try strictExecuteLocked("BEGIN IMMEDIATE", failureMessage: "agy 봉인 검증 잠금을 획득하지 못했습니다.")
+        defer { _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        guard let preFileID = Self.agyTargetIdentity(at: databasePath),
+              expectedFileIdentity == nil || (preFileID.dev == expectedFileIdentity?.dev && preFileID.ino == expectedFileIdentity?.ino),
+              try verifyExternalMarkers() else {
+            return .conflict
+        }
+        let existingInit = try strictValueLocked("agyHookGuardsInitialized")
+        let existingStoreID = try strictValueLocked("agyStoreID")
+        let existingNonce = try strictValueLocked("agyWriteNonce")
+        let existingCompleted = try strictValueLocked("agyApprovalReceipts")
+        let existingUnconfirmed = try strictValueLocked("agyUnconfirmedReceipts")
+        let existingGuards = try strictValueLocked("agyHookGuards")
+        guard existingInit == "true",
+              let existingStoreID, existingStoreID == expectedStoreID,
+              let existingNonce, existingNonce == expectedNonce,
+              let existingCompleted, let existingUnconfirmed, let existingGuards,
+              digestBuilder(existingStoreID, existingNonce, existingCompleted, existingUnconfirmed, existingGuards) == expectedDigest else {
+            return .conflict
+        }
+        guard try verifyOnDiskAgyMatches(
+            expectedStoreID: expectedStoreID,
+            expectedNonce: expectedNonce,
+            expectedDigest: expectedDigest,
+            digestBuilder: digestBuilder
+        ) == .matched else {
+            return .conflict
+        }
+        try publishSeal()
+        do {
+            let postIdentityOK: Bool
+            if let postFileID = Self.agyTargetIdentity(at: databasePath),
+               postFileID.dev == preFileID.dev, postFileID.ino == preFileID.ino {
+                postIdentityOK = true
+            } else {
+                postIdentityOK = false
+            }
+            let onDiskOK = try verifyOnDiskAgyMatches(
+                expectedStoreID: expectedStoreID,
+                expectedNonce: expectedNonce,
+                expectedDigest: expectedDigest,
+                digestBuilder: digestBuilder
+            ) == .matched
+            let markersOK = try verifyMarkersAfterSeal()
+            if !postIdentityOK || !onDiskOK || !markersOK {
+                rollbackSealOnConflict()
+                return .conflict
+            }
+            return .sealed
+        } catch {
+            rollbackSealOnConflict()
+            throw error
+        }
     }
     public func set(_ key: String, _ value: String) throws {
         connectionLock.lock(); defer { connectionLock.unlock() }

@@ -21,6 +21,7 @@ import AutoApproveCore
     @State private var keepAwakeError: String?
     @State private var mouseActivityError: String?
     @State private var codexProgressError:String?
+    @State private var agyHoldResetError: String?
     @State private var terminalWindowSharingAllowed = false
     @State private var screenControlAllowed=false
     @State private var terminalInputStatus = TerminalInputStatus.notInstalled
@@ -154,8 +155,25 @@ import AutoApproveCore
                     screenSection(.orca, icon: "square.grid.2x2",
                         text: "Orca에 포함된 명령줄 도구로 각 터미널의 현재 화면을 읽고 해당 터미널에만 승인 입력을 전달합니다. 별도 권한은 필요하지 않으며 Orca가 실행 중이어야 합니다. tmux 안의 세션은 위의 tmux 연결을 사용합니다.")
                     Divider()
-                    section("Antigravity (agy)", icon: "terminal", status: agyInstalled ? "훅 설치됨" : "훅 미설치") {
+                    section("Antigravity (agy)", icon: "terminal", status: engine.snapshot.health.agyHoldReason != nil ? "자동 승인 보류됨" : (agyInstalled ? "훅 설치됨" : "훅 미설치")) {
                         Text("실행 중인 agy 터미널의 대화 ID와 작업 상태를 세션 그룹에 연결합니다.")
+                        if let agyHold = engine.snapshot.health.agyHoldReason {
+                            Label(agyHold, systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            Button("agy 자동 승인 보류 해제") {
+                                do {
+                                    try engine.resetAgyApprovalHold()
+                                    agyHoldResetError = nil
+                                    notice = "agy 자동 승인 보류를 해제했습니다. 열려 있는 agy 세션은 다음 대기 상태 확인 후 자동 승인이 적용됩니다."
+                                } catch {
+                                    agyHoldResetError = error.localizedDescription
+                                }
+                            }
+                            .help("이전 비정상 종료나 저장 오류로 보류된 agy 자동 승인을 초기화하고 다시 활성화합니다. 기존에 열려 있던 승인 창은 자동으로 승인하지 않습니다.")
+                            if let agyHoldResetError {
+                                Text(agyHoldResetError).foregroundStyle(.red).font(.caption).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         Button(agyInstalled ? "agy 훅 제거" : "agy 훅 설치") {
                             do {
                                 try AgyHookInstaller.update(executable: agyInstalled ? nil : helper, home: engine.paths.directory.path)
