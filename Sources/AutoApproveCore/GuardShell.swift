@@ -13,6 +13,9 @@ struct GuardShellWord {
     /// When set, every unknown expansion is replaced with this value. Used to ask whether
     /// an unresolvable operand could name a protected path, never to authorize one.
     @TaskLocal static var speculative: String?
+    /// Variables whose value is a glob pattern (a `for` item such as `*.pyc`). Quoting
+    /// does not protect them: each value the loop takes is an existing matching name.
+    @TaskLocal static var patternVariables: [String: String] = [:]
     var text = ""
     var parts: [Part] = []
     var hasPattern = false
@@ -83,6 +86,10 @@ struct GuardShellWord {
                     guard !Self.rebound.contains("PWD") else { return nil }; replacement = cwd
                 default:
                     if let name = Self.variableName(expansion), let known = Self.variables[name] {
+                        if let glob = Self.patternVariables[name] {
+                            value += known; pattern += glob; globbing = true
+                            continue
+                        }
                         replacement = known; assigned = true
                     } else if let guess = Self.speculative {
                         replacement = guess; assigned = true

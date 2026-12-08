@@ -108,8 +108,12 @@ enum FileDeletionCommand {
         var current: String
         var stack: [String] = []
         var variables: [String: String] = [:]
+        /// Glob patterns of loop variables taken from a pattern item such as `*.pyc`.
+        var patterns: [String: String] = [:]
 
-        func evaluate<T>(_ body: () -> T) -> T { Word.$variables.withValue(variables, operation: body) }
+        func evaluate<T>(_ body: () -> T) -> T {
+            Word.$variables.withValue(variables) { Word.$patternVariables.withValue(patterns, operation: body) }
+        }
 
         func after(_ command: [Word]) -> Self {
             guard let name = command.first?.text else { return self }
@@ -126,29 +130,59 @@ enum FileDeletionCommand {
 
         /// Applies `NAME=value` words of an assignment-only command. A name outside
         /// `trackable`, or a value that is not a plain literal path, stays unknown.
-        func assigning(_ assignments: [(name: String, word: Word)], trackable: Set<String>, failed: Bool = false) -> Self {
+        func assigning(_ assignments: [(name: String, word: Word)], trackable: Set<String>) -> Self {
             var result = self
             for (name, word) in assignments {
                 result.variables[name] = nil
+                result.patterns[name] = nil
                 guard trackable.contains(name) else { continue }
                 let operand = word.removingOptionPrefix(name + "=")
                 if FileDeletionCommand.isFreshTemporary(operand) {
-                    // A failed `mktemp` prints nothing, so the name is then empty.
-                    result.variables[name] = failed ? "" : FileDeletionCommand.freshTemporaryPath
+                    result.variables[name] = FileDeletionCommand.freshTemporaryPath
                     continue
                 }
-                guard let value = Word.$variables.withValue(result.variables, operation: {
-                          operand.resolve(cwd: current)
-                      }),
+                guard let value = result.evaluate({ operand.resolve(cwd: current) }),
                       !value.text.contains("~"), !value.text.contains("\n") else { continue }
                 result.variables[name] = value.text
             }
+            return result
+        }
+
+        /// One state per item of `for NAME in items`, or nil when an item has no known value.
+        func iterating(_ name: String, over items: ArraySlice<Word>) -> [Self]? {
+            var values: [(text: String, pattern: String?)] = []
+            for item in items {
+                guard let value = evaluate({ item.resolve(cwd: current) }), !value.text.isEmpty,
+                      !value.text.contains("~"), !value.text.contains("\n") else { return nil }
+                values.append(value)
+            }
+            return values.map { value in
+                var result = self
+                result.variables[name] = value.text
+                result.patterns[name] = value.pattern
+                return result
+            }
+        }
+
+        /// A path that skipped the only assignment of these names leaves them unset (empty).
+        func unsetting(_ names: [String]) -> Self {
+            var result = self
+            for name in names where result.variables[name] == nil { result.variables[name] = "" }
+            return result
+        }
+
+        func forgetting(_ name: String) -> Self {
+            var result = self
+            result.variables[name] = nil
+            result.patterns[name] = nil
             return result
         }
     }
 
     /// Stand-in for the entry `mktemp` creates. The real name is new and unique, so
     /// removing it cannot touch existing data; `..` from it still reaches the temp root.
+    /// A failed `mktemp` is not modelled: it leaves the name empty only when the system
+    /// cannot create a temporary file at all.
     static let freshTemporaryPath = "/private/tmp/autoapprove-mktemp.fresh"
 
     /// `$(mktemp …)` or `` `mktemp …` `` as the whole value, with nothing else in the substitution.
@@ -167,6 +201,13 @@ enum FileDeletionCommand {
     }
 
     private static let compoundStarts: Set<String> = ["if", "for", "while", "until", "case", "select"]
+    /// Reserved words that can precede a simple command on the same line (`do rm x`, `then X=1`).
+    private static let leadingKeywords: Set<String> = ["do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"]
+
+    /// The simple command after any leading reserved words.
+    private static func simpleCommand(_ words: [Word]) -> [Word] {
+        Array(words.drop { !$0.quoted && leadingKeywords.contains($0.text) })
+    }
     private static let compoundEnds: Set<String> = ["fi", "done", "esac"]
     /// Builtins that can bind or rebind shell variables in ways the lexer does not model.
     private static let opaqueBinders: Set<String> = ["eval", "source", ".", "read", "readarray", "mapfile", "declare",
@@ -202,34 +243,52 @@ enum FileDeletionCommand {
         return assignments.isEmpty || !rest.isEmpty ? nil : assignments
     }
 
-    /// Names bound exactly once by a plain assignment, when nothing else in the source can rebind them.
-    private static func trackableVariables(_ commands: [GuardShell.Command], source: String) -> Set<String> {
-        var counts: [String: Int] = [:]
-        for (index, command) in commands.enumerated() {
-            let (assignments, rest) = leadingAssignments(command.words)
+    /// Names bound exactly once, by a plain assignment (`assigned`) or by one `for NAME in`
+    /// loop (`loops`), when nothing else in the source can rebind them.
+    private static func trackableVariables(_ commands: [GuardShell.Command], source: String) -> (assigned: Set<String>, loops: Set<String>) {
+        var counts: [String: Int] = [:], loops: [String: Int] = [:]
+        for command in commands {
+            let simple = simpleCommand(command.words)
+            let (assignments, rest) = leadingAssignments(simple)
             for (name, _) in assignments { counts[name, default: 0] += 1 }
             var words = rest
             if let first = words.first?.text {
-                if opaqueBinders.contains(first) || (first == "printf" && words.contains(where: { $0.text.hasPrefix("-v") })) { return [] }
-                // `name() { ... }` reaches the lexer as `name` followed by an empty `()` group.
-                if command.end == .openGroup, words.count == 1, index + 1 < commands.count,
-                   commands[index + 1].words.isEmpty, commands[index + 1].end == .closeGroup { return [] }
+                if opaqueBinders.contains(first) || (first == "printf" && words.contains(where: { $0.text.hasPrefix("-v") })) { return ([], []) }
                 if first == "export" {
                     words = words.dropFirst()
-                    guard !words.contains(where: { $0.text.hasPrefix("-") }) else { return [] }
+                    guard !words.contains(where: { $0.text.hasPrefix("-") }) else { return ([], []) }
                     for (name, _) in leadingAssignments(Array(words)).assignments { counts[name, default: 0] += 1 }
                 }
             }
+            let loop = loopItems(command)
             for (offset, word) in command.words.enumerated() where ["for", "select"].contains(word.text) {
-                if offset + 1 < command.words.count { counts[command.words[offset + 1].text, default: 0] += 2 }
+                guard offset + 1 < command.words.count else { continue }
+                let name = command.words[offset + 1].text
+                counts[name, default: 0] += 2
+                loops[name, default: 0] += loop?.name == name && word.text == "for" ? 1 : 2
             }
         }
-        if counts["IFS"] != nil || counts["CDPATH"] != nil { return [] }
+        if counts["IFS"] != nil || counts["CDPATH"] != nil { return ([], []) }
         let defaults = try! NSRegularExpression(pattern: #"\$\{([A-Za-z_]\w*):?[=]"#)
         for match in defaults.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
             if let range = Range(match.range(at: 1), in: source) { counts[String(source[range]), default: 0] += 2 }
         }
-        return Set(counts.filter { $0.value == 1 && !["HOME", "PWD", "OLDPWD"].contains($0.key) }.keys)
+        let reserved: Set<String> = ["HOME", "PWD", "OLDPWD"]
+        let assigned = Set(counts.filter { $0.value == 1 && !reserved.contains($0.key) }.keys)
+        // A loop name is followed only when its single `for` is the only thing that binds it.
+        let loopNames = Set(loops.filter { $0.value == 1 && counts[$0.key] == 2 && !reserved.contains($0.key) }.keys)
+        return (assigned, loopNames)
+    }
+
+    /// `for NAME in item...` written as its own command (the body starts after `;` or a newline).
+    private static func loopItems(_ command: GuardShell.Command) -> (name: String, items: ArraySlice<Word>)? {
+        let words = Array(command.words.drop { !$0.quoted && $0.text != "for" && leadingKeywords.contains($0.text) })
+        guard words.count >= 3, words[0].text == "for", !words[0].quoted, words[2].text == "in", !words[2].quoted,
+              !words[1].quoted, !words[1].hasExpansion,
+              words[1].text.range(of: #"^[A-Za-z_]\w*$"#, options: .regularExpression) != nil,
+              command.substitutions.isEmpty, command.end == .sequence,
+              !words.dropFirst(3).contains(where: { ["do", "done", ";"].contains($0.text) }) else { return nil }
+        return (words[1].text, words.dropFirst(3))
     }
 
     private static func absolute(_ path: String, cwd: String) -> String? {
@@ -258,20 +317,25 @@ enum FileDeletionCommand {
         }
         // A nested script (substitution, `sh -c`, heredoc for another interpreter) starts
         // without the outer variables: only an exported value would reach a child process.
-        let trackable = trackableVariables(commands, source: source)
+        let (trackable, loops) = trackableVariables(commands, source: source)
         return GuardShellWord.$rebound.withValue(rebound) {
             GuardShellWord.$variables.withValue([:]) {
-                commandRisk(commands, cwd: cwd, depth: depth, keepUnresolvedWrites: keepUnresolvedWrites, trackable: trackable)
+                GuardShellWord.$patternVariables.withValue([:]) {
+                    commandRisk(commands, cwd: cwd, depth: depth, keepUnresolvedWrites: keepUnresolvedWrites,
+                                trackable: trackable, loops: loops)
+                }
             }
         }
     }
 
     private static func commandRisk(_ commands: [GuardShell.Command], cwd: String, depth: Int, keepUnresolvedWrites: Bool,
-                                     trackable: Set<String>) -> SystemCommandRisk? {
+                                     trackable: Set<String>, loops: Set<String>) -> SystemCommandRisk? {
         var active: Set<Directories> = [Directories(current: cwd)]
         var skippedSuccess = Set<Directories>(), skippedFailure = Set<Directories>()
         var groupStack: [Set<Directories>] = []
         var compound = 0, previousEnd = GuardShell.End.sequence
+        // Loop names bound by an open `for`, with the nesting level its `done` returns to.
+        var openLoops: [(name: String, level: Int)] = []
         var result: SystemCommandRisk?
         // Switching directories can succeed or fail. Bound branch growth without losing
         // the guard on relative operands in commands with many alternatives.
@@ -294,19 +358,45 @@ enum FileDeletionCommand {
                 }
             } }
             let first = command.words.first?.text
-            if let first, ["cd", "pushd", "popd"].contains(first) {
-                success = bounded(Set(active.map { $0.after(command.words) }))
+            let simple = simpleCommand(command.words)
+            if let head = simple.first?.text, ["cd", "pushd", "popd"].contains(head) {
+                let moved = Set(active.map { $0.after(simple) })
+                // Inside `if` or a loop body the directory change may not run.
+                success = bounded(compound > 0 || simple.count != command.words.count ? moved.union(active) : moved)
             } else if groupStack.isEmpty, compound == 0, !trackable.isEmpty, previousEnd != .pipe,
                       ![.pipe, .background, .openGroup].contains(command.end),
                       let assignments = assignmentOnly(command),
                       command.substitutions.count == assignments.filter({ isFreshTemporary($0.word.removingOptionPrefix($0.name + "=")) }).count {
-                // A literal assignment cannot fail; one from `mktemp` fails with an empty value.
+                // Neither a literal assignment nor `mktemp` is treated as failing.
                 success = bounded(Set(active.map { $0.assigning(assignments, trackable: trackable) }))
-                failure = command.substitutions.isEmpty ? success
-                    : bounded(Set(active.map { $0.assigning(assignments, trackable: trackable, failed: true) }))
+                failure = success
+                let names = assignments.map(\.name).filter(trackable.contains)
+                skippedSuccess = Set(skippedSuccess.map { $0.unsetting(names) })
+                skippedFailure = Set(skippedFailure.map { $0.unsetting(names) })
+            } else if let (name, items) = loopItems(command), loops.contains(name) {
+                // The body runs once per item; past 16 states every name becomes unknown.
+                var states = Set<Directories>(), known = true
+                for directory in active {
+                    guard let each = directory.iterating(name, over: items) else { known = false; break }
+                    states.formUnion(each)
+                }
+                success = known ? bounded(states) : Set(active.map { $0.forgetting(name) })
+                failure = success
+                openLoops.append((name, compound))
             }
-            if let first, compoundStarts.contains(first) { compound += 1 }
-            if let first, compoundEnds.contains(first) { compound = max(0, compound - 1) }
+            let reserved = command.words.prefix { !$0.quoted && leadingKeywords.contains($0.text) } + simple.prefix(1)
+            compound += reserved.filter { !$0.quoted && compoundStarts.contains($0.text) }.count
+            if let first, compoundEnds.contains(first) {
+                compound = max(0, compound - 1)
+                // After `done` the name keeps the last item or, for an empty list, its old value.
+                while let loop = openLoops.last, loop.level >= compound {
+                    openLoops.removeLast()
+                    success = Set(success.map { $0.forgetting(loop.name) })
+                    failure = Set(failure.map { $0.forgetting(loop.name) })
+                    skippedSuccess = Set(skippedSuccess.map { $0.forgetting(loop.name) })
+                    skippedFailure = Set(skippedFailure.map { $0.forgetting(loop.name) })
+                }
+            }
             previousEnd = command.end
             let succeeded = bounded(success.union(skippedSuccess))
             let failed = bounded(failure.union(skippedFailure))
