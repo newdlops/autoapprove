@@ -444,6 +444,7 @@ extension ApprovalTests {
         try engine.setAutomatic(safetyClaude.key, enabled: true)
         let ordinary = [
             "grep -n sudo README.md | head -5",
+            "D=$(mktemp -d \"${TMPDIR:-/var/tmp}/probe.XXXX\"); echo $D; cat > $D/q.py <<'EOF'\nprint(1)\nEOF\ncd /tmp && gcloud compute ssh fixture-host --command \"sudo docker exec -i fixture .venv/bin/python manage.py shell\" < $D/q.py 2>&1 | grep -v \"NumPy\\|^$\"; rm -rf $D; echo \"removed $D\"",
             "rg -n 'uses sudo here' scripts",
             "python3 tools/report.py # reads the sudo examples",
             "cat <<'TEXT' > report.txt\nExample: sudo id\nTEXT",

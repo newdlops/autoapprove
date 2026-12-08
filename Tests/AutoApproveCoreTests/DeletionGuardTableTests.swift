@@ -211,6 +211,15 @@ extension ApprovalTests {
                   "G=/Users/guard-fixture/work/proj/wt; cd $G; find feat-* -name '__pycache__' -prune -exec rm -rf {} +"),
             .init("assigned protected", .osPath, "D=/System; rm -rf $D/Library", "R=/etc; cd $R && rm fixture"),
             .init("assigned workdir", .workdir, "P=/Users/guard-fixture/work/proj; rm -rf $P", "X='*'; rm -rf $X"),
+            // `mktemp` creates a new entry, so removing what it named cannot destroy existing data.
+            .init("fresh temporary", nil,
+                  "D=$(mktemp -d \"${TMPDIR:-/var/tmp}/esig.XXXX\"); echo $D; cat > $D/q.py <<'EOF'\nprint(1)\nEOF\npython3 $D/q.py | grep -v x; rm -rf $D; echo \"removed $D\"",
+                  "D=$(mktemp -d) && rm -rf \"$D\"",
+                  "D=$(mktemp -d); cat > $D/q.py <<'EOF'\nprint(1)\nEOF\ncd /Users/guard-fixture/work/proj && gcloud compute ssh fixture-host --command \"sudo docker exec -i fixture .venv/bin/python manage.py shell\" < $D/q.py 2>&1 | grep -v x; rm -rf $D; echo \"removed $D\"", "F=`mktemp`; rm -f $F", "D=$(mktemp -d -t probe); cd $D && rm -rf build; rm -rf $D"),
+            .init("fresh temporary misuse", .osPath, "D=$(mktemp -d); rm -rf $D/../../etc"),
+            .init("fresh temporary failure", .osPath, "D=$(mktemp -d); rm -rf \"$D\"/*"),
+            .init("computed value keeps review", .unresolved, "D=$(mktemp -d; echo /); rm -rf $D", "D=$(mktemp -d)$(pwd); rm -rf $D/",
+                  "D=$(mktemp -d); D=/; rm -rf $D/", "D=$(echo /); rm -rf $D/"),
             // Anything that may rebind the name, or run the assignment elsewhere, keeps it unknown.
             .init("rebinding keeps review", .unresolved, "X=/private/tmp/a; X=/; rm -rf $X",
                   "f() { X=/private/tmp/a; }; rm -rf $X/", "true || X=/private/tmp/a; rm -rf $X/",

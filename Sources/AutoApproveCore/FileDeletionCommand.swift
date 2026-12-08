@@ -126,19 +126,44 @@ enum FileDeletionCommand {
 
         /// Applies `NAME=value` words of an assignment-only command. A name outside
         /// `trackable`, or a value that is not a plain literal path, stays unknown.
-        func assigning(_ assignments: [(name: String, word: Word)], trackable: Set<String>) -> Self {
+        func assigning(_ assignments: [(name: String, word: Word)], trackable: Set<String>, failed: Bool = false) -> Self {
             var result = self
             for (name, word) in assignments {
                 result.variables[name] = nil
-                guard trackable.contains(name),
-                      let value = Word.$variables.withValue(result.variables, operation: {
-                          word.removingOptionPrefix(name + "=").resolve(cwd: current)
+                guard trackable.contains(name) else { continue }
+                let operand = word.removingOptionPrefix(name + "=")
+                if FileDeletionCommand.isFreshTemporary(operand) {
+                    // A failed `mktemp` prints nothing, so the name is then empty.
+                    result.variables[name] = failed ? "" : FileDeletionCommand.freshTemporaryPath
+                    continue
+                }
+                guard let value = Word.$variables.withValue(result.variables, operation: {
+                          operand.resolve(cwd: current)
                       }),
                       !value.text.contains("~"), !value.text.contains("\n") else { continue }
                 result.variables[name] = value.text
             }
             return result
         }
+    }
+
+    /// Stand-in for the entry `mktemp` creates. The real name is new and unique, so
+    /// removing it cannot touch existing data; `..` from it still reaches the temp root.
+    static let freshTemporaryPath = "/private/tmp/autoapprove-mktemp.fresh"
+
+    /// `$(mktemp …)` or `` `mktemp …` `` as the whole value, with nothing else in the substitution.
+    private static func isFreshTemporary(_ word: Word) -> Bool {
+        let parts = word.parts.filter { if case .text("", _) = $0 { return false }; return true }
+        guard parts.count == 1, case .expansion(let text, _) = parts[0] else { return false }
+        let body: Substring
+        if text.hasPrefix("$("), text.hasSuffix(")") { body = text.dropFirst(2).dropLast() }
+        else if text.count > 1, text.hasPrefix("`"), text.hasSuffix("`") { body = text.dropFirst().dropLast() }
+        else { return false }
+        let commands = GuardShell.commands(String(body))
+        guard commands.count == 1, let command = commands.first, !command.incomplete, !command.hadRedirect,
+              command.substitutions.isEmpty, command.end == .sequence, let first = command.words.first,
+              !first.hasExpansion, ["mktemp", "/usr/bin/mktemp"].contains(first.text) else { return false }
+        return true
     }
 
     private static let compoundStarts: Set<String> = ["if", "for", "while", "until", "case", "select"]
@@ -273,10 +298,12 @@ enum FileDeletionCommand {
                 success = bounded(Set(active.map { $0.after(command.words) }))
             } else if groupStack.isEmpty, compound == 0, !trackable.isEmpty, previousEnd != .pipe,
                       ![.pipe, .background, .openGroup].contains(command.end),
-                      command.substitutions.isEmpty, let assignments = assignmentOnly(command) {
-                // A literal assignment cannot fail, so it only changes the state that continues.
+                      let assignments = assignmentOnly(command),
+                      command.substitutions.count == assignments.filter({ isFreshTemporary($0.word.removingOptionPrefix($0.name + "=")) }).count {
+                // A literal assignment cannot fail; one from `mktemp` fails with an empty value.
                 success = bounded(Set(active.map { $0.assigning(assignments, trackable: trackable) }))
-                failure = success
+                failure = command.substitutions.isEmpty ? success
+                    : bounded(Set(active.map { $0.assigning(assignments, trackable: trackable, failed: true) }))
             }
             if let first, compoundStarts.contains(first) { compound += 1 }
             if let first, compoundEnds.contains(first) { compound = max(0, compound - 1) }
