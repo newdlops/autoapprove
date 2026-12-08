@@ -120,7 +120,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
         if inspectOperands {
             operandRisk = GuardPaths.current.withRequestIfNeeded(cwd) {
                 let patch = FileDeletionCommand.patchRisk(command, cwd: cwd)
-                let keepUnresolvedWrites = matches(command, protectedWritePathPattern) && matches(command, writePattern)
+                // System write locations are root-owned or on the sealed system volume. Without
+                // sudo an unknown destination cannot be one of them, even if the text names one.
+                let keepUnresolvedWrites = matches(command, #"(?i)(?:^|[\s;&|])(?:/usr/bin/|/bin/)?sudo\b"#)
+                    && matches(command, protectedWritePathPattern) && matches(command, writePattern)
                 let shell = FileDeletionCommand.commandRisk(command, cwd: cwd, keepUnresolvedWrites: keepUnresolvedWrites)
                 if let block = [patch, shell].compactMap({ $0 }).first(where: \.blocksAutomatically) { return block }
                 return shell?.kind == .fileDeletion ? patch ?? shell : shell ?? patch
@@ -128,7 +131,10 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             if operandRisk?.blocksAutomatically == true { return operandRisk }
         }
         if isReadOnly(command) { return operandRisk }
-        if matches(command, #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#) {
+        let services = Set(allMatches(command, #"(?i)\blaunchctl\s+(?:bootstrap|bootout|load|unload|enable|disable|kickstart|submit|setenv|unsetenv|config)\b|\bcrontab\s+|\b(?:systemctl|service)\s+(?:enable|disable|start|stop|restart)\b"#)
+            .compactMap { $0.split(whereSeparator: \.isWhitespace).first.map { String($0).lowercased() } })
+        // In a complete Bash command, a scheduler name inside code or a document is not the command.
+        if services.contains(where: { !claudeBash || !GuardShell.isOnlyData($0, in: command) }) {
             return Self(.service, target: command)
         }
         func targetsStartup() -> Bool {
@@ -376,6 +382,11 @@ public struct SystemCommandRisk: Codable, Equatable, Sendable {
             return text.range(of: pattern, options: .regularExpression) != nil
         }
         return expression.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
+    }
+    private static func allMatches(_ text: String, _ pattern: String) -> [String] {
+        guard let expression = compiledPatterns[pattern] ?? (try? NSRegularExpression(pattern: pattern)) else { return [] }
+        return expression.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text))
+            .compactMap { Range($0.range, in: text).map { String(text[$0]) } }
     }
     private static func isReadOnly(_ text: String) -> Bool {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)

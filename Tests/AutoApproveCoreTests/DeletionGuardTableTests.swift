@@ -81,9 +81,9 @@ extension ApprovalTests {
             .init("3", nil, "rm -rf ../proj-wt-b"),
             .init("4", .workdir, "rm -rf wt/busy"),
             .init("5", .workdir, "rm -rf wt"),
-            .init("6", .unresolved, #"work=/private/tmp/x-work; unlink "$work/.runtime/link"; git worktree remove "$work""#),
+            .init("6", nil, #"work=/private/tmp/x-work; unlink "$work/.runtime/link"; git worktree remove "$work""#),
             .init("7", .unresolved, #"git worktree remove "$work"; rm -rf "$work""#),
-            .init("8", .unresolved, #"rm -rf "$(git rev-parse --show-toplevel)/wt/feat-a""#),
+            .init("8", nil, #"rm -rf "$(git rev-parse --show-toplevel)/wt/feat-a""#),
             .init("9", .unresolved, #"for d in wt/*; do rm -rf "$d"; done"#),
             .init("10", .unresolved, #"test -n "$WT" && rm -rf -- "$WT""#),
             .init("11", nil, "rm -rf ~/proj-wt"),
@@ -94,7 +94,7 @@ extension ApprovalTests {
             .init("14", .unresolved, #"rm -rf "${DIR:?}"/*"#),
             .init("15", .unresolved, #"rm -rf "$PREFIX/usr""#),
             .init("16", .unresolved, #"rm -rf "$HOME/$NAME""#),
-            .init("17", .unresolved, #"rm -rf "$HOME/.codex/worktrees/$ID/proj""#),
+            .init("17", nil, #"rm -rf "$HOME/.codex/worktrees/$ID/proj""#),
             .init("18", nil, #"rm -rf "$PWD/build""#),
             .init("19", .workdir, #"rm -rf "$PWD""#),
 
@@ -111,14 +111,14 @@ extension ApprovalTests {
             .init("30", nil, "rm -rf ~/work/x-wt-*/build"),
 
             .init("31", nil, "cd ~/work/proj; rm -rf wt/feat-a", cwd: GuardTestFiles.home),
-            .init("32", .unresolved, #"cd "$REPO" && rm -rf wt/feat-a"#),
+            .init("32", nil, #"cd "$REPO" && rm -rf wt/feat-a"#),
             .init("33", .unresolved, #"cd "$REPO" && rm -rf ."#),
             .init("34", nil, "rm -rf wt/feat-a > /private/tmp/x.log 2>&1"),
             .init("35", nil, "pushd wt; rm -rf feat-a; popd"),
             .init("36", .stdinTargets, "ls -d ../x-wt-* | xargs rm -rf"),
             .init("37", .unresolved, #"python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" wt/feat-a"#),
             .init("38", .osPath, #"python3 -c 'import os; os.unlink("/etc/fixture")'"#),
-            .init("39", .unresolved, "rm -rf wt/feat-a", cwd: ""),
+            .init("39", nil, "rm -rf wt/feat-a", cwd: ""),
             .init("40", .unresolved, "rm -rf .", cwd: ""),
 
             .init("41", .osPath, "rm -rf /usr/bin/x", "rm -rf /Library/x", "rm /System/Library/fixture"),
@@ -201,7 +201,33 @@ extension ApprovalTests {
             .init("effective cwd OS priority", .osPath, #"cd /etc && rm -rf "$PWD""#),
             .init("workdir conditional", .workdir, "find wt -name '*.log' -delete"),
             .init("inactive repo partial cleanup", nil, "find ~/work/other-repo -name '*.log' -delete", "rm -f ~/work/other-repo/.git/index.lock"),
-            .init("unlink leaf", nil, "unlink links/system", "rm -f links/system")
+            .init("unlink leaf", nil, "unlink links/system", "rm -f links/system"),
+
+            // A name assigned once to a literal earlier in the same command is followed.
+            .init("assigned scratch", nil, "S=/private/tmp/x-scratch; rm -f $S/t.txt $S/c.txt",
+                  "SP=/private/tmp/x-scratch && cat > $SP/a.py <<'EOF'\nprint(1)\nEOF\npython3 $SP/a.py; rm -f $SP/a.py",
+                  "S=/private/tmp/x && W=$S/wt_try && rm -rf $W/node_modules",
+                  "export T=/private/tmp/x-scratch; rm -rf \"$T/out\"",
+                  "G=/Users/guard-fixture/work/proj/wt; cd $G; find feat-* -name '__pycache__' -prune -exec rm -rf {} +"),
+            .init("assigned protected", .osPath, "D=/System; rm -rf $D/Library", "R=/etc; cd $R && rm fixture"),
+            .init("assigned workdir", .workdir, "P=/Users/guard-fixture/work/proj; rm -rf $P", "X='*'; rm -rf $X"),
+            // Anything that may rebind the name, or run the assignment elsewhere, keeps it unknown.
+            .init("rebinding keeps review", .unresolved, "X=/private/tmp/a; X=/; rm -rf $X",
+                  "f() { X=/private/tmp/a; }; rm -rf $X/", "true || X=/private/tmp/a; rm -rf $X/",
+                  "(X=/private/tmp/a); rm -rf $X/", "X=/private/tmp/a & rm -rf $X/",
+                  "if true; then X=/private/tmp/a; fi; rm -rf $X/", "read X; rm -rf $X/",
+                  "for X in /private/tmp/a; do :; done; rm -rf $X/", "X=/private/tmp/a; eval 'X=/'; rm -rf $X/",
+                  "X=/private/tmp/a; bash -c 'rm -rf $X/*'", "X=\"a /\"; rm -rf $X"),
+            // An unknown value is held only when a plausible value names a protected path.
+            .init("unknown concrete leaf", nil, "rm -f $S/t.txt", "rm -rf \"$W/node_modules\"", "rm -f /tmp/probe.$$",
+                  "cd \"$R\" && cp a _base.py && rm -f _base.py"),
+            // Without sudo an unknown destination cannot be a root-owned system path.
+            .init("unprivileged opaque write", nil,
+                  "python3 - <<'EOF'\nfont = '/System/Library/Fonts/Fixture.ttc'\ns = open(p).read().replace('a', 'b')\nopen(p, 'w').write(s)\nEOF",
+                  "S=/private/tmp/x; cat > $S/sample.py <<'EOF'\nfont = '/System/Library/Fonts/Fixture.ttc'\nEOF"),
+            .init("privileged opaque write", .privileged, #"sudo cp fixture "$DEST/etc/x""#),
+            .init("unknown wide", .unresolved, "rm -rf $X", "rm -rf $X/*", "rm -rf \"$X/Library\"", "cd \"$R\" && rm -rf *")
+
         ]
         try GuardPaths.$current.withValue(GuardTestFiles.context) {
             var differences: [String] = []

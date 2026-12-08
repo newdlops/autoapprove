@@ -450,7 +450,14 @@ extension ApprovalTests {
             "bash -c 'grep -n sudo README.md'",
             "python3 - <<'PY'\nfrom pathlib import Path\nline = Path('sample.txt').read_text()\nif ' sudo ' in line:\n    print('found sudo example')\nPY",
             #"python3 -c 'print("sample sudo output")'"#,
-            "python3 - <<'PY'\nfrom pathlib import Path\ntext = Path('sample').read_text()\nhits = text.count(' sudo ')\nprint(hits)\nPath('report').write_text('found sudo example')\nPY"
+            "python3 - <<'PY'\nfrom pathlib import Path\ntext = Path('sample').read_text()\nhits = text.count(' sudo ')\nprint(hits)\nPath('report').write_text('found sudo example')\nPY",
+            // The command string runs on the remote host.
+            #"gcloud compute ssh vm --zone z --command "cd /var/log && sudo grep -c x app.log" 2>&1 | grep -v Warn | cut -c1-160"#,
+            "ssh fixture-host 'sudo docker ps' | sort | uniq",
+            // Leading assignments and text edits of documents that mention sudo.
+            #"B=$(base64 -i q.py) && gcloud compute ssh vm --command "echo $B | base64 -d > /tmp/q.py; sudo docker cp /tmp/q.py app:/tmp/q.py""#,
+            "python3 - <<'E'\np='.github/workflows/test.yaml'\ns=open(p).read()\nold='''      - run: sudo apt-get install -y x\n'''\nassert s.count(old) == 1\nopen(p,'w').write(s.replace(old, ''))\nE",
+            "docker exec -i app sh -c 'sudo ls /root'"
         ]
         for command in ordinary {
             let now = Date()
@@ -473,11 +480,28 @@ extension ApprovalTests {
             "rg --pre sudo README", "grep -n sudo README | sh", "bash -c 'true; sudo id'",
             "bash <<'SH'\n sudo id\nSH", "cat <<TEXT\n$( sudo id )\nTEXT",
             #"python3 -c 'import os; os.system(" sudo id")'"#,
-            "python3 - <<'PY'\ninvoke(' sudo id')\nPY",
+            "python3 - <<'PY'\nfrom tasks import invoke\ninvoke(' sudo id')\nPY",
             "python3 - <<'PY'\nfrom os import system as print\nprint(' sudo id')\nPY",
-            "sh <<< ' sudo id'", "rg 'mentions sudo"
+            "sh <<< ' sudo id'", "rg 'mentions sudo",
+            "ssh fixture-host echo sudo id | sh", "ssh -o 'ProxyCommand sudo nc %h %p' fixture-host ls",
+            "gcloud compute ssh vm --command 'cd /tmp && sudo id' | python3 -",
+            "python3 - <<'PY'\nimport os\nos.system(' sudo id')\nPY",
+            "python3 - <<'PY'\nx = f\"{__import__('os').system(' sudo id')}\"\nPY"
         ] {
             try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": command])?.rule, .privileged, command)
+        }
+        // Scheduler names inside code or documents are not the crontab command.
+        for command in [
+            ".venv/bin/python -I -c \"\nfrom celery.schedules import crontab\nprint(crontab(hour=3, minute=30))\n\"",
+            "cat > notes.md <<'EOF'\n- crontab 형식 다섯 칸을 입력받는다.\nEOF",
+            "python3 - <<'EOF'\np='docs/a.md'\ns=open(p).read()\nopen(p,'w').write(s.replace('crontab 형식', 'cron'))\nEOF"
+        ] {
+            try expectNil(SystemCommandRisk.detect(tool: "Bash", input: ["command": command]), command)
+        }
+        for command in ["crontab tasks.txt", "echo '* * * * * x' | crontab -", "bash -c 'crontab tasks.txt'",
+                        "cat > notes.md <<'EOF'\ncrontab 형식\nEOF\nlaunchctl load ~/Library/LaunchAgents/x.plist",
+                        "python3 - <<'EOF'\nimport subprocess\nsubprocess.run('crontab tasks.txt', shell=True)\nEOF"] {
+            try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": command])?.rule, .service, command)
         }
         try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": "echo 'uses sudo' > /etc/test.conf"])?.rule, .systemFile)
         try expectEqual(SystemCommandRisk.detect(tool: "Bash", input: ["command": "grep sudo README; rm /System/Library/fixture"])?.rule, .osPath)

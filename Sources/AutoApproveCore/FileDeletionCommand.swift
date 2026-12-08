@@ -107,6 +107,9 @@ enum FileDeletionCommand {
     private struct Directories: Hashable {
         var current: String
         var stack: [String] = []
+        var variables: [String: String] = [:]
+
+        func evaluate<T>(_ body: () -> T) -> T { Word.$variables.withValue(variables, operation: body) }
 
         func after(_ command: [Word]) -> Self {
             guard let name = command.first?.text else { return self }
@@ -115,11 +118,93 @@ enum FileDeletionCommand {
             if name == "popd" { result.current = result.stack.popLast() ?? ""; return result }
             if name == "pushd" { result.stack.append(current) }
             if args.isEmpty, name == "cd" { result.current = GuardPaths.current.home; return result }
-            guard args.count == 1, let operand = args.first?.resolve(cwd: current), operand.pattern == nil,
+            guard args.count == 1, let operand = evaluate({ args.first?.resolve(cwd: current) }), operand.pattern == nil,
                   !operand.text.isEmpty, !operand.text.hasPrefix("-") else { result.current = ""; return result }
             result.current = absolute(operand.text, cwd: current) ?? ""
             return result
         }
+
+        /// Applies `NAME=value` words of an assignment-only command. A name outside
+        /// `trackable`, or a value that is not a plain literal path, stays unknown.
+        func assigning(_ assignments: [(name: String, word: Word)], trackable: Set<String>) -> Self {
+            var result = self
+            for (name, word) in assignments {
+                result.variables[name] = nil
+                guard trackable.contains(name),
+                      let value = Word.$variables.withValue(result.variables, operation: {
+                          word.removingOptionPrefix(name + "=").resolve(cwd: current)
+                      }),
+                      !value.text.contains("~"), !value.text.contains("\n") else { continue }
+                result.variables[name] = value.text
+            }
+            return result
+        }
+    }
+
+    private static let compoundStarts: Set<String> = ["if", "for", "while", "until", "case", "select"]
+    private static let compoundEnds: Set<String> = ["fi", "done", "esac"]
+    /// Builtins that can bind or rebind shell variables in ways the lexer does not model.
+    private static let opaqueBinders: Set<String> = ["eval", "source", ".", "read", "readarray", "mapfile", "declare",
+                                                     "typeset", "local", "readonly", "unset", "getopts", "let", "function"]
+
+    /// `NAME=value` words at the start of a command, with the command word that follows.
+    private static func leadingAssignments(_ words: [Word]) -> (assignments: [(name: String, word: Word)], rest: ArraySlice<Word>) {
+        var assignments: [(name: String, word: Word)] = []
+        var rest = words[...]
+        while let word = rest.first, case .text(let first, _)? = word.parts.first,
+              let equals = first.firstIndex(of: "="), equals != first.startIndex {
+            let name = String(first[..<equals])
+            guard let head = name.first, head == "_" || (head.isASCII && head.isLetter),
+                  name.allSatisfy({ $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }) else { break }
+            assignments.append((name, word))
+            rest = rest.dropFirst()
+        }
+        return (assignments, rest)
+    }
+
+    /// The assignment words of a command that only assigns (optionally through a plain `export`).
+    private static func assignmentOnly(_ command: GuardShell.Command) -> [(name: String, word: Word)]? {
+        var (assignments, rest) = leadingAssignments(command.words)
+        if assignments.isEmpty, rest.first?.text == "export", rest.first?.quoted == false {
+            rest = rest.dropFirst()
+            let exported = leadingAssignments(Array(rest))
+            assignments = exported.assignments
+            rest = exported.rest
+            // `export NAME` only marks an existing name; it does not change its value.
+            guard rest.allSatisfy({ !$0.hasExpansion && $0.text.range(of: #"^[A-Za-z_]\w*$"#, options: .regularExpression) != nil }) else { return nil }
+            rest = []
+        }
+        return assignments.isEmpty || !rest.isEmpty ? nil : assignments
+    }
+
+    /// Names bound exactly once by a plain assignment, when nothing else in the source can rebind them.
+    private static func trackableVariables(_ commands: [GuardShell.Command], source: String) -> Set<String> {
+        var counts: [String: Int] = [:]
+        for (index, command) in commands.enumerated() {
+            let (assignments, rest) = leadingAssignments(command.words)
+            for (name, _) in assignments { counts[name, default: 0] += 1 }
+            var words = rest
+            if let first = words.first?.text {
+                if opaqueBinders.contains(first) || (first == "printf" && words.contains(where: { $0.text.hasPrefix("-v") })) { return [] }
+                // `name() { ... }` reaches the lexer as `name` followed by an empty `()` group.
+                if command.end == .openGroup, words.count == 1, index + 1 < commands.count,
+                   commands[index + 1].words.isEmpty, commands[index + 1].end == .closeGroup { return [] }
+                if first == "export" {
+                    words = words.dropFirst()
+                    guard !words.contains(where: { $0.text.hasPrefix("-") }) else { return [] }
+                    for (name, _) in leadingAssignments(Array(words)).assignments { counts[name, default: 0] += 1 }
+                }
+            }
+            for (offset, word) in command.words.enumerated() where ["for", "select"].contains(word.text) {
+                if offset + 1 < command.words.count { counts[command.words[offset + 1].text, default: 0] += 2 }
+            }
+        }
+        if counts["IFS"] != nil || counts["CDPATH"] != nil { return [] }
+        let defaults = try! NSRegularExpression(pattern: #"\$\{([A-Za-z_]\w*):?[=]"#)
+        for match in defaults.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+            if let range = Range(match.range(at: 1), in: source) { counts[String(source[range]), default: 0] += 2 }
+        }
+        return Set(counts.filter { $0.value == 1 && !["HOME", "PWD", "OLDPWD"].contains($0.key) }.keys)
     }
 
     private static func absolute(_ path: String, cwd: String) -> String? {
@@ -146,15 +231,22 @@ enum FileDeletionCommand {
                 } else { break }
             }
         }
+        // A nested script (substitution, `sh -c`, heredoc for another interpreter) starts
+        // without the outer variables: only an exported value would reach a child process.
+        let trackable = trackableVariables(commands, source: source)
         return GuardShellWord.$rebound.withValue(rebound) {
-            commandRisk(commands, cwd: cwd, depth: depth, keepUnresolvedWrites: keepUnresolvedWrites)
+            GuardShellWord.$variables.withValue([:]) {
+                commandRisk(commands, cwd: cwd, depth: depth, keepUnresolvedWrites: keepUnresolvedWrites, trackable: trackable)
+            }
         }
     }
 
-    private static func commandRisk(_ commands: [GuardShell.Command], cwd: String, depth: Int, keepUnresolvedWrites: Bool) -> SystemCommandRisk? {
+    private static func commandRisk(_ commands: [GuardShell.Command], cwd: String, depth: Int, keepUnresolvedWrites: Bool,
+                                     trackable: Set<String>) -> SystemCommandRisk? {
         var active: Set<Directories> = [Directories(current: cwd)]
         var skippedSuccess = Set<Directories>(), skippedFailure = Set<Directories>()
         var groupStack: [Set<Directories>] = []
+        var compound = 0, previousEnd = GuardShell.End.sequence
         var result: SystemCommandRisk?
         // Switching directories can succeed or fail. Bound branch growth without losing
         // the guard on relative operands in commands with many alternatives.
@@ -162,8 +254,8 @@ enum FileDeletionCommand {
             states.count > 16 ? [Directories(current: "")] : states
         }
         for command in commands {
-            var success = active
-            for directory in active {
+            var success = active, failure = active
+            for directory in active { directory.evaluate {
                 let cwd = directory.current
                 for word in command.outputs { result = strongest(result, writeRisk(word, cwd: cwd, keepUnresolved: keepUnresolvedWrites)) }
                 for script in command.substitutions { result = strongest(result, commandRisk(script, cwd: cwd, depth: depth + 1, keepUnresolvedWrites: keepUnresolvedWrites)) }
@@ -175,12 +267,22 @@ enum FileDeletionCommand {
                         result = strongest(result, commandRisk(document, cwd: cwd, depth: depth + 1, keepUnresolvedWrites: keepUnresolvedWrites))
                     }
                 }
-            }
-            if let name = command.words.first?.text, ["cd", "pushd", "popd"].contains(name) {
+            } }
+            let first = command.words.first?.text
+            if let first, ["cd", "pushd", "popd"].contains(first) {
                 success = bounded(Set(active.map { $0.after(command.words) }))
+            } else if groupStack.isEmpty, compound == 0, !trackable.isEmpty, previousEnd != .pipe,
+                      ![.pipe, .background, .openGroup].contains(command.end),
+                      command.substitutions.isEmpty, let assignments = assignmentOnly(command) {
+                // A literal assignment cannot fail, so it only changes the state that continues.
+                success = bounded(Set(active.map { $0.assigning(assignments, trackable: trackable) }))
+                failure = success
             }
+            if let first, compoundStarts.contains(first) { compound += 1 }
+            if let first, compoundEnds.contains(first) { compound = max(0, compound - 1) }
+            previousEnd = command.end
             let succeeded = bounded(success.union(skippedSuccess))
-            let failed = bounded(active.union(skippedFailure))
+            let failed = bounded(failure.union(skippedFailure))
             switch command.end {
             case .and: active = succeeded; skippedSuccess = []; skippedFailure = failed
             case .or: active = failed; skippedSuccess = succeeded; skippedFailure = []
@@ -194,18 +296,43 @@ enum FileDeletionCommand {
     }
 
     private static func deletionRisk(_ word: Word, cwd: String, scope: GuardPaths.Scope = .item, unlinkLeaf: Bool = false) -> SystemCommandRisk? {
-        guard let path = word.resolve(cwd: cwd) else { return SystemCommandRisk(.unresolved, target: word.text, unresolved: true) }
+        let unresolved = SystemCommandRisk(.unresolved, target: word.text, unresolved: true)
+        guard let path = word.resolve(cwd: cwd), absolute(path.text, cwd: cwd) != nil || path.text.isEmpty else {
+            return mayReachProtected(word, cwd: cwd, { pathRisk($0, cwd: $1, unlinkLeaf: unlinkLeaf, literalPath: true, scope: scope, pattern: $2) }) ? unresolved : nil
+        }
         if path.text.isEmpty { return nil }
         return pathRisk(path.text, cwd: cwd, unlinkLeaf: unlinkLeaf, literalPath: true, scope: scope, pattern: path.pattern)
     }
 
+    /// An operand whose value is unknown (an unset or computed variable, or a relative
+    /// path after an unknown `cd`) is held only when one of the values it would take in a
+    /// broken script (empty, `/`, the home folder) names a protected path. A concrete
+    /// leaf such as `$TMP/out.txt` or `build` cannot reach the OS, home or a repository.
+    private static func mayReachProtected(_ word: Word, cwd: String,
+                                          _ assess: (String, String, String?) -> SystemCommandRisk?) -> Bool {
+        let home = GuardPaths.current.home
+        let directories = cwd.hasPrefix("/") ? [cwd] : ["/", home]
+        for directory in directories {
+            for guess in ["", "/", home] {
+                // A value that splits into several words cannot be evaluated.
+                guard let path = Word.$speculative.withValue(guess, operation: { word.resolve(cwd: directory) }) else { return true }
+                if path.text.isEmpty { continue }
+                if let risk = assess(path.text, directory, path.pattern), !risk.unresolved { return true }
+            }
+        }
+        return false
+    }
+
     private static func writeRisk(_ word: Word, cwd: String, keepUnresolved: Bool) -> SystemCommandRisk? {
-        let unresolved = keepUnresolved ? SystemCommandRisk(.systemFile, target: word.text, unresolved: true) : nil
-        guard !word.unterminatedQuote, let path = word.resolve(cwd: cwd) else { return unresolved }
+        let unresolved = SystemCommandRisk(.systemFile, target: word.text, unresolved: true)
+        guard !word.unterminatedQuote else { return keepUnresolved ? unresolved : nil }
+        guard let path = word.resolve(cwd: cwd), absolute(path.text, cwd: cwd) != nil || path.text.isEmpty else {
+            guard keepUnresolved else { return nil }
+            return mayReachProtected(word, cwd: cwd, { GuardPaths.current.writeRisk($0, cwd: $1, pattern: $2) }) ? unresolved : nil
+        }
         if path.text.isEmpty { return nil }
-        guard absolute(path.text, cwd: cwd) != nil else { return unresolved }
         let risk = GuardPaths.current.writeRisk(path.text, cwd: cwd, pattern: path.pattern)
-        return risk?.unresolved == true ? unresolved : risk
+        return risk?.unresolved == true ? (keepUnresolved ? unresolved : nil) : risk
     }
 
     private static func classify(_ words: ArraySlice<Word>, cwd: String, depth: Int, keepUnresolvedWrites: Bool, documents: [String] = []) -> SystemCommandRisk? {
