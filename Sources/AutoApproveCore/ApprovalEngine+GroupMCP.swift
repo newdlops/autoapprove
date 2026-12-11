@@ -140,7 +140,7 @@ extension ApprovalEngine {
 
     /// Read the original tab without selecting it. A shared server can own every
     /// rollout in a folder, so its home or a running thread alone cannot bind a tab.
-    func groupNamedConversation(_ original: AgentSession) async -> (id: String, home: String, name: String)? {
+    func groupNamedConversation(_ original: AgentSession, checkResumeTitle: Bool = false) async -> (id: String, home: String, name: String)? {
         guard original.agent == .codex, let host = ScreenHost(kind: original.terminal),
               [.terminal, .iterm].contains(host), remoteCanRead(original),
               let adapter = screenAdapters[host] else { return nil }
@@ -158,10 +158,16 @@ extension ApprovalEngine {
               let name = CodexProfileConversationBinding.terminalName(title, cwd: original.cwd),
               var server = try? await questionTransport.queueHome(original) else { return nil }
         let home = server.home
-        guard let id = await Task.detached(priority: .utility, operation: {
-            CodexGroupNamedConversation.lookup(title: title, cwd: original.cwd, home: home)
+        let record = records.first { $0.key == original.id && $0.agent == .codex }
+        let arguments = processArgumentsReader
+        guard let id = await Task.detached(priority: .utility, operation: { () -> String? in
+            let resumed = checkResumeTitle ? record.flatMap(arguments).flatMap(SessionRestartCommand.codexResumeID(arguments:)) : nil
+            return CodexGroupNamedConversation.lookup(title: title, cwd: original.cwd, home: home, resumed: resumed) {
+                try CodexSubagentApprovals.loadedThreadIDs(CodexQueueConnection(home: home))
+            }
         }).value else { return nil }
         func compatible(_ frame: TerminalScreen) -> Bool {
+            if let visible = CodexStatusIdentity.visibleModalSessionID(frame.contents) { return visible == UUID(uuidString: id) }
             let cards = CodexStatusIdentity.cards(frame.contents)
             return cards.isEmpty || Set(cards.keys) == [id.lowercased()]
         }
@@ -262,7 +268,7 @@ extension ApprovalEngine {
         var verifiedName: String?
         if !oldRollout, !needsStatus, let confirmed = connection.conversationID, UUID(uuidString: confirmed) != nil {
             id = confirmed
-        } else if isCodex, !replacing, review == nil, !oldRollout, let named = await groupNamedConversation(original) {
+        } else if isCodex, !replacing, review == nil, !oldRollout, let named = await groupNamedConversation(original, checkResumeTitle: true) {
             id = named.id
             namedHome = named.home
             verifiedName = named.name
@@ -403,7 +409,13 @@ extension ApprovalEngine {
         return proof
     }
 
-    /// Types /status into an empty composer and reads the fresh status card, including during Codex work.
+    func canNavigateCodexStatus(_ session: AgentSession) async -> Bool {
+        if session.terminal == .iterm { return screenAdapters[.iterm] != nil }
+        guard session.terminal == .terminal, let check = screenAdapters[.terminal]?.canNavigateStatusModal else { return false }
+        return await Task.detached(priority: .userInitiated) { check(session.tty) }.value
+    }
+
+    /// Read a status card or navigate a newly opened Codex status modal.
     package func statusConversationID(_ original: AgentSession,backgroundOnly:Bool = false, markRepeatedCard: Bool = false,
                                       waitForInput: Bool = true, requireIdle: Bool = false) async throws -> String {
         if original.agent == .codex, waitForInput {try await waitForGroupStatusInput(original,backgroundOnly:backgroundOnly)}
@@ -420,6 +432,21 @@ extension ApprovalEngine {
         }
         let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
         try checkIdle(before)
+        if original.agent == .codex {
+            if let page = CodexStatusIdentity.modalPage(before.screen) {
+                if page == .overview, await canNavigateCodexStatus(original) {
+                    return try await finishCodexStatusModal(original, frame: before, page: page, restoreOverview: true)
+                }
+                guard case .session(let id?) = page else {
+                    throw AppError.message("열려 있는 Session status의 Session 탭에서 ID가 보일 때 갱신해주세요.")
+                }
+                return id.uuidString.lowercased()
+            }
+            if original.terminal == .terminal, screenAdapters[.terminal]?.canNavigateStatusModal != nil,
+               !(await canNavigateCodexStatus(original)) {
+                throw AppError.message("이 Terminal 탭에서는 상태 창을 닫을 수 없습니다. 해당 탭의 Session status → Session을 표시한 뒤 갱신해주세요.")
+            }
+        }
         let ready = original.agent == .codex ? CodexStatusIdentity.canQuery(before.screen) :
             SystemSafetyComposer.capture(before.screen, agent: original.agent, text: "/status") != nil &&
                 PromptDetector.normalizedLines(before.screen).last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("❯") })?.trimmingCharacters(in: .whitespaces) == "❯"
@@ -468,11 +495,30 @@ extension ApprovalEngine {
             hasDirectoryBoundary = hasDirectoryBoundary && previous?.1 == .ready
             historyBefore = previous?.0
             guard let current = self.sessions[runtime] else { throw RemoteHTTPError(409, "원래 터미널 연결이 바뀌었습니다.") }
+            if original.terminal == .terminal, self.screenAdapters[.terminal]?.canNavigateStatusModal != nil,
+               !(await self.canNavigateCodexStatus(original)) { throw AppError.message("상태 창을 닫을 수 있는 원래 Terminal 탭을 확인해주세요.") }
             if let reason = await self.groupStatusBlockReason(current,backgroundOnly:backgroundOnly) { throw RemoteHTTPError(409, reason.message) }
         })
         sendingMessages.insert(runtime); defer { sendingMessages.remove(runtime) }
         let visibleBefore = original.agent == .codex ? CodexStatusIdentity(screen: baseline) : nil
         if let visibleBefore { historyBefore?.counts.merge(visibleBefore.counts, uniquingKeysWith: max) }
+        // Once /status has been delivered, finish restoring the tab even if
+        // the user dismisses the profile sheet while the modal is opening.
+        if original.agent == .codex {
+            let result = try await Task { @MainActor in
+                try await collectStatusConversation(original, stream: before.streamID, baseline: baseline, visibleBefore: visibleBefore,
+                                                    historyBefore: historyBefore, hasDirectoryBoundary: hasDirectoryBoundary)
+            }.value
+            try Task.checkCancellation()
+            return result
+        }
+        return try await collectStatusConversation(original, stream: before.streamID, baseline: baseline, visibleBefore: nil,
+                                                   historyBefore: nil, hasDirectoryBoundary: false)
+    }
+
+    private func collectStatusConversation(_ original: AgentSession, stream: String?, baseline: String, visibleBefore: CodexStatusIdentity?,
+                                           historyBefore: CodexStatusIdentity?, hasDirectoryBoundary: Bool) async throws -> String {
+        let runtime = original.id
         for attempt in 0..<60 {
             try await Task.sleep(for: .milliseconds(200))
             guard let current = sessions[runtime], current.pid == original.pid, current.started == original.started,
@@ -481,6 +527,10 @@ extension ApprovalEngine {
             }
             let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
             if let visibleBefore {
+                guard frame.streamID == stream else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
+                if let page = CodexStatusIdentity.modalPage(frame.screen) {
+                    return try await finishCodexStatusModal(original, frame: frame, page: page)
+                }
                 let visibleCards = CodexStatusIdentity.cards(frame.screen)
                 // Moving an older card into the visible region is not a new
                 // response. A result must exceed what was already present in
@@ -500,6 +550,50 @@ extension ApprovalEngine {
             }
         }
         throw AppError.message("터미널의 /status 화면에서 세션 ID를 확인하지 못했습니다. 기존 ID를 유지합니다.")
+    }
+
+    private func finishCodexStatusModal(_ original: AgentSession, frame: RemoteTerminalFrame,
+                                        page: CodexStatusIdentity.ModalPage, restoreOverview: Bool = false) async throws -> String {
+        var current = frame
+        func key(_ kind: RemoteTerminalInput.Kind) async throws {
+            try await waitForGroupStatusInput(original, backgroundOnly: true)
+            let latest = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
+            guard latest.screen == current.screen, latest.streamID == frame.streamID,
+                  CodexStatusIdentity.modalPage(latest.screen) != nil else { throw AppError.message("조회 중 상태 화면이 바뀌었습니다.") }
+            _ = try await remoteInput(["sessionID": original.id, "revision": latest.revision, "kind": kind.rawValue],
+                                      automaticAuthorization: {
+                guard !self.remoteInputStopped, !self.snapshot.paused, self.groupStatusQueries.contains(original.id),
+                      self.sessions[original.id]?.pid == original.pid, !self.nativeUserInputHasPriority(original.id) else {
+                    throw AppError.message("조회 중 원래 탭이나 입력 상태가 바뀌었습니다.")
+                }
+            }, authorizationSource: "Codex 세션 ID 조회")
+        }
+        func nextFrame() async throws -> RemoteTerminalFrame {
+            try await Task.sleep(for: .milliseconds(100))
+            let latest = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
+            guard latest.streamID == frame.streamID else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
+            return latest
+        }
+        if page == .overview {
+            try await key(.left)
+            for _ in 0..<12 {
+                current = try await nextFrame()
+                if CodexStatusIdentity.modalPage(current.screen) != .overview { break }
+            }
+        }
+        let id = CodexStatusIdentity.visibleModalSessionID(current.screen)
+        if restoreOverview {
+            guard case .session = CodexStatusIdentity.modalPage(current.screen) else { throw AppError.message("원래 상태 창에서 Session 탭을 확인하지 못했습니다.") }
+        }
+        try await key(restoreOverview ? .right : .escape)
+        for _ in 0..<12 {
+            let latest = try await nextFrame()
+            if CodexStatusIdentity.modalPage(latest.screen) == (restoreOverview ? .overview : nil) {
+                guard let id else { throw AppError.message("Session 탭에서 전체 대화 ID를 읽지 못했습니다.") }
+                return id.uuidString.lowercased()
+            }
+        }
+        throw AppError.message("조회 후 원래 화면을 확인하지 못했습니다. 해당 터미널 탭을 확인해주세요.")
     }
 
     /// Resolve only each already-discovered process. This never uses thread/list.

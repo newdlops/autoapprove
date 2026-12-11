@@ -614,6 +614,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: restored leader repairs itself from its original tab",tests.testRestoredLeaderRecoversFromCallingTab),
             ("Session groups: restarted Codex keeps original group membership",tests.testCodexReplacementPreservesGroupRoleAndValidatesTabLifetime),
             ("Session groups: named Codex tabs and repeated status cards",tests.testCodexNamedGroupRefreshAndRepeatedCard),
+            ("Session groups: Codex status modal refresh and profile save",tests.testCodexStatusModalRefreshAndSave),
             ("Session groups: Codex ID refresh prefers local history and uses only bound MCP calls",tests.testCodexGroupRefreshPrefersLocalHistoryAndUsesBoundMCP),
             ("Session groups: historical welcome preserves MCP identity and a real reset clears it",tests.testCodexMCPIdentitySurvivesHistoricalWelcomeWithoutLosingResetSafety),
             ("Session groups: Codex status refresh preserves uncertain recovery",tests.testCodexGroupStatusRefreshDuringRecoveryReview),

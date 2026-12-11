@@ -40,9 +40,9 @@ public struct CodexStatusIdentity: Codable {
         return [.idle,.working].contains(phase) && CodexProgressScreen.emptyComposer(screen) &&
             !RemoteMessageReadiness.hasMenu(screen,agent:.codex)
     }
-    /// Read the visible Session page of the 0.174 status modal. Its footer
-    /// must still be at the bottom of the tab, outside ordinary scrollback.
-    package static func visibleModalSessionID(_ screen: String) -> UUID? {
+    /// The status footer must be the last visible row, outside ordinary scrollback.
+    enum ModalPage: Equatable { case overview, session(UUID?), other }
+    static func modalPage(_ screen: String) -> ModalPage? {
         let rows = PromptDetector.normalizedLines(screen).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard let footer = rows.last, footer.contains("↑/↓/j/k"),
               (footer.hasPrefix("←/→ tabs") && footer.hasSuffix("esc close") ||
@@ -52,17 +52,25 @@ public struct CodexStatusIdentity: Codable {
               rows[header].split(whereSeparator: \.isWhitespace).last?.first == "v" else { return nil }
         let body = rows[(header + 1)...].dropLast()
         guard let tabs = body.first?.split(whereSeparator: \.isWhitespace),
-              tabs == ["Overview", "Configuration", "Session"] || tabs == ["‹", "Configuration", "Session"] else { return nil }
+              tabs == ["Overview", "Configuration", "Session"] || tabs == ["‹", "Configuration", "Session"] ||
+              tabs == ["Overview", "Configuration", "›"] else { return nil }
         let fields = body.dropFirst().map { $0.hasPrefix("› ") ? String($0.dropFirst(2)) : $0 }
+        if fields.contains(where: { $0.hasPrefix("Model:") }),
+           tabs.last == "›" || fields.contains(where: { $0.hasPrefix("Token usage:") || $0.hasPrefix("Limits:") }) {
+            return .overview
+        }
         let ids = fields.indices.filter { fields[$0].hasPrefix("Session:") }
-        guard ids.count == 1, let index = ids.first else { return nil }
+        guard ids.count == 1, let index = ids.first else { return .other }
         var value = String(fields[index].dropFirst("Session:".count)).trimmingCharacters(in: .whitespaces)
         for continuation in fields.dropFirst(index + 1) {
             guard value.count < 36, continuation.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { break }
             value += continuation
         }
-        guard value.count == 36 else { return nil }
-        return UUID(uuidString: value)
+        return .session(value.count == 36 ? UUID(uuidString: value) : nil)
+    }
+    package static func visibleModalSessionID(_ screen: String) -> UUID? {
+        guard case .session(let id) = modalPage(screen) else { return nil }
+        return id
     }
     /// Only consider the tail after the last exact /pwd reply. A card already
     /// above that reply can be scrolled into view again without a new /status.

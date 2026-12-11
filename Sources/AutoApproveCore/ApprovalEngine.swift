@@ -1743,6 +1743,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let id: UUID
         let home: String?
         let name: String?
+        let confirmedInStatus: Bool
 
         func matches(_ current: AgentSession, home: String?) -> Bool {
             guard self.home == home, session.pid == current.pid, session.started == current.started,
@@ -1790,6 +1791,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var name: String?
         var confirmedHome = first.providerHome
         var modalID: UUID?
+        var queriedStatus = false
         if !first.providerIdentityAmbiguous, let known = first.conversationID.flatMap(UUID.init(uuidString:)) {
             id = known.uuidString.lowercased()
         } else {
@@ -1799,7 +1801,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 var target = try await questionTransport.queueHome(original)
                 guard first.providerHome == nil || target.home == first.providerHome else { throw changed }
                 target.threadID = visible.uuidString.lowercased()
-                try await codexQueue.validate(target, original.cwd)
+                if target.queueAvailable { try await codexQueue.validate(target, original.cwd) }
                 confirmedHome = target.home
                 modalID = visible
                 id = target.threadID
@@ -1809,6 +1811,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 confirmedHome = named.home
                 id = named.id
                 name = named.name
+            } else if let screen, CodexStatusIdentity.canQuery(screen) || CodexStatusIdentity.modalPage(screen) == .overview,
+                      await canNavigateCodexStatus(original) {
+                id = try await statusConversationID(original, backgroundOnly: true, markRepeatedCard: true)
+                confirmedHome = try await questionTransport.queueHome(original).home
+                guard first.providerHome == nil || confirmedHome == first.providerHome else { throw changed }
+                queriedStatus = true
             } else {
                 throw AppError.message("이 탭의 대화 ID를 확인하지 못했습니다. 프로필에서 이어갈 대화를 선택하거나 대화 ID를 입력해주세요.")
             }
@@ -1821,7 +1829,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let settings = await Task.detached(priority: .userInitiated) { [evidence] in settingsReader(evidence) }.value
         if let modalID, await visibleProfileScreen(original).flatMap(CodexStatusIdentity.visibleModalSessionID) != modalID { throw changed }
         let last = try await observe()
-        guard !last.providerIdentityAmbiguous || modalID != nil,
+        guard !last.providerIdentityAmbiguous || modalID != nil || queriedStatus,
               last.providerHome == first.providerHome || last.providerHome == confirmedHome,
               last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil)
         else { throw changed }
@@ -1836,7 +1844,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
            let after = CodexProfileConversationBinding.terminalName(last.session.terminalTitle, cwd: original.cwd),
            before != after { throw changed }
         if remember, last.conversationID == nil {
-            profileConversations[runtime] = ProfileConversation(session: last.session, id: uuid, home: confirmedHome, name: name)
+            profileConversations[runtime] = ProfileConversation(session: last.session, id: uuid, home: confirmedHome, name: name,
+                                                               confirmedInStatus: modalID != nil || queriedStatus)
         }
         var result = candidate
         result.entry.conversationID = uuid.uuidString.lowercased()
@@ -1870,7 +1879,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     /// The terminal tab header can remain readable while its screen is clipped.
     /// Only a unique, loaded server name confirmed on the same TTY can bind it.
     private func profileNamedConversation(_ session: AgentSession, home: String?) async -> (id: String, home: String, name: String)? {
-        if let named = await groupNamedConversation(session), home == nil || named.home == home { return named }
+        if let named = await groupNamedConversation(session, checkResumeTitle: true), home == nil || named.home == home { return named }
         guard let title = await profileTabTitles([session])[session.id],
               let name = CodexProfileConversationBinding.terminalName(title, cwd: session.cwd),
               let target = try? await questionTransport.queueHome(session), home == nil || target.home == home,
@@ -2005,8 +2014,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     let liveIDs = Set(choices.map { $0.id.lowercased() })
                     choices += historical.filter { !liveIDs.contains($0.id) }
                 }
-                if session.codexApprovalBinding == nil, !identity.providerIdentityAmbiguous, identity.conversationID == nil,
+                if session.codexApprovalBinding == nil, identity.conversationID == nil,
                    let proof = profileConversations[session.id], proof.matches(session, home: entry.providerHome),
+                   !identity.providerIdentityAmbiguous || proof.confirmedInStatus,
                    remoteCanRead(session) {
                     if !entry.conversationID.isEmpty, UUID(uuidString: entry.conversationID) != proof.id {
                         let row = TerminalProfileCandidate(id: session.id, entry: entry, tty: session.terminal == .terminal ? session.tty : nil, canQueryConversation: true)

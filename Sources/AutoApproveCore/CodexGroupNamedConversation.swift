@@ -3,7 +3,7 @@ import Foundation
 
 /// A tab title can identify a root conversation only in the home and working
 /// directory of that TUI. Read names, never message text or picker previews.
-enum CodexGroupNamedConversation {
+package enum CodexGroupNamedConversation {
     /// Saved roots are picker suggestions only. Their presence in a project
     /// does not identify which conversation a running TUI has selected.
     static func profileChoices(home: String, cwd: String) -> [CodexProfileConversation] {
@@ -41,28 +41,47 @@ enum CodexGroupNamedConversation {
         return []
     }
 
-    static func lookup(title: String, cwd: String, home: String) -> String? {
-        guard let name = CodexProfileConversationBinding.terminalName(title, cwd: cwd),
+    /// A resumed TUI can abbreviate the name to 48 graphemes and prepend an
+    /// activity indicator. Old threads in the same directory can share that label.
+    package static func lookup(title: String, cwd: String, home: String, resumed: UUID? = nil,
+                       loadedIDs: () throws -> [String] = { [] }) -> String? {
+        guard let label = CodexProfileConversationBinding.terminalName(title, cwd: cwd),
               let db = try? CodexHistoryAccess.open(URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path,
-                                                    subject: "대화 이름") else { return nil }
+                                                   subject: "대화 이름") else { return nil }
         defer { sqlite3_close_v2(db) }
+        let suffix = " | " + URL(fileURLWithPath: cwd).lastPathComponent
+        let full = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard full.hasSuffix(suffix) else { return nil }
+        let labels = [label, String(full.dropLast(suffix.count))]
         var statement: OpaquePointer?
         let sql = "SELECT id, name FROM threads WHERE cwd = ? AND archived = 0 AND name IS NOT NULL"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
         guard sqlite3_bind_text(statement, 1, cwd, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return nil }
-        var matches: [CodexQueueConversation] = []
+        var matches = Set<UUID>()
+        var exact = Set<UUID>()
         var step = sqlite3_step(statement)
         while step == SQLITE_ROW {
-            if let raw = sqlite3_column_text(statement, 1), String(cString: raw) == name,
-               let id = sqlite3_column_text(statement, 0) {
-                matches.append(.init(id: String(cString: id), title: name, name: name))
-                if matches.count > 1 { return nil }
+            if let raw = sqlite3_column_text(statement, 1) {
+                let name = String(cString: raw)
+                let rendered = name.count > 48 ? String(name.prefix(45)) + "..." : name
+                if (resumed == nil ? name == label : labels.contains(rendered)),
+                   let column = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: column)) {
+                    matches.insert(id)
+                    if name == label { exact.insert(id) }
+                }
             }
             step = sqlite3_step(statement)
         }
         guard step == SQLITE_DONE else { return nil }
-        return CodexProfileConversationBinding.match(title: title, cwd: cwd, conversations: matches)?.id
+        if let resumed, matches.contains(resumed) {
+            if matches.count > 1 {
+                guard let loaded = try? loadedIDs(),
+                      matches.intersection(loaded.compactMap(UUID.init(uuidString:))) == [resumed] else { return nil }
+            }
+            return resumed.uuidString.lowercased()
+        }
+        return matches.count == 1 ? exact.first?.uuidString.lowercased() : nil
     }
 
     static func title(in frame: TerminalScreen, cwd: String) -> String? {

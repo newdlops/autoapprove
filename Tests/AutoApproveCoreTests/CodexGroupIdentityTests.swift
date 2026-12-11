@@ -633,6 +633,16 @@ extension ApprovalTests {
         func sql(_ query: String) throws { try expectEqual(sqlite3_exec(db, query, nil, nil, nil), SQLITE_OK) }
         try sql("CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, archived INTEGER)")
         try sql("INSERT INTO threads VALUES('\(screen.id)','고유 이름','/project',0)")
+        let longID = UUID(), otherID = UUID()
+        let sharedPrefix = String(repeating: "한", count: 45)
+        try sql("INSERT INTO threads VALUES('\(longID)','\(sharedPrefix)abcd','/project',0),('\(otherID)','\(sharedPrefix)wxyz','/project',0)")
+        let shortened = "⠸ " + sharedPrefix + "... | project"
+        func match(_ loaded: [UUID]) -> String? {
+            CodexGroupNamedConversation.lookup(title: shortened, cwd: "/project", home: home.path, resumed: longID) { loaded.map(\.uuidString) }
+        }
+        try expectEqual(match([longID]), longID.uuidString.lowercased())
+        try expectNil(match([longID, otherID]))
+        try expectNil(match([otherID]))
         let reply = CodexReplyTransport(prepare: { _,_ in throw AppError.message("unexpected prepare") }, send: { _,_ in throw AppError.message("unexpected send") },
             queueHome: { _ in .init(executable: "", home: home.path, threadID: "") })
         let queue = CodexQueueTransport(list: { _ in [] }, delete: { _,_ in .init(removed: []) }, validate: { target, cwd in
@@ -742,6 +752,79 @@ extension ApprovalTests {
                         card + "\n>_ OpenAI Codex (v1.0)" + footer, card.replacingOccurrences(of: screen.id, with: UUID().uuidString) + footer] {
             try expect(!CodexStatusIdentity.showsResumedThread(launchID, screen: changed), "Launch arguments cannot revive a historical card")
         }
+    }
+
+    @MainActor func testCodexStatusModalRefreshAndSave() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("codex-status-modal-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = ProcessDiscovery.parse("100591 1 fixture40 100591 100591 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/project", terminal: .iterm)
+        session.phase = .idle
+        let idle = "Codex\n› Ask Codex to do anything\n  ? for shortcuts"
+        let screen = CodexGroupScreen(idle)
+        let header = ">_ Session status           v0.174.0\n"
+        let footer = "\n←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close"
+        let overview = header + "Overview   Configuration   Session\nModel: fixture\nToken usage: 42" + footer
+        let detail = header + "Overview   Configuration   Session\nThread name: Fixture\nSession: " + screen.id + footer
+        let adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in throw AppError.message("Unexpected focus change") },
+        input: { _, expected, _, input in
+            guard screen.screen == expected else { return .screenChanged }
+            switch (expected, input.kind) {
+            case (idle, .message) where input.text == "/status":
+                _ = screen.send(input); screen.setScreen(overview)
+            case (overview, .left):
+                _ = screen.send(input); screen.setScreen(detail)
+            case (detail, .escape):
+                _ = screen.send(input); screen.setScreen(idle)
+            case (detail, .right):
+                _ = screen.send(input); screen.setScreen(overview)
+            default: return .screenChanged
+            }
+            return .sent
+        })
+        let reply = CodexReplyTransport(prepare: { _,_ in throw AppError.message("Unexpected prepare") },
+            send: { _,_ in throw AppError.message("Unexpected send") },
+            queueHome: { _ in .init(executable: "", home: directory.path, threadID: "") })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), questionTransport: reply,
+            processReader: { [record] }, screenAdapters: [.iterm: adapter],
+            codexGroupReader: { _ in nil }, codexGroupEnvironment: { _ in ["CODEX_HOME": directory.path] },
+            nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery([session], records: [record])
+        await engine.connectScreenHost(.iterm)
+        let candidates = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)
+        guard let candidate = candidates.first, candidate.pendingConversationLookup else { throw AppError.message("Missing profile candidate") }
+        let resolved = try await engine.resolveProfileConversation(candidate)
+        try expectEqual(resolved.entry.conversationID, screen.id)
+        let validated = try await engine.terminalProfileSaveCandidates(readWindowLayout: false, sessionIDs: [session.id])
+        try expectEqual(validated.first?.entry.conversationID, screen.id)
+        let profiles = TerminalProfileStore(directory: directory)
+        let saved = try profiles.save(TerminalSessionProfile(name: "Modal", entries: [resolved.entry]).validatedForSaving(newCLIIDs: []))
+        try expectEqual(try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id))).entries.first?.conversationID, screen.id)
+        try expectEqual(screen.screen, idle)
+        let group = SessionGroup(name: "fixture", members: [SessionGroupLiveSession(session: session, conversationID: nil, providerHome: directory.path).member])
+        let groups = SessionGroupStore(directory: directory)
+        try groups.save([group])
+        let refreshed = try await engine.refreshSessionGroupMemberID(groupID: group.id, memberID: group.members[0].id)
+        try expectEqual(refreshed.conversationID, screen.id)
+        try expectEqual(try groups.load().first?.members.first?.conversationID, screen.id)
+        try expectEqual(screen.screen, idle)
+        let keys = [pastedStatusInput, RemoteTerminalInput(kind: .left).bytes, RemoteTerminalInput(kind: .escape).bytes]
+        try expectEqual(screen.inputs, keys + keys)
+        screen.setScreen(detail)
+        try expectEqual(try await engine.statusConversationID(session), screen.id)
+        try expectEqual(screen.inputs, keys + keys)
+        try expectEqual(screen.screen, detail)
+        screen.setScreen(overview)
+        try expectEqual(try await engine.statusConversationID(session), screen.id)
+        try expectEqual(screen.screen, overview)
+        try expectEqual(Array(screen.inputs.suffix(2)), [RemoteTerminalInput(kind: .left).bytes, RemoteTerminalInput(kind: .right).bytes])
+        let narrow = header + "‹ Configuration Session\nSession: " + String(screen.id.prefix(18)) + "\n"
+            + String(screen.id.dropFirst(18)) + "\n←→ ↑/↓/j/k c all u usage esc"
+        try expectEqual(CodexStatusIdentity.visibleModalSessionID(narrow), UUID(uuidString: screen.id))
     }
 
     @MainActor func testCodexGroupRefreshPrefersLocalHistoryAndUsesBoundMCP() async throws {
