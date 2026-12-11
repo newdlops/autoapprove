@@ -695,15 +695,30 @@ extension ApprovalTests {
         }
         try expectEqual(located.entry.terminalTab?.windowOrder, 1)
         try expectEqual(located.entry.terminalTab?.tabOrder, 3)
-        let resolvedTab = try await profileEngine.resolveProfileConversation(located)
-        try expectEqual(resolvedTab.entry.conversationID, screen.id, "Fresh status belongs to the located tab")
-        try expectEqual(resolvedTab.entry.terminalTab, located.entry.terminalTab)
-        let profiles = TerminalProfileStore(directory: home.appendingPathComponent("saved"))
-        let saved = try profiles.save(TerminalSessionProfile(name: "First capture", entries: [resolvedTab.entry]).validatedForSaving(newCLIIDs: []))
-        let reopened = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
-        try expectEqual(reopened.entries.first?.conversationID, screen.id)
-        try expectEqual(reopened.entries.first?.terminalTab, located.entry.terminalTab)
-        try expectEqual(screen.inputs, ["/pwd\r", "/status\r"])
+        do {
+            _ = try await profileEngine.resolveProfileConversation(located)
+            throw AppError.message("An ambiguous profile lookup accepted a historical status card")
+        } catch {
+            try expect(error.localizedDescription.contains("프로필에서 이어갈 대화를 선택"))
+        }
+        try expect(screen.inputs.isEmpty, "Even an empty composer must be left alone when capturing a profile")
+        let modal = """
+          >_ Session status                      v0.174.0
+           Overview   Configuration   Session
+          Thread name:         Fixture
+          Collaboration mode:  Default
+          Session:             \(screen.id)
+          ←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close
+        """
+        screen.setScreen(modal)
+        let modalRow = try await profileEngine.resolveProfileConversation(located)
+        try expectEqual(modalRow.entry.conversationID, screen.id)
+        try expectEqual(modalRow.entry.terminalTab, located.entry.terminalTab)
+        try expect(screen.inputs.isEmpty)
+        try expectEqual(screen.screen, modal, "A status modal opened by the user belongs to the user")
+        try expectNil(CodexStatusIdentity.visibleModalSessionID(modal + footer))
+        try expectNil(CodexStatusIdentity.visibleModalSessionID(modal.replacingOccurrences(of: "Session: ", with: "Model: ")))
+        screen.setScreen(card + footer)
 
         let resumedEngine = try ApprovalEngine(paths: .init(directory: home.appendingPathComponent("resumed")),
             questionTransport: reply, processReader: { [record] }, screenAdapters: [.terminal: adapter], codexQueue: queue,
@@ -714,7 +729,14 @@ extension ApprovalTests {
         resumedEngine.processArgumentsReader = { _ in ["/fixture/codex", "--remote", "unix://", "resume", screen.id, "--model", "fixture"] }
         let resumed = try await resumedEngine.resolveProfileConversation(located)
         try expectEqual(resumed.entry.conversationID, screen.id)
-        try expectEqual(screen.inputs, ["/pwd\r", "/status\r"], "An already displayed status confirmed by the launch UUID needs no input")
+        try expect(screen.inputs.isEmpty, "An already displayed status confirmed by the launch UUID needs no input")
+        let profiles = TerminalProfileStore(directory: home.appendingPathComponent("saved"))
+        let saved = try profiles.save(TerminalSessionProfile(name: "First capture", entries: [resumed.entry]).validatedForSaving(newCLIIDs: []))
+        let reopened = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
+        try expectEqual(reopened.entries.first?.conversationID, screen.id)
+        try expectEqual(reopened.entries.first?.terminalTab, located.entry.terminalTab)
+        try expectEqual(try await refresh(), screen.id)
+        try expectEqual(screen.inputs, ["/pwd\r", "/status\r"], "Explicit group refresh still distinguishes repeated cards")
         let launchID = UUID(uuidString: screen.id)!
         for changed in [card + "\n• new answer" + footer, card + "\n› /new" + footer,
                         card + "\n>_ OpenAI Codex (v1.0)" + footer, card.replacingOccurrences(of: screen.id, with: UUID().uuidString) + footer] {

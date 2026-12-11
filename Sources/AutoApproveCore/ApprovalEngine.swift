@@ -1789,20 +1789,28 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let id: String
         var name: String?
         var confirmedHome = first.providerHome
-        var readStatus = false
+        var modalID: UUID?
         if !first.providerIdentityAmbiguous, let known = first.conversationID.flatMap(UUID.init(uuidString:)) {
             id = known.uuidString.lowercased()
         } else {
             guard remoteCanRead(original) else { throw AppError.message("연결 설정에서 이 탭의 터미널 앱을 연결한 뒤 다시 조회해주세요.") }
-            if !first.providerIdentityAmbiguous, let resumed = await visibleProfileResumeID(original) {
+            let screen = await visibleProfileScreen(original)
+            if let visible = screen.flatMap(CodexStatusIdentity.visibleModalSessionID) {
+                var target = try await questionTransport.queueHome(original)
+                guard first.providerHome == nil || target.home == first.providerHome else { throw changed }
+                target.threadID = visible.uuidString.lowercased()
+                try await codexQueue.validate(target, original.cwd)
+                confirmedHome = target.home
+                modalID = visible
+                id = target.threadID
+            } else if !first.providerIdentityAmbiguous, let screen, let resumed = await visibleProfileResumeID(original, screen: screen) {
                 id = resumed.uuidString.lowercased()
             } else if !first.providerIdentityAmbiguous, let named = await profileNamedConversation(original, home: first.providerHome) {
                 confirmedHome = named.home
                 id = named.id
                 name = named.name
             } else {
-                id = try await statusConversationID(original, backgroundOnly: true, markRepeatedCard: true)
-                readStatus = true
+                throw AppError.message("이 탭의 대화 ID를 확인하지 못했습니다. 프로필에서 이어갈 대화를 선택하거나 대화 ID를 입력해주세요.")
             }
         }
         guard let uuid = UUID(uuidString: id) else { throw changed }
@@ -1811,13 +1819,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         evidence.conversationID = uuid.uuidString.lowercased()
         let settingsReader = profileExecutionSettingsReader
         let settings = await Task.detached(priority: .userInitiated) { [evidence] in settingsReader(evidence) }.value
+        if let modalID, await visibleProfileScreen(original).flatMap(CodexStatusIdentity.visibleModalSessionID) != modalID { throw changed }
         let last = try await observe()
-        guard !last.providerIdentityAmbiguous || readStatus,
+        guard !last.providerIdentityAmbiguous || modalID != nil,
               last.providerHome == first.providerHome || last.providerHome == confirmedHome,
               last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil)
         else { throw changed }
-        // /status and a process-bound UUID identify the live tab independently
-        // of its decorative title. Only name-based evidence depends on the title.
+        // Only name-based evidence depends on the terminal title.
         if let name, last.conversationID == nil,
            last.session.terminalTitle.map(TerminalProfileTabTitles.stable) != original.terminalTitle.map(TerminalProfileTabTitles.stable),
            CodexProfileConversationBinding.terminalName(last.session.terminalTitle, cwd: original.cwd) != name {
@@ -1839,20 +1847,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return result
     }
 
-    private func visibleProfileResumeID(_ session: AgentSession) async -> UUID? {
-        guard let record = records.first(where: { $0.key == session.id && $0.agent == .codex }),
-              let host = ScreenHost(kind: session.terminal), let adapter = screenAdapters[host] else { return nil }
-        let readArguments = processArgumentsReader
-        guard let id = await Task.detached(priority: .userInitiated, operation: {
-            readArguments(record).flatMap(SessionRestartCommand.codexResumeID(arguments:))
-        }).value else { return nil }
+    private func visibleProfileScreen(_ session: AgentSession) async -> String? {
+        guard let host = ScreenHost(kind: session.terminal), let adapter = screenAdapters[host] else { return nil }
         let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, sourcePID: session.pid, sourceStarted: session.started)
         return try? await adapter.isolatedRead(host) {
             let snapshot = try (adapter.validationScreens ?? adapter.screens)([target])
             guard snapshot.failures.isEmpty, snapshot.screens.count == 1, let frame = snapshot.screens.first,
-                  frame.tty == target.tty, CodexStatusIdentity.showsResumedThread(id, screen: frame.contents) else { return nil }
-            return id
+                  frame.tty == target.tty else { return nil }
+            return frame.contents
         }
+    }
+
+    private func visibleProfileResumeID(_ session: AgentSession, screen: String) async -> UUID? {
+        guard let record = records.first(where: { $0.key == session.id && $0.agent == .codex }) else { return nil }
+        let readArguments = processArgumentsReader
+        guard let id = await Task.detached(priority: .userInitiated, operation: {
+            readArguments(record).flatMap(SessionRestartCommand.codexResumeID(arguments:))
+        }).value, CodexStatusIdentity.showsResumedThread(id, screen: screen) else { return nil }
+        return id
     }
 
     /// The terminal tab header can remain readable while its screen is clipped.

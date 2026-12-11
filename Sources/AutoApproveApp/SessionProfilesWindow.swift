@@ -478,7 +478,7 @@ struct SessionProfileEditor:View {
                                 else {
                                     Button("이 탭의 대화 ID 조회") { query(row.id) }
                                         .controlSize(.small).disabled(saving)
-                                        .help("이 탭의 대화를 확인합니다. 필요하면 빈 Codex 입력창에 /status를 보냅니다.")
+                                        .help("현재 탭과 로컬 대화 기록에서 대화 ID를 확인합니다.")
                                 }
                             }
                         }
