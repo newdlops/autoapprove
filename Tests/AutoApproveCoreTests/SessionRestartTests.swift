@@ -149,6 +149,62 @@ extension ApprovalTests {
         try expectEqual(idleChecks, 2)
     }
 
+    @MainActor func testCompletedCodexTransitionReportsWhyALaterLoginIsNotApplied() async throws {
+        let target = CodexAccountTransitionTarget(home: "/fixture", executable: "/fixture/codex")
+        var failure: String? = "The command and server versions differ"
+        var saved = "new", saves = 0
+        let read: () throws -> CodexAccountTransitionObservation = {
+            if let failure { throw AppError.message(failure) }
+            return .init(savedAccount: saved, serverAccount: "old", serverID: "server", threads: [])
+        }
+        var services = CodexAccountTransitionServices(observe: { _ in try read() }, interrupt: { _, _, _, _ in },
+                                                      restart: { _, _ in }, verify: { _, _, _ in 0 })
+        services.observeForIdleCheck = { _ in try read() }
+        var completed = CodexAccountTransitionState()
+        completed.phase = .complete
+        completed.detail = "Earlier switch finished"
+        completed.account = "old"
+        completed.loginRequestID = "consumed"
+        completed.restartReserved = true
+        completed.reservations = ["thread": "turn"]
+        let coordinator = CodexAccountTransitionCoordinator(target: target, state: completed, services: services, save: { _ in saves += 1 })
+        try expectNil(coordinator.issue)
+        await coordinator.check()
+        try expectEqual(coordinator.state, completed, "A failed periodic read keeps the finished record")
+        try expectEqual(coordinator.issue, failure)
+        await coordinator.check(loginRequestID: "latest")
+        try expectEqual(coordinator.state, completed, "A failed read cannot consume or discard the pending login")
+        try expectEqual(coordinator.issue, failure)
+        try expectEqual(saves, 0)
+        failure = nil; saved = "old"
+        await coordinator.check(loginRequestID: "consumed")
+        try expectEqual(coordinator.state, completed, "The same account keeps the completion summary")
+        try expectNil(coordinator.issue, "A completed read clears the earlier reason")
+        failure = "The saved login could not be read"
+        await coordinator.check(loginRequestID: "latest")
+        try expectEqual(coordinator.issue, failure)
+        failure = nil; saved = "new"
+        await coordinator.check(loginRequestID: "latest")
+        try expectEqual(coordinator.state.phase, .stopping, "The pending login is applied once the read works")
+        try expectEqual(coordinator.state.loginRequestID, "latest")
+        try expectNil(coordinator.issue)
+
+        var stopped = completed
+        stopped.phase = .cancelled
+        failure = "The server could not be reached"
+        let cancelled = CodexAccountTransitionCoordinator(target: target, state: stopped, services: services, save: { _ in saves += 1 })
+        await cancelled.check()
+        try expectEqual(cancelled.state, stopped, "A stopped switch keeps its record and reservations")
+        try expectEqual(cancelled.issue, failure)
+
+        failure = "A first read failed"
+        let fresh = CodexAccountTransitionCoordinator(target: target, services: services, save: { _ in })
+        await fresh.check(loginRequestID: "latest")
+        try expectEqual(fresh.state.phase, .unsupported, "Without a finished record the state itself carries the reason")
+        try expectEqual(fresh.state.detail, failure)
+        try expectNil(fresh.issue)
+    }
+
     func testRestartModelChoices() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let cache = dir.appendingPathComponent("cache/model-catalog")

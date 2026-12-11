@@ -48,13 +48,13 @@ extension CodexAccountTransitionServices {
     static func local(verifyExecutable:(@Sendable (String)throws->Void)?=nil) ->Self {
         var services = Self(observe: { target in
             try await CodexAccountBackground.run {
-                let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                let runtime=try CodexAccountRuntime.forTransition(target,verifyExecutable:verifyExecutable)
                 return try CodexAccountTransitionLocal.observe(target,runtime:runtime)
             }
         }, interrupt: { target, server, thread, turn in
             try await CodexAccountBackground.runAsync {
                 try await trackingDispatch { willMutate in
-                    let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    let runtime=try CodexAccountRuntime.forTransition(target,verifyExecutable:verifyExecutable)
                     guard try CodexAccountTransitionLocal.identity(target,runtime:runtime) == server else { throw AppError.message("중단 직전 Codex 서버가 바뀌었습니다.") }
                     try Task.checkCancellation()
                     // Quiescence includes awaiting the native abort/accounting
@@ -68,7 +68,7 @@ extension CodexAccountTransitionServices {
             try await CodexAccountBackground.run {
                 let runtime: CodexAccountRuntime
                 do {
-                    runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    runtime=try CodexAccountRuntime.forTransition(target,verifyExecutable:verifyExecutable)
                     let fresh = try CodexAccountTransitionLocal.observe(target,runtime:runtime)
                     guard fresh.serverID == expected.serverID, fresh.savedAccount == expected.savedAccount,
                           fresh.serverAccount == expected.serverAccount,
@@ -93,7 +93,7 @@ extension CodexAccountTransitionServices {
             }
         }, verify: { target, witnesses, threads in
             try await CodexAccountBackground.run {
-                let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                let runtime=try CodexAccountRuntime.forTransition(target,verifyExecutable:verifyExecutable)
                 let before = try CodexAccountTransitionLocal.identity(target,runtime:runtime)
                 let connection=try CodexQueueConnection(home:target.home,requestScopedDeadline:true)
                 let serverPID=try connection.peerProcessID()
@@ -119,21 +119,21 @@ extension CodexAccountTransitionServices {
         },resume:{target,expected,original,receipt in
             try await CodexAccountBackground.runAsync {
                 try await trackingDispatch { willMutate in
-                    let runtime=try CodexAccountRuntime(target,verifyExecutable:verifyExecutable)
+                    let runtime=try CodexAccountRuntime.forTransition(target,verifyExecutable:verifyExecutable)
                     return try await CodexAccountContinuationLocal.resume(target,runtime:runtime,expected:expected,original:original,receipt:receipt,willMutate:willMutate)
                 }
             }
         })
         services.observeAfterRestart = { target in
             try await CodexAccountBackground.run {
-                let runtime = try CodexAccountRuntime(target, verifyExecutable: verifyExecutable)
+                let runtime = try CodexAccountRuntime.forTransition(target, verifyExecutable: verifyExecutable)
                 return try CodexAccountTransitionLocal.observe(target, runtime: runtime, accountOnly: true)
             }
         }
         let idleProbe = CodexAccountIdleProbe()
         services.observeForIdleCheck = { target in
             try await CodexAccountBackground.run {
-                let runtime = try CodexAccountRuntime(target, verifyExecutable: verifyExecutable)
+                let runtime = try CodexAccountRuntime.forTransition(target, verifyExecutable: verifyExecutable)
                 return try idleProbe.observe(target, runtime: runtime)
             }
         }
@@ -194,7 +194,7 @@ enum CodexAccountTransitionLocal {
               version["cliVersion"] as? String == current, version["managedCodexVersion"] as? String == current,
               let managed = version["managedCodexPath"] as? String, managed.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: managed),
               let control = version["socketPath"] as? String, URL(fileURLWithPath: control).resolvingSymlinksInPath().path == socket else {
-            throw AppError.message("공식 관리형 Codex 0.166.0 이상과 같은 버전의 CLI가 필요합니다. 현재 실행 방식은 자동 전환을 지원하지 않습니다.")
+            throw AppError.message(versionDifference(result.output) ?? "공식 관리형 Codex 0.166.0 이상과 같은 버전의 CLI가 필요합니다. 현재 실행 방식은 자동 전환을 지원하지 않습니다.")
         }
         try runtime.verifyExecutable(managed)
         try runtime.validate(target)
@@ -212,6 +212,19 @@ enum CodexAccountTransitionLocal {
         }
         reportVerified?(managed, peer)
         return digest([socket, String(info.st_dev), String(info.st_ino), current, String(binary.st_dev), String(binary.st_ino), String(managedInfo.st_ino)]+peer)
+    }
+    /// Names the versions when a running server, its managed release and the
+    /// command executable disagree. Every other failure keeps the general text.
+    static func versionDifference(_ output: String) -> String? {
+        guard let data = output.data(using: .utf8), let version = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject,
+              version["status"] as? String == "running",
+              let server = version["appServerVersion"] as? String, supported(server),
+              let cli = version["cliVersion"] as? String, let managed = version["managedCodexVersion"] as? String,
+              cli != server || managed != server,
+              [cli, managed].allSatisfy({ $0.utf8.count <= 32 && $0.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil }) else { return nil }
+        return managed != server
+            ? "실행 중인 Codex 서버(\(server))와 관리형 설치(\(managed))의 버전이 달라 서버 전환을 보류했습니다. 두 버전이 같아지면 다시 확인합니다."
+            : "실행 중인 Codex 서버(\(server))와 전환 명령에 쓸 CLI(\(cli))의 버전이 달라 서버 전환을 보류했습니다. 같은 버전의 공식 Codex CLI가 필요합니다."
     }
     static func supported(_ version: String) -> Bool {
         let pieces = version.split(separator: ".")

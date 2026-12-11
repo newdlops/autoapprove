@@ -116,5 +116,82 @@ extension ApprovalTests {
             try expectThrows(selected.verifyUnchanged())
         }
     }
+    func testAccountRuntimeFollowsTheReleaseTheDaemonRuns() throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("aa-serving-release-"+UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:root)}
+        let package=root.appendingPathComponent("packages/app-server-daemon")
+        func binary(_ release:String) throws ->URL {
+            let file=package.appendingPathComponent("releases/"+release+"/bin/codex")
+            try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data([0xcf,0xfa,0xed,0xfe,0,0,0,0]).write(to:file)
+            try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:file.path)
+            return file
+        }
+        let old=try binary("0.177.0"),new=try binary("0.177.1")
+        try FileManager.default.createSymbolicLink(at:package.appendingPathComponent("current"),
+            withDestinationURL:package.appendingPathComponent("releases/0.177.1"))
+        let environment=["PATH":"/owned/bin:/usr/bin:/bin"]
+        let session=try CodexCLIContext.resolve(home:root.path,userHome:root.path,executable:old.path,environment:environment)!
+        let serving=new.resolvingSymlinksInPath().path,published=package.appendingPathComponent("current/bin/codex").path
+        let verify:@Sendable (String)throws->Void={path in guard path==serving else {throw AppError.message("Owned unexpected candidate")}}
+        func report(cli:String="0.177.0",server:String="0.177.1",managed:String="0.177.1",path:String?=nil,status:String="running") ->JSONObject {
+            ["status":status,"backend":"pid","appServerVersion":server,"cliVersion":cli,"managedCodexVersion":managed,"managedCodexPath":path ?? published]
+        }
+        var reads=0
+        func selection(_ context:CodexCLIContext,_ value:JSONObject?,verify check:@Sendable (String)throws->Void) throws ->CodexCLIContext {
+            try CodexAccountRuntime.servingRelease(context,verifyExecutable:check,report:{_ in reads+=1;return value})
+        }
+        let aligned=try selection(session,report(),verify:verify)
+        try expectEqual(aligned.executable,serving,"A window on a replaced release uses the release the daemon runs")
+        try expectEqual(aligned.environment["CODEX_HOME"],root.resolvingSymlinksInPath().path)
+        try expectEqual(aligned.environment["PATH"],environment["PATH"])
+        try aligned.verifyUnchanged()
+        try expectEqual(reads,1)
+        let unchanged:[JSONObject?]=[report(cli:"0.177.1"),report(managed:"0.177.2"),report(path:old.path),report(status:"stopped"),
+            report(cli:"0.164.0",server:"0.165.0",managed:"0.165.0"),nil]
+        for value in unchanged {
+            try expectEqual(selection(session,value,verify:verify).executable,session.executable,"Only a running daemon's own matching release replaces the command")
+        }
+        try expectEqual(selection(session,report(),verify:{_ in throw AppError.message("Owned unverified release")}).executable,session.executable,
+                        "An unverified release is never selected")
+        reads=0
+        let current=try CodexCLIContext.resolve(home:root.path,userHome:root.path,executable:published,environment:environment)!
+        try expectEqual(selection(current,report(),verify:verify).executable,current.executable)
+        let plain=root.appendingPathComponent("plain")
+        try FileManager.default.createDirectory(at:plain,withIntermediateDirectories:true)
+        let other=try CodexCLIContext.resolve(home:plain.path,userHome:root.path,executable:old.path,environment:environment)!
+        try expectEqual(selection(other,report(),verify:verify).executable,other.executable)
+        let broken=root.appendingPathComponent("broken"),unusable=broken.appendingPathComponent("packages/app-server-daemon/current/bin/codex")
+        try FileManager.default.createDirectory(at:unusable.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data([0xcf,0xfa,0xed,0xfe,0,0,0,0]).write(to:unusable)
+        try FileManager.default.setAttributes([.posixPermissions:0o644],ofItemAtPath:unusable.path)
+        let unreadable=try CodexCLIContext.resolve(home:broken.path,userHome:root.path,executable:old.path,environment:environment)!
+        try expectEqual(selection(unreadable,report(),verify:verify).executable,unreadable.executable)
+        try expectEqual(reads,0,"The daemon is asked only when the command executable is not its usable release")
+        try expectThrows(CodexAccountRuntime.servingRelease(session,verifyExecutable:verify,report:{_ in throw CancellationError()}))
+        // Only the account transition asks for this. A caller that sends
+        // lifecycle commands through its own context keeps the session's file.
+        let target=CodexAccountTransitionTarget(home:root.path,executable:old.path)
+        try expectEqual(CodexAccountRuntime(target,verifyExecutable:{_ in},environment:environment).context.executable,old.path)
+        let followed=try CodexAccountRuntime(target,verifyExecutable:{_ in},environment:environment,servingRelease:{_ in reads+=1;return report()})
+        try expectEqual(followed.context.executable,serving)
+        try expectEqual(reads,1)
+        try followed.validate(target)
+    }
+    func testAccountVersionDifferenceNamesTheVersions() throws {
+        func output(_ object:JSONObject) throws ->String {String(decoding:try JSONSerialization.data(withJSONObject:object),as:UTF8.self)}
+        let command=try CodexAccountTransitionLocal.versionDifference(output(["status":"running","appServerVersion":"0.177.1","cliVersion":"0.177.0","managedCodexVersion":"0.177.1"]))
+        try expect(command?.contains("서버(0.177.1)") == true && command?.contains("CLI(0.177.0)") == true)
+        let pending=try CodexAccountTransitionLocal.versionDifference(output(["status":"running","appServerVersion":"0.177.0","cliVersion":"0.177.0","managedCodexVersion":"0.177.1"]))
+        try expect(pending?.contains("서버(0.177.0)") == true && pending?.contains("관리형 설치(0.177.1)") == true)
+        let others:[JSONObject]=[
+            ["status":"running","appServerVersion":"0.177.1","cliVersion":"0.177.1","managedCodexVersion":"0.177.1"],
+            ["status":"stopped","appServerVersion":"0.177.1","cliVersion":"0.177.0","managedCodexVersion":"0.177.1"],
+            ["status":"running","appServerVersion":"0.165.0","cliVersion":"0.164.0","managedCodexVersion":"0.165.0"],
+            ["status":"running","appServerVersion":"0.177.1","cliVersion":"0.177.0\u{1B}[31m","managedCodexVersion":"0.177.1"],
+            ["status":"running","appServerVersion":"0.177.1","managedCodexVersion":"0.177.1"]]
+        for other in others {try expectNil(CodexAccountTransitionLocal.versionDifference(output(other)))}
+        try expectNil(CodexAccountTransitionLocal.versionDifference("not json"))
+    }
 }
 #endif

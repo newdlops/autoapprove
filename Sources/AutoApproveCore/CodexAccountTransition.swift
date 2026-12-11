@@ -124,6 +124,10 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
     private let save: (CodexAccountTransitionState) throws -> Void
     private let changed: (CodexAccountTransitionState) -> Void
     private var checking = false
+    /// Why the latest check could not read or apply a login while a finished
+    /// or stopped record had to stay as it was. Never persisted; the next
+    /// completed read clears it.
+    public private(set) var issue: String?
     public init(target: CodexAccountTransitionTarget, state: CodexAccountTransitionState? = nil,
                 services: CodexAccountTransitionServices, save: @escaping (CodexAccountTransitionState) throws -> Void,
                 changed: @escaping (CodexAccountTransitionState) -> Void = { _ in }) {
@@ -145,6 +149,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 : idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
             let observed = try await observe(target)
             try Task.checkCancellation()
+            issue = nil
             let replacesWaitingLogin = explicitLogin && state.waitingBeforeRestart
             if !state.held || replacesWaitingLogin {
                 if state.phase == .cancelled, !explicitLogin, observed.savedAccount == nil || observed.savedAccount == state.account { return }
@@ -387,11 +392,14 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
             if state.phase == .complete {
                 // A later read-only poll cannot make a completed restart
                 // uncertain again or re-arm its already consumed login.
+                // The record stays; the reason is reported beside it.
+                if !(error is CancellationError) { issue = error.localizedDescription }
                 changed(state); return
             }
             if state.phase == .cancelled {
                 // A logout or transient inspection failure is not a new login.
                 // Keep the cancellation identity and all effect reservations.
+                if !(error is CancellationError) { issue = error.localizedDescription }
                 changed(state); return
             }
             state.phase = state.held || state.restartReserved || !state.reservations.isEmpty ? .review : .unsupported

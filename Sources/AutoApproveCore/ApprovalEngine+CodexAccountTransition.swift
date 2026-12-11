@@ -1937,8 +1937,23 @@ extension ApprovalEngine {
                 codexAccountTransitionStates=journal
             }
             codexAccountCoordinators = codexAccountCoordinators.filter { homes.contains($0.key) || journal[$0.key] != nil }
-            codexAccountTransitionNotice = targets.isEmpty ? "관리형 Codex 서버 연결을 아직 확인하지 못했습니다. 실행 중인 Codex를 유지하고 연결을 다시 확인해주세요."
+            var notice = targets.isEmpty ? "관리형 Codex 서버 연결을 아직 확인하지 못했습니다. 실행 중인 Codex를 유지하고 연결을 다시 확인해주세요."
                 : visible > covered ? "Codex \(visible - covered)개는 관리형 서버 연결을 확인하지 못해 자동 전환에서 제외했습니다." : nil
+            // A finished or stopped record keeps its own summary, so the
+            // reason its latest check failed is listed beside it. A reason
+            // stays until that home is read again, which keeps the line from
+            // disappearing while a check is running.
+            func publishNotice() {
+                let reasons = targets.map(\.home).sorted().compactMap { home -> String? in
+                    guard let coordinator = codexAccountCoordinators[home], let issue = coordinator.issue else { return nil }
+                    let pending = codexAccountLoginRequests[home].map { $0 != coordinator.state.loginRequestID } == true
+                    return (targets.count > 1 ? (home as NSString).abbreviatingWithTildeInPath + ": " : "")
+                        + (pending ? "새 로그인을 아직 적용하지 못했습니다. " : "로그인 변경 여부를 확인하지 못했습니다. ") + issue
+                }
+                let lines = [notice].compactMap { $0 } + reasons
+                codexAccountTransitionNotice = lines.isEmpty ? nil : lines.joined(separator: "\n")
+            }
+            publishNotice()
             func priority(_ target: CodexAccountTransitionTarget) -> Int {
                 let state = codexAccountTransitionStates[target.home]
                 if let receipt = codexAccountLoginRequests[target.home], receipt != state?.loginRequestID { return 0 }
@@ -1949,7 +1964,7 @@ extension ApprovalEngine {
                 if codexNativeAttachmentPending[target.home] != nil || codexSessionAttachments.values.contains(where: {
                     $0.home == target.home && [.needsPause,.pauseReserved,.waitingPause,.needsTab,.tabReserved,.exitReserved,.waitingShell,.launchReserved,.verifying].contains($0.phase)
                 }) { continue }
-                if codexNativeAttachmentFailures.contains(target.home) || codexSessionAttachments.values.contains(where:{plan in plan.home==target.home && plan.goalBeforePause != nil && (plan.phase == .review && records.contains(where:{$0.key==plan.context.session.id}) || plan.phase == .connected && plan.stoppedThread==nil)}) {codexAccountTransitionNotice="기존 Goal의 서버 연결을 먼저 확인해주세요. 계정 전환은 보류했습니다.";continue}
+                if codexNativeAttachmentFailures.contains(target.home) || codexSessionAttachments.values.contains(where:{plan in plan.home==target.home && plan.goalBeforePause != nil && (plan.phase == .review && records.contains(where:{$0.key==plan.context.session.id}) || plan.phase == .connected && plan.stoppedThread==nil)}) {notice="기존 Goal의 서버 연결을 먼저 확인해주세요. 계정 전환은 보류했습니다.";publishNotice();continue}
                 guard !Task.isCancelled, epoch == codexAccountTransitionEpoch else { return }
                 let prior = codexAccountTransitionStates[target.home]
                 let latest = codexAccountLoginRequests[target.home]
@@ -1988,7 +2003,11 @@ extension ApprovalEngine {
                     try recordNativeCodexLoginRefresh(home:target.home,id:id)
                 }
                 let stopped=codexSessionAttachments.values.filter{$0.home==target.home && $0.phase == .connected && $0.continuationLoginRequestID != nil && $0.continuationLoginRequestID==codexAccountLoginRequests[target.home]}.compactMap(\.stoppedThread)
+                let reason=codexAccountCoordinators[target.home]?.issue
                 await codexAccountCoordinators[target.home]?.check(loginRequestID:codexAccountLoginRequests[target.home],preStoppedGoals:stopped, inputsDrained:{ self.codexAccountInputsDrained(home:target.home) })
+                guard epoch == codexAccountTransitionEpoch else { return }
+                // Another flow may have published its own result meanwhile.
+                if codexAccountCoordinators[target.home]?.issue != reason { publishNotice() }
             }
             for home in codexAccountTransitionStates.keys where codexAccountTransitionStates[home]?.held == true && !targets.contains(where: { $0.home == home }) {
                 let detail = "원래 Codex 서버·창을 찾지 못했습니다. 자동 명령을 반복하지 않고 대기합니다."

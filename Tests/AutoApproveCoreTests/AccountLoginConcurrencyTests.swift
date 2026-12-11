@@ -127,3 +127,81 @@ extension ApprovalTests {
         try expect(attachments.contains { $0["serverID"] as? String == RemoteDiagnostics.homeID(externalHome) })
     }
 }
+
+extension ApprovalTests {
+    @MainActor func testPendingCodexLoginFailureIsShownBesideFinishedSwitch() async throws {
+        // The same failed read is worded by whether a newer login is waiting,
+        // and names its home once several login homes are connected.
+        for (waiting, count) in [(true, 1), (false, 1), (false, 2)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = AppPaths(directory: root)
+            try paths.prepare()
+            let rows = ProcessDiscovery.parse((0..<count).map { index in """
+            6015\(index) 1 ttys15\(index) 6015\(index) 6016\(index) Tue Dec 1 11:10:00 2026 /bin/zsh
+            6016\(index) 6015\(index) ttys15\(index) 6016\(index) 6016\(index) Tue Dec 1 11:11:00 2026 /fixture/codex
+            """ }.joined(separator: "\n"))
+            var completed = CodexAccountTransitionState()
+            completed.phase = .complete
+            completed.detail = "Earlier switch finished"
+            completed.account = "old"
+            completed.loginRequestID = UUID().uuidString
+            completed.restartReserved = true
+            var homes: [String] = [], sessions: [AgentSession] = [], targets: [CodexAccountTransitionTarget] = []
+            for index in 0..<count {
+                // Discovery drops a finished record whose home folder is gone.
+                let folder = root.appendingPathComponent("codex-home-\(index)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let home = try CodexAccountTransitionTarget.canonicalHome(folder.path), row = rows[index * 2 + 1]
+                let session = AgentSession(id: row.key, agent: .codex, pid: row.pid, started: row.started,
+                                           tty: "/dev/" + row.tty, cwd: root.path, terminal: .terminal)
+                homes.append(home); sessions.append(session)
+                targets.append(.init(home: home, executable: "/fixture/codex", witnesses: [
+                    .init(pid: session.pid, started: session.started, tty: session.tty, threadID: nil)]))
+            }
+            let pending = UUID().uuidString
+            let store = try AuditStore(path: paths.database)
+            try store.set("codexAccountTransitionEnabled", "true")
+            try store.set("codexAccountTransitions.v1", String(decoding: JSONEncoder().encode(
+                Dictionary(uniqueKeysWithValues: homes.map { ($0, completed) })), as: UTF8.self))
+            if waiting {
+                try store.set("codexAccountLoginRequests.v1", String(decoding: JSONEncoder().encode([homes[0]: pending]), as: UTF8.self))
+            }
+            var failure: String? = "The command and server versions differ"
+            var restarts = 0
+            var services = CodexAccountTransitionServices(observe: { _ in
+                if let failure { throw AppError.message(failure) }
+                return .init(savedAccount: waiting ? "new" : "old", serverAccount: "old", serverID: "server", threads: [])
+            }, interrupt: { _, _, _, _ in }, restart: { _, _ in restarts += 1 }, verify: { _, _, _ in 0 })
+            services.observeForIdleCheck = services.observe
+            let managed = CodexManagedServerServices(inspect: { _, _ in .init(phase: .running, version: "0.166.0", detail: "fixture") },
+                                                     prepare: { _, _ in throw AppError.message("Unexpected server mutation") })
+            let engine = try ApprovalEngine(paths: paths, processReader: { rows }, codexGroupReader: { _ in nil },
+                codexGroupEnvironment: { record in ["CODEX_HOME": homes[sessions.firstIndex { $0.pid == record.pid } ?? 0]] }, isolateByDefault: true,
+                codexAccountTransitions: services, codexAccountTargets: { _ in targets }, codexManagedServers: managed)
+            defer { engine.stop() }
+            engine.updateDiscovery(sessions, records: rows)
+            for home in homes { try expectEqual(engine.codexAccountTransitionStates[home], completed) }
+            let wording = waiting ? "새 로그인을 아직 적용하지 못했습니다. " : "로그인 변경 여부를 확인하지 못했습니다. "
+            let expected = homes.sorted().map { home in
+                (count > 1 ? (home as NSString).abbreviatingWithTildeInPath + ": " : "") + wording + (failure ?? "")
+            }.joined(separator: "\n")
+            for _ in 0..<2 {
+                await engine.checkCodexAccountTransitions()
+                for home in homes { try expectEqual(engine.codexAccountTransitionStates[home], completed, "A failed read keeps the finished record") }
+                try expectEqual(engine.codexAccountTransitionNotice, expected, "The reason stays beside the record while the read keeps failing")
+            }
+            try expectEqual(restarts, 0)
+            failure = nil
+            await engine.checkCodexAccountTransitions()
+            if waiting {
+                try expectEqual(engine.codexAccountTransitionStates[homes[0]]?.phase, .stopping, "The pending login starts once the read works")
+                try expectEqual(engine.codexAccountTransitionStates[homes[0]]?.loginRequestID, pending)
+            } else {
+                for home in homes { try expectEqual(engine.codexAccountTransitionStates[home], completed, "An unchanged login leaves the finished record") }
+            }
+            try expectNil(engine.codexAccountTransitionNotice, "The reason is removed with its cause")
+            try expectEqual(restarts, 0)
+        }
+    }
+}

@@ -10,7 +10,8 @@ struct CodexAccountRuntime:Sendable {
 
     init(_ target:CodexAccountTransitionTarget,
          verifyExecutable:(@Sendable (String)throws->Void)?=nil,
-         environment:[String:String]=ProcessInfo.processInfo.environment) throws {
+         environment:[String:String]=ProcessInfo.processInfo.environment,
+         servingRelease report:((CodexCLIContext)throws->JSONObject?)?=nil) throws {
         // A selected-home account operation must not acquire the app process's
         // API key/token instead. Keep executable lookup and ordinary transport
         // settings; authentication belongs to the selected Codex home.
@@ -35,10 +36,52 @@ struct CodexAccountRuntime:Sendable {
             selected=try CodexOfficialExecutable.resolve(home:target.home,userHome:NSHomeDirectory(),executable:executable,records:records,environment:env)
         }
         guard let selected else {throw AppError.message("공식 Codex CLI를 찾지 못했습니다. Codex 설치를 확인해주세요.")}
-        context=selected
+        let verify:@Sendable (String)throws->Void=verifyExecutable ?? {try CodexOfficialExecutable.verify($0)}
+        context=try report.map{try Self.servingRelease(selected,verifyExecutable:verify,report:$0)} ?? selected
         official=verifyExecutable==nil
-        self.verifyExecutable=verifyExecutable ?? {try CodexOfficialExecutable.verify($0)}
+        self.verifyExecutable=verify
         try validate(target)
+    }
+
+    /// Every step of one account transition selects its command executable
+    /// this way. Other callers keep the session's own executable, because
+    /// they send lifecycle commands through a context of their own.
+    static func forTransition(_ target:CodexAccountTransitionTarget,
+                              verifyExecutable:(@Sendable (String)throws->Void)?) throws ->Self {
+        try .init(target,verifyExecutable:verifyExecutable,servingRelease:daemonReport)
+    }
+
+    /// The daemon's updater can install a newer managed release and restart
+    /// the server while every open window keeps the executable that started
+    /// it. Account commands then belong to the release the daemon reports as
+    /// its own. Every other difference, and any doubt about that release,
+    /// keeps the original selection. The result still has to pass the
+    /// caller's version barrier, and no candidate runs before it is verified.
+    static func servingRelease(_ selected:CodexCLIContext,verifyExecutable:@Sendable (String)throws->Void,
+                               report:(CodexCLIContext)throws->JSONObject?) throws ->CodexCLIContext {
+        try Task.checkCancellation()
+        guard let home=selected.environment["CODEX_HOME"],
+              let package=try? CodexManagedPackageSelection.selectedExecutable(home:home) else{return selected}
+        let managed=URL(fileURLWithPath:package).resolvingSymlinksInPath().path
+        guard managed != URL(fileURLWithPath:selected.executable).resolvingSymlinksInPath().path,
+              let version=try report(selected),version["status"] as? String=="running",
+              let server=version["appServerVersion"] as? String,CodexAccountTransitionLocal.supported(server),
+              let cli=version["cliVersion"] as? String,cli != server,
+              version["managedCodexVersion"] as? String==server,
+              let published=version["managedCodexPath"] as? String,published.hasPrefix("/"),
+              URL(fileURLWithPath:published).resolvingSymlinksInPath().path==managed,
+              let replacement=try? selected.selectingNativeExecutable(managed),
+              (try? verifyExecutable(replacement.executable)) != nil,
+              (try? replacement.verifyUnchanged()) != nil else{return selected}
+        return replacement
+    }
+    static func daemonReport(_ context:CodexCLIContext) throws ->JSONObject? {
+        let result:CommandResult
+        do {result=try context.run(["app-server","daemon","version"])}
+        catch is CancellationError {throw CancellationError()}
+        catch {return nil}
+        guard result.status==0,let data=result.output.data(using:.utf8) else{return nil}
+        return (try? JSONSerialization.jsonObject(with:data)) as? JSONObject
     }
 
     func validate(_ target:CodexAccountTransitionTarget) throws {
