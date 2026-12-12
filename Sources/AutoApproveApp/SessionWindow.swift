@@ -634,7 +634,7 @@ private enum SessionListSort: String, CaseIterable {
             let canDisable = engine.snapshot.sessions.contains { selection.contains($0.id) && $0.automatic }
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(selection.count)개 세션 선택됨").font(.title2.weight(.semibold))
-                SessionBatchSettingsButton(engine: engine, sessions: engine.snapshot.sessions.filter { selection.contains($0.id) }, refreshed: { await viewUpdates.refreshModels(engine) })
+                SessionBatchSettingsButton(engine: engine, sessions: engine.snapshot.sessions.filter { selection.contains($0.id) }, modelUpdates: viewUpdates)
                 HStack {
                     Button("자동 승인 켜기") { for id in selection where engine.snapshot.sessions.first(where: { $0.id == id })?.canApprove == true { perform { try engine.setAutomatic(id, enabled: true) } } }
                         .disabled(!canEnable)
@@ -661,8 +661,7 @@ private enum SessionListSort: String, CaseIterable {
                           questionDrafts: questionDrafts,
                           approvalEngine:engine,
                           modelLabel: viewUpdates.modelLabel(session),
-                          speedTitle: viewUpdates.speedTitle(session.id),
-                          refreshModelSettings: { await viewUpdates.refreshModels(engine) },
+                          modelUpdates: viewUpdates,
                           checkCodexProgress:{try engine.requestCodexProgressCheck(id)},cancelCodexProgress:{engine.cancelCodexProgressCheck(id)},
                           osPermissionStatus:engine.snapshot.osPermissions,
                           setOSPermissionAllowed:{try engine.setOSPermissionPolicy(id,allowed:$0)},
@@ -941,8 +940,7 @@ private struct SessionDetail: View {
     var questionDrafts: QuestionReplyDrafts? = nil
     var approvalEngine: ApprovalEngine? = nil
     var modelLabel: String = ""
-    var speedTitle: String?
-    var refreshModelSettings: () async -> Void = {}
+    let modelUpdates: WindowViewUpdates
     var checkCodexProgress:(() throws -> Void)?=nil
     var cancelCodexProgress:(() -> Void)?=nil
     var osPermissionStatus:OSPermissionMonitorStatus?=nil
@@ -972,7 +970,7 @@ private struct SessionDetail: View {
                 }
                 if session.agent != .shell, let approvalEngine {
                     VStack(alignment: .leading, spacing: 4) {
-                        SessionBatchSettingsButton(engine: approvalEngine, sessions: [session], currentSpeedTitle: speedTitle, refreshed: refreshModelSettings)
+                        SessionBatchSettingsButton(engine: approvalEngine, sessions: [session], modelUpdates: modelUpdates)
                         Text(modelLabel).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }

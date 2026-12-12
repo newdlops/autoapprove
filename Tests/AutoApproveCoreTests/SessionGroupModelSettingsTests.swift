@@ -7,6 +7,53 @@ import AutoApproveCore
 #endif
 
 extension ApprovalTests {
+    func testCurrentTerminalModels() throws {
+        let now = Date()
+        func display(_ text: String, _ agent: AgentKind) -> SessionGroupModelSettings? {
+            SessionGroupModelSettings.terminalDisplay(text, agent: agent, at: now)
+        }
+        let composer = "─────\n> Auto mode: edits (shift+tab to cycle)\n─────\n"
+        for (label, model, effort) in [
+            ("Gemini 4 Neon (XHigh)", "gemini-4-neon-xhigh", "xhigh"),
+            ("Gemini 4 Hydrogen (Medium)", "gemini-4-hydrogen-medium", "medium"),
+            ("Gemini 4 Carbon (High)", "gemini-4-carbon-high", "high"),
+            ("Claude Opus 5.5 (Low)", "claude-opus-5-5-low", "low"),
+            ("Claude Sonnet 5.5 (High)", "claude-sonnet-5-5-high", "high")
+        ] {
+            let field = label + " | ~/example | Ctx ░░░░ 0.0%/1.0M | ↑0 ↓0"
+            let actual = display(composer + field, .agy)
+            try expectEqual(actual?.model, model)
+            try expectEqual(actual?.reasoningEffort, effort)
+            try expectNil(display(field + "\n" + composer, .agy))
+            try expectNil(display(composer + field, .claude))
+        }
+        let orchestrator = display(composer + "Orchestrator (Carbon) | ~/example |\nCtx 12%", .agy)
+        try expectEqual(orchestrator?.model, "gemini-pro-orchestrator")
+        try expectNil(orchestrator?.reasoningEffort)
+        let banner = "Claude Code v2.1.341\nOpus 5.5 with high effort · Claude Max\n"
+        let input = "─────\n❯\u{a0}draft\n─────\n"
+        let status = "fixture | Fable 5.2 | ctx 37% | 5h 10% (1h) | 7d 50%\n⏵⏵ auto mode on (shift+tab to cycle)"
+        guard let actual = display(banner + input + "⚠ Usage notice\n" + status, .claude),
+              let startup = display(banner, .claude) else { throw AppError.message("Missing Claude model label") }
+        try expectEqual(actual.model, "claude-fable-5-2")
+        try expectNil(actual.reasoningEffort)
+        try expectEqual(display(banner + input, .claude)?.model, "claude-opus-5-5")
+        try expectEqual(display(banner + input + "example | main | Opus 5.5\n? for shortcuts", .claude)?.reasoningEffort, "high")
+        try expectNil(display(status + "\n" + input, .claude))
+        try expectNil(display("❯ " + banner, .claude))
+        try expectNil(display(input + "example | Fable 5.2 | ctx 101%", .claude))
+        var previous = SessionGroupModelSettings(model: "claude-opus-5-5", reasoningEffort: "high",
+                                                source: "claude_turn_metadata", recordedAt: now.addingTimeInterval(-1))
+        previous.serviceTier = "priority"
+        try expectEqual(previous.mergingDisplay(actual), actual)
+        previous.recordedAt = now.addingTimeInterval(1)
+        try expectEqual(previous.mergingDisplay(actual), previous)
+        previous.recordedAt = .distantPast
+        previous.model = "claude-fable-5-2"
+        try expectEqual(previous.mergingDisplay(actual), previous)
+        try expectEqual(previous.mergingDisplay(startup), previous)
+    }
+
     func testAgyTranscriptModelRecovery() throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -24,6 +71,11 @@ extension ApprovalTests {
         try first.replacingOccurrences(of: "medium", with: "high").appending("\n").write(to: file, atomically: true, encoding: .utf8)
         try expectEqual(reader.read(live)?.model, "gemini-4-neon-high")
         try expectEqual(reader.read(live)?.source, "agy_transcript")
+        try first.replacingOccurrences(of: "neon-medium", with: "hydrogen-xhigh").appending("\n").write(to: file, atomically: true, encoding: .utf8)
+        try expectEqual(reader.read(live)?.reasoningEffort, "xhigh")
+        try first.replacingOccurrences(of: "gemini-4-neon-medium", with: "Gemini 4 Neon (High)").appending("\n").write(to: file, atomically: true, encoding: .utf8)
+        try expectEqual(reader.read(live)?.model, "gemini-4-neon-high")
+        try expectEqual(reader.read(live)?.reasoningEffort, "high")
         live.conversationID = UUID().uuidString
         try expectNil(reader.read(live))
     }
@@ -73,6 +125,13 @@ extension ApprovalTests {
         try save(row)
         try expectEqual(reader.read(live)?.model, "claude-opus-5-5")
         try expectEqual(reader.read(live)?.reasoningEffort, "medium")
+        let error: JSONObject = ["type": "assistant", "sessionId": id, "isApiErrorMessage": true,
+            "perTurnEffort": "high", "message": ["model": "<synthetic>"]]
+        try save(row, suffix: encoded(error))
+        try expectEqual(reader.read(live)?.model, "claude-opus-5-5")
+        try expectEqual(reader.read(live)?.reasoningEffort, "medium")
+        try save(error)
+        try expectNil(reader.read(live))
         let effortChange: JSONObject = ["type": "system", "subtype": "local_command", "sessionId": id,
             "commandRun": ["command": "/effort", "args": "max"], "content": "<local-command-stdout>Set effort level to max</local-command-stdout>"]
         try save(row, suffix: encoded(effortChange))

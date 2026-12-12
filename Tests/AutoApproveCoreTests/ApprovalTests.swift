@@ -549,6 +549,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: duplicate name leader repair",tests.testLeaderDuplicateNameRepair),
             ("Session groups: current phase after report",tests.testGroupCurrentPhaseAfterReport),
             ("Session groups: Antigravity model recovery",tests.testAgyTranscriptModelRecovery),
+            ("Session groups: Claude and Antigravity current model labels",tests.testCurrentTerminalModels),
             ("Session groups: model settings match the exact conversation and refresh",tests.testGroupModelSettingsUseExactConversationAndFreshMetadata),
             ("Session groups: Claude metadata and final turns stay conversation-bound",tests.testClaudeGroupMetadataAndCompletionStayConversationBound),
             ("Session groups: metadata parent directs Claude and recovers a missing Stop report",tests.testCrossAgentMetadataParentAndMissingClaudeStopRecovery),

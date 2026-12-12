@@ -4,8 +4,7 @@ import AutoApproveCore
 @MainActor struct SessionBatchSettingsButton: View {
     let engine: ApprovalEngine
     let sessions: [AgentSession]
-    var currentSpeedTitle: String? = nil
-    let refreshed: () async -> Void
+    let modelUpdates: WindowViewUpdates
     private struct Selection: Identifiable {
         let id = UUID()
         let sessions: [AgentSession]
@@ -18,7 +17,7 @@ import AutoApproveCore
         }
         .disabled(!sessions.contains { $0.agent != .shell && $0.phase != .ended })
         .sheet(item: $selection) { target in
-            SessionBatchSettingsSheet(engine: engine, sessions: target.sessions, currentSpeedTitle: currentSpeedTitle, refreshed: refreshed)
+            SessionBatchSettingsSheet(engine: engine, sessions: target.sessions, modelUpdates: modelUpdates)
         }
     }
 }
@@ -27,6 +26,7 @@ struct SessionRestartModelPicker: View {
     let agent: AgentKind
     @Binding var model: String
     let choices: [SessionRestartModelChoice]
+    let current: String?
     @State private var custom = false
     private static let customTag = "#custom"
 
@@ -35,7 +35,7 @@ struct SessionRestartModelPicker: View {
             custom = value == Self.customTag
             model = custom ? "" : value
         })) {
-            Text("현재 값 유지").tag("")
+            Text(current.map { "현재 값 유지 · " + $0 } ?? "현재 값 유지").tag("")
             ForEach(choices) { choice in
                 Text(verbatim: choice.name).tag(choice.id)
             }
@@ -51,8 +51,7 @@ struct SessionRestartModelPicker: View {
 @MainActor private struct SessionBatchSettingsSheet: View {
     let engine: ApprovalEngine
     let sessions: [AgentSession]
-    var currentSpeedTitle: String? = nil
-    let refreshed: () async -> Void
+    @ObservedObject var modelUpdates: WindowViewUpdates
     @Environment(\.dismiss) private var dismiss
     @State private var options: [String: CodexSessionModelOptions] = [:]
     @State private var errors: [String: String] = [:]
@@ -95,6 +94,10 @@ struct SessionRestartModelPicker: View {
         guard !loading else { return nil }
         return WindowViewUpdates.currentSetting(options.values.map(read), expectedCount: count(.codex))
     }
+    private func current(_ agent: AgentKind, _ read: (String) -> String?) -> String? {
+        let active = sessions.filter { $0.agent == agent && $0.phase != .ended }
+        return WindowViewUpdates.currentSetting(active.map { read($0.id) }, expectedCount: active.count)
+    }
     private var modelIDs: [String] { common(options.values.map { $0.models.map(\.id) }).sorted() }
     private var selectedModels: [CodexSessionModelOptions.Model?] {
         options.values.map { session in session.models.first { $0.id == (model.isEmpty ? session.currentModel : model) } }
@@ -126,8 +129,10 @@ struct SessionRestartModelPicker: View {
                 }
                 if count(.claude) > 0 {
                     Section("Claude Code · \(count(.claude))개") {
-                        SessionRestartModelPicker(agent: .claude, model: $claudeModel, choices: claudeChoices)
-                        picker("추론 수준", value: $claudeEffort, choices: ["low", "medium", "high", "xhigh", "max"])
+                        SessionRestartModelPicker(agent: .claude, model: $claudeModel, choices: claudeChoices,
+                                                  current: current(.claude) { modelUpdates.displayValue($0)?.model })
+                        picker("추론 수준", value: $claudeEffort, choices: ["low", "medium", "high", "xhigh", "max"],
+                               current: current(.claude) { modelUpdates.displayValue($0)?.reasoningEffort })
                         if sessions.count > 1 { speedControl(.claude) }
                         Text("Fast는 해당 모델과 계정이 지원할 때 적용됩니다.").font(.caption).foregroundStyle(.secondary)
                     }.task {
@@ -138,7 +143,8 @@ struct SessionRestartModelPicker: View {
                 }
                 if count(.agy) > 0 {
                     Section("Antigravity · \(count(.agy))개") {
-                        SessionRestartModelPicker(agent: .agy, model: $agyModel, choices: agyChoices)
+                        SessionRestartModelPicker(agent: .agy, model: $agyModel, choices: agyChoices,
+                                                  current: current(.agy) { modelUpdates.displayValue($0)?.model })
                         if let agyError {
                             HStack {
                                 Text(agyError).font(.caption).foregroundStyle(.secondary)
@@ -147,7 +153,8 @@ struct SessionRestartModelPicker: View {
                         } else if agyChoices.isEmpty {
                             ProgressView("모델 목록 불러오는 중…").controlSize(.small)
                         }
-                        picker("추론 수준", value: $agyEffort, choices: ["low", "medium", "high", "xhigh", "max"])
+                        picker("추론 수준", value: $agyEffort, choices: ["low", "medium", "high", "xhigh", "max"],
+                               current: current(.agy) { modelUpdates.displayValue($0)?.reasoningEffort })
                         if sessions.count > 1 { speedControl(.agy) }
                     }.task(id: agyRequest) {
                         agyError = nil
@@ -194,6 +201,7 @@ struct SessionRestartModelPicker: View {
             }
         }.padding(20).frame(width: 480, height: min(660, 350 + CGFloat([AgentKind.codex, .claude, .agy].filter { count($0) > 0 }.count) * 115)).interactiveDismissDisabled(applying)
         .task {
+            if count(.claude) + count(.agy) > 0 { await modelUpdates.refreshModels(engine) }
             for session in sessions {
                 guard !Task.isCancelled else { return }
                 guard session.phase != .ended, session.agent != .shell else {
@@ -209,10 +217,10 @@ struct SessionRestartModelPicker: View {
     @ViewBuilder private func speedControl(_ agent: AgentKind) -> some View {
         switch agent {
         case .codex:
-            let current = currentCodexValue { $0.currentSpeed?.title } ?? (sessions.count == 1 ? currentSpeedTitle : nil)
-            picker("처리 속도", value: $speed, choices: speedIDs, current: current, speedTitles: true)
+            let title = currentCodexValue { $0.currentSpeed?.title } ?? (sessions.count == 1 ? current(.codex, modelUpdates.speedTitle) : nil)
+            picker("처리 속도", value: $speed, choices: speedIDs, current: title, speedTitles: true)
         case .claude:
-            picker("처리 속도", value: $claudeSpeed, choices: ["default", "priority"], current: currentSpeedTitle, speedTitles: true)
+            picker("처리 속도", value: $claudeSpeed, choices: ["default", "priority"], current: current(.claude, modelUpdates.speedTitle), speedTitles: true)
         case .agy:
             LabeledContent("처리 속도", value: "CLI에서 설정 미지원")
         case .shell:
@@ -249,6 +257,6 @@ struct SessionRestartModelPicker: View {
                 applied.insert(session.id)
             } catch { errors[session.id] = error.localizedDescription }
         }
-        await refreshed()
+        await modelUpdates.refreshModels(engine)
     }
 }

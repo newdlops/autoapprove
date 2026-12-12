@@ -17,6 +17,19 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
     /// A repaint time is not a settings change. A stale footer can still be
     /// visible after thread/settings/update has returned the new model.
     public func mergingDisplay(_ screen: Self) -> Self {
+        if screen.source == "agy_terminal_footer" || screen.source == "claude_terminal_footer" || screen.source == "claude_terminal_banner" {
+            let current = screen.source != "claude_terminal_banner" &&
+                (screen.recordedAt ?? .distantPast) >= (recordedAt ?? .distantPast)
+            if let model, let visible = screen.model, model != visible,
+               !(visible.hasPrefix("claude-") && model.hasPrefix(visible + "-") && screen.source != "agy_terminal_footer") {
+                // Effort and speed from a different model must not follow a switch.
+                return current ? screen : self
+            }
+            var result = self
+            if model == nil { result.model = screen.model }
+            if reasoningEffort == nil && source != "claude_effort_command" { result.reasoningEffort = screen.reasoningEffort }
+            return result
+        }
         let footer = screen.source == "codex_terminal_footer"
         let preferFooter = footer && source != "codex_thread_read" &&
             (screen.recordedAt ?? .distantPast) >= (recordedAt ?? .distantPast)
@@ -29,11 +42,10 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
     }
 
     /// Reads only the CLI's banner or composer footer. The result is for display, never for routing a command.
-    static func terminalDisplay(_ raw: String, agent: AgentKind, at date: Date) -> Self? {
+    package static func terminalDisplay(_ raw: String, agent: AgentKind, at date: Date) -> Self? {
         let lines = PromptDetector.normalizedLines(String(raw.suffix(8192))).map {
             $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
-        let efforts: Set<String> = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
         switch agent {
         case .codex:
             guard let prompt = lines.lastIndex(where: { $0 == "›" || $0.hasPrefix("› ") || $0 == "»" || $0.hasPrefix("» ") }) else { return nil }
@@ -44,20 +56,9 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
                     return value
                 }
             }
-        case .claude:
-            for index in lines.indices where lines[index].contains("Claude Code v") {
-                for line in lines.dropFirst(index + 1).prefix(4) {
-                    guard let end = line.range(of: " · ") else { continue }
-                    let words = line[..<end.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: " ▐▛▜▟▙▌▘▝")).split(separator: " ").map(String.init)
-                    guard words.count == 5, ["Fable", "Opus", "Sonnet", "Haiku"].contains(words[0]),
-                          words[1].range(of: #"^[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil,
-                          ["with", "at"].contains(words[2]), efforts.contains(words[3]), words[4] == "effort" else { continue }
-                    var value = Self(model: nil, reasoningEffort: words[3], source: "claude_terminal_banner", recordedAt: date)
-                    value.model = words[0] + " " + words[1]
-                    return value
-                }
-            }
-        case .agy, .shell: break
+        case .claude: return TerminalModelDisplay.claude(lines, at: date)
+        case .agy: return TerminalModelDisplay.agy(lines, at: date)
+        case .shell: break
         }
         return nil
     }
@@ -129,23 +130,25 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
               let started = ProcessEnvironment.startDate(live.session.started),
               (value?.recordedAt ?? .distantPast) < started,
               let argv = ProcessEnvironment.arguments(pid: live.session.pid, started: live.session.started) else { return value }
-        // The relaunch command places explicit model/effort flags immediately before the resume ID.
+        // Both CLIs also accept explicit settings immediately after a resume ID.
         let flag = live.session.agent == .claude ? "--resume" : "--conversation"
         guard let index = argv.lastIndex(of: flag), index + 1 < argv.count,
-              UUID(uuidString: argv[index + 1]) == conversation else { return value }
-        var end = index, model: String?, effort: String?
-        while end >= 2 {
-            let option = argv[end - 2], argument = argv[end - 1]
-            if option == "--model", model == nil { model = argument }
-            else if option == "--effort", effort == nil { effort = argument }
-            else { break }
-            end -= 2
+              UUID(uuidString: argv[index + 1]) == conversation, !argv[..<index].contains("--") else { return value }
+        var start = index, end = index + 2, model: String?, effort: String?
+        let options = ["--model", "--effort"]
+        while start >= 2 && options.contains(argv[start - 2]) { start -= 2 }
+        while end + 1 < argv.count && options.contains(argv[end]) { end += 2 }
+        for i in stride(from: start, to: end, by: 2) {
+            if argv[i] == "--model" { model = argv[i + 1] }
+            if argv[i] == "--effort" { effort = argv[i + 1] }
         }
         guard model != nil || effort != nil,
               (try? TerminalProfileExecutionSettings(model: model, reasoningEffort: effort).validated(agent: live.session.agent.rawValue)) != nil else { return value }
-        var settings = SessionGroupModelSettings(model: model ?? value?.model, reasoningEffort: effort ?? value?.reasoningEffort,
+        let prior = model == nil || model == value?.model ? value : nil
+        let suffix = live.session.agent == .agy ? model.flatMap(Self.agyEffort) : nil
+        var settings = SessionGroupModelSettings(model: model ?? prior?.model, reasoningEffort: effort ?? suffix ?? prior?.reasoningEffort,
             source: "session_launch_arguments", recordedAt: started)
-        settings.serviceTier = value?.serviceTier
+        settings.serviceTier = prior?.serviceTier
         return settings
     }
 
@@ -212,7 +215,8 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                 guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? JSONObject,
                       row["source"] as? String == "MODEL", row["type"] as? String == "PLANNER_RESPONSE",
                       let model = row["model"] as? String else { continue }
-                let settings = SessionGroupModelSettings(model: model, reasoningEffort: Self.agyEffort(model),
+                let modelID = TerminalModelDisplay.agyID(model) ?? model
+                let settings = SessionGroupModelSettings(model: modelID, reasoningEffort: Self.agyEffort(modelID),
                     source: "agy_transcript", recordedAt: (row["created_at"] as? String).flatMap(Self.date))
                 if settings.model != nil { value = settings; break }
             }
@@ -336,10 +340,7 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
     }
 
     static func agyEffort(_ model: String) -> String? {
-        let prefix = "gemini-4-neon-"
-        guard model.hasPrefix(prefix) else { return nil }
-        let effort = String(model.dropFirst(prefix.count))
-        return ["low", "medium", "high"].contains(effort) ? effort : nil
+        TerminalModelDisplay.agyEffort(model)
     }
 
     static func claude(_ bytes: Data, id: String) -> SessionGroupModelSettings? {
@@ -362,8 +363,10 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                     }
                 }
             }
-            guard row["type"] as? String == "assistant", let message = row["message"] as? JSONObject else { continue }
-            let model = message["model"] as? String ?? row["requestedModel"] as? String
+            guard row["type"] as? String == "assistant", row["isApiErrorMessage"] as? Bool != true,
+                  let message = row["message"] as? JSONObject, message["model"] as? String != "<synthetic>",
+                  let model = SessionGroupModelSettings.token(message["model"] as? String) ??
+                    SessionGroupModelSettings.token(row["requestedModel"] as? String) else { continue }
             let speed = (message["usage"] as? JSONObject)?["speed"] as? String
             let tier = speed == "fast" ? "priority" : speed == "standard" ? "default" : nil
             if var selection {

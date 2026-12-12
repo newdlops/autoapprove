@@ -478,7 +478,14 @@ extension ApprovalEngine {
 
     func groupModelSettings(_ groups: [SessionGroup], observed: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {
         let targets = groups.flatMap(\.members).compactMap { SessionGroupMatching.match($0, in: observed) }
-        return await sessionModelSettings(targets)
+        var values = await sessionModelSettings(targets)
+        for live in targets where live.session.agent == .agy || live.session.agent == .claude {
+            guard let screen = recentScreenModel(live.id), !live.providerIdentityAmbiguous,
+                  let conversation = live.conversationID?.lowercased(),
+                  sessions[live.id]?.providerID?.lowercased() == conversation else { continue }
+            values[live.id] = values[live.id]?.mergingDisplay(screen) ?? screen
+        }
+        return values
     }
 
     /// Resolve only the display snapshot. A title observed by a window is not
@@ -593,8 +600,9 @@ extension ApprovalEngine {
             if let event = agyEvents[live.id], event.conversationId == live.conversationID?.lowercased(), let name = event.modelName {
                 if let recorded = settings[live.id], recorded.model == name ||
                     (recorded.recordedAt ?? .distantPast) >= (event.modelRecordedAt ?? .distantPast) { continue }
-                var setting = SessionGroupModelSettings(model: nil, reasoningEffort: SessionGroupModelSettingsReader.agyEffort(name), source: "agy_hook", recordedAt: event.modelRecordedAt)
-                setting.model = String(name.prefix(160)).components(separatedBy: .controlCharacters).joined()
+                let model = TerminalModelDisplay.agyID(name) ?? String(name.prefix(160)).components(separatedBy: .controlCharacters).joined()
+                var setting = SessionGroupModelSettings(model: nil, reasoningEffort: SessionGroupModelSettingsReader.agyEffort(model), source: "agy_hook", recordedAt: event.modelRecordedAt)
+                setting.model = model
                 settings[live.id] = setting
             }
         }
@@ -612,7 +620,7 @@ extension ApprovalEngine {
 
     func recordScreenModel(_ raw: String, session: AgentSession, host: ScreenHost, at date: Date, identicalTo: Date? = nil) {
         let id = session.id
-        guard session.agent == .codex || session.agent == .claude else { return }
+        guard session.agent != .shell else { return }
         let generation = remoteGeneration(session, host: host)
         let conversation = session.providerID ?? session.codexApprovalBinding?.threadID
         let prior = observedModels[id]
@@ -636,21 +644,23 @@ extension ApprovalEngine {
         var values = await sessionModelSettings(targets)
         let active = sessions.values.filter { $0.phase != .ended && $0.agent != .shell }
         let byTTY = Dictionary(grouping: active, by: \.tty)
-        let missing = targets.compactMap { live -> AgentSession? in
+        // Claude and Antigravity can change models before their next logged turn.
+        let candidates = targets.compactMap { live -> AgentSession? in
             let session = live.session, value = values[live.id]
-            guard session.agent == .codex || session.agent == .claude, byTTY[session.tty]?.count == 1,
-                  value?.model == nil || value?.reasoningEffort == nil || (session.agent == .codex && value?.serviceTier == nil),
+            guard session.agent != .shell, byTTY[session.tty]?.count == 1,
+                  session.agent != .codex || value?.model == nil || value?.reasoningEffort == nil || value?.serviceTier == nil,
                   let current = sessions[live.id], current.tty == session.tty, current.started == session.started,
                   remoteCanRead(current) else { return nil }
             return current
         }
-        let unread = missing.filter { groupStatusScreen($0) == nil }
+        let unread = candidates.filter { groupStatusScreen($0) == nil }
         for host in ScreenHost.allCases {
             guard !Task.isCancelled else { return values }
             await readGroupStatusBatch(unread.filter { $0.terminal == host.kind }, host: host)
         }
-        for session in missing {
+        for session in candidates {
             guard let current = sessions[session.id], current.phase != .ended, current.tty == session.tty,
+                  current.providerID == session.providerID, current.screenHandle == session.screenHandle,
                   let frame = groupStatusScreen(current),
                   let displayed = SessionGroupModelSettings.terminalDisplay(frame.raw, agent: current.agent, at: frame.observedAt) else { continue }
             values[session.id] = values[session.id]?.mergingDisplay(displayed) ?? displayed
