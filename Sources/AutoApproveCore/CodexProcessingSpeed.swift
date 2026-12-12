@@ -133,14 +133,43 @@ public struct CodexSessionModelOptions: Sendable {
     let threadID: String
     let home: String
 
-    package static func restoreAfterClear(_ target: CodexReplyTarget, cwd: String, model: String,
-                                          request: (String, JSONObject) throws -> JSONObject) throws {
-        func currentModel() throws -> String? {
-            try thread(target, cwd: cwd, request: request)["model"] as? String
+    static func clearConnection(_ session: AgentSession, target: CodexReplyTarget) throws -> CodexQueueConnection {
+        let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
+        guard CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home], peerPID: try connection.peerProcessID()) == target.home else {
+            throw AppError.message("초기화할 탭이 연결된 Codex 서버를 확인하지 못했습니다.")
         }
-        if try currentModel() == model { return }
-        _ = try request("thread/settings/update", ["threadId": target.threadID, "model": model])
-        guard try currentModel() == model else { throw AppError.message("새 Codex 대화에서 선택한 모델 적용을 아직 확인하지 못했습니다.") }
+        return connection
+    }
+
+    package static func settingsForClear(_ target: CodexReplyTarget, cwd: String, includeTier: Bool = true,
+                                         request: (String, JSONObject) throws -> JSONObject) throws -> TerminalProfileExecutionSettings {
+        let row = try thread(target, cwd: cwd, request: request)
+        let tier = includeTier ? try CodexSpeedControl.currentTier(id: target.threadID, row: row, request: request) : nil
+        return try TerminalProfileExecutionSettings(model: row["model"] as? String,
+            reasoningEffort: row["reasoningEffort"] as? String, serviceTier: tier).validated(agent: "codex")
+    }
+
+    package static func restoreAfterClear(_ target: CodexReplyTarget, cwd: String, settings: TerminalProfileExecutionSettings,
+                                          request: (String, JSONObject) throws -> JSONObject) throws {
+        let desired = try settings.validated(agent: "codex")
+        guard !desired.isEmpty else { return }
+        func matches(afterWrite: Bool) throws -> Bool {
+            let current = try settingsForClear(target, cwd: cwd, includeTier: desired.serviceTier != nil, request: request)
+            guard desired.model == nil || desired.model == current.model,
+                  desired.reasoningEffort == nil || desired.reasoningEffort == current.reasoningEffort else { return false }
+            // Only the server's exact "no rollout" reply produces a nil tier.
+            // A blank thread can accept a speed before it can be read back.
+            return desired.serviceTier == nil || desired.serviceTier == current.serviceTier || (afterWrite && current.serviceTier == nil)
+        }
+        if try matches(afterWrite: false) { return }
+        var params: JSONObject = ["threadId": target.threadID]
+        if let model = desired.model { params["model"] = model }
+        if let effort = desired.reasoningEffort { params["effort"] = effort }
+        if let tier = desired.serviceTier { params["serviceTier"] = tier }
+        _ = try request("thread/settings/update", params)
+        guard try matches(afterWrite: true) else {
+            throw AppError.message("새 Codex 대화에서 모델·추론 수준·처리 속도 적용을 확인하지 못했습니다.")
+        }
     }
 
     static func thread(_ target: CodexReplyTarget, cwd: String, connection: CodexQueueConnection) throws -> JSONObject {

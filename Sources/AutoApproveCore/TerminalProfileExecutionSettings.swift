@@ -8,6 +8,12 @@ public struct TerminalProfileExecutionSettings: Codable, Equatable, Sendable {
         self.model = model; self.reasoningEffort = reasoningEffort; self.serviceTier = serviceTier
     }
     public var isEmpty: Bool { model == nil && reasoningEffort == nil && serviceTier == nil }
+    /// Never combine an effort or tier from a different model with a fresh selection.
+    func fillingMissing(from fallback: Self) -> Self {
+        if let model, let other = fallback.model, model != other { return self }
+        return .init(model: model ?? fallback.model, reasoningEffort: reasoningEffort ?? fallback.reasoningEffort,
+                     serviceTier: serviceTier ?? fallback.serviceTier)
+    }
     public func validated(agent: String) throws -> Self {
         guard model.map({ !$0.isEmpty && $0.first.map { $0.isLetter || $0.isNumber } == true && $0.count <= 256 && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:/+".contains($0)) } }) ?? true,
               reasoningEffort.map({ (agent == "codex" ? ["none","minimal","low","medium","high","xhigh","max","ultra"] : ["low","medium","high","xhigh","max"]).contains($0) }) ?? true,

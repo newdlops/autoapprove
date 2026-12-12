@@ -56,11 +56,17 @@ extension ApprovalEngine {
 
     public func codexSessionSpeed(_ id: String, expected: CodexSpeedSettings? = nil,
                                   change: CodexProcessingSpeed? = nil) async throws -> CodexSpeedSettings {
-        try await withCodexSessionSettings(id) { target, cwd, connection in
+        let updated = try await withCodexSessionSettings(id) { target, cwd, connection in
             try CodexSpeedControl.settings(home: target.home, threadID: target.threadID, cwd: cwd, expected: expected, change: change) {
                 try connection.request($0, $1, classifyError: true)
             }
         }
+        if let change, let thread = updated.threadID {
+            let selected = TerminalProfileExecutionSettings(model: updated.model, serviceTier: change.rawValue)
+            try rememberCodexSettings(selected.fillingMissing(from: selectedCodexSettings(home: updated.home, thread: thread)),
+                                      home: updated.home, thread: thread)
+        }
+        return updated
     }
 
     public func codexModelOptions(_ id: String) async throws -> CodexSessionModelOptions {
@@ -95,12 +101,12 @@ extension ApprovalEngine {
                 let actualModel = row["model"] as? String
                 let actualEffort = row["reasoningEffort"] as? String
                 if (model == nil || actualModel == model) && (effort == nil || actualEffort == effort) {
-                    var currentSpeed = expected.currentSpeed
+                    var currentSpeed = actualModel == expected.currentModel ? expected.currentSpeed : nil
                     if let speed {
                         let tier = try CodexSpeedControl.currentTier(id: target.threadID, row: row) {
                             try connection.request($0, $1, classifyError: true)
                         }
-                        guard tier == speed.rawValue else {
+                        guard tier == nil || tier == speed.rawValue else {
                             throw AppError.message("처리 속도 변경을 요청했지만 Codex에서 선택한 속도를 아직 확인하지 못했습니다.")
                         }
                         currentSpeed = speed
@@ -111,7 +117,12 @@ extension ApprovalEngine {
             }
             throw AppError.message("Codex에 변경 요청을 보냈지만 현재 대화에서 선택한 모델·추론 수준을 확인하지 못했습니다.")
         }
-        if let model { try rememberCodexModel(model, home: updated.home, thread: updated.threadID) }
+        if model != nil || effort != nil || speed != nil {
+            let settings = TerminalProfileExecutionSettings(model: updated.currentModel, reasoningEffort: updated.currentEffort,
+                                                            serviceTier: updated.currentSpeed?.rawValue)
+            let prior = selectedCodexSettings(home: updated.home, thread: updated.threadID)
+            try rememberCodexSettings(settings.fillingMissing(from: prior), home: updated.home, thread: updated.threadID)
+        }
         return updated
     }
 

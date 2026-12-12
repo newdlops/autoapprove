@@ -402,12 +402,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var profileStore: TerminalProfileStore { TerminalProfileStore(directory: paths.directory.appendingPathComponent("session-profiles")) }
 
     func autosaveClearedConversation(_ live: SessionGroupLiveSession, previous: [String],
-                                            groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date(), verifiedModel: String? = nil) {
+                                            groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date(),
+                                            restoredSettings: TerminalProfileExecutionSettings? = nil) {
         let store = profileStore, read = profileExecutionSettingsReader
         profileAutosaveQueue.async { [weak self] in
             do { try store.autosaveAfterClear(live, previousIDs: previous, groupID: groupID, memberID: memberID, occurredAt: at) { session in
                 var settings = read(session) ?? .init()
-                if let verifiedModel { settings.model = verifiedModel }
+                if let restoredSettings { settings = restoredSettings.fillingMissing(from: settings) }
                 return settings.isEmpty ? nil : settings
             } }
             catch {
@@ -5416,14 +5417,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var tabLabelChanges: Set<String> = []
     var pendingTabLabels: [String: (token: UUID, write: @MainActor () async throws -> String)] = [:]
     var tabLabelRetries: [String: Task<Void, Never>] = [:]
-    package var applyClearedCodexModel: @Sendable (AgentSession, CodexReplyTarget, String) async throws -> Void = { session, target, model in
+    package var applyClearedCodexSettings: @Sendable (AgentSession, CodexReplyTarget, TerminalProfileExecutionSettings) async throws -> Void = { session, target, settings in
         try await Task.detached(priority: .userInitiated) {
-            let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)
-            guard CodexServerLocation.connectedHome(pid: session.pid, hints: [target.home], peerPID: try connection.peerProcessID()) == target.home else {
-                throw AppError.message("그룹장 탭이 연결된 Codex 서버를 확인하지 못했습니다.")
-            }
-            try CodexSessionModelOptions.restoreAfterClear(target, cwd: session.cwd, model: model) {
-                try connection.request($0, $1)
+            let connection = try CodexSessionModelOptions.clearConnection(session, target: target)
+            try CodexSessionModelOptions.restoreAfterClear(target, cwd: session.cwd, settings: settings) {
+                try connection.request($0, $1, classifyError: true)
             }
         }.value
     }

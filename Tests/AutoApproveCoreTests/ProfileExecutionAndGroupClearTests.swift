@@ -87,6 +87,13 @@ private actor ClearModelFixture {
     }
 }
 
+private actor AppliedClearSettings {
+    var calls: [String: [TerminalProfileExecutionSettings]] = [:]
+    func record(_ id: String, _ settings: TerminalProfileExecutionSettings) {
+        calls[id, default: []].append(settings)
+    }
+}
+
 extension ApprovalTests {
     func testRestoreClearedThreadModel() throws {
         let target = CodexReplyTarget(executable: "", home: "/fixture", threadID: UUID().uuidString)
@@ -101,7 +108,7 @@ extension ApprovalTests {
             if accepts { model = params["model"] as! String }
             return [:]
         }
-        func apply() throws { try CodexSessionModelOptions.restoreAfterClear(target, cwd: "/project", model: "chosen", request: request) }
+        func apply() throws { try CodexSessionModelOptions.restoreAfterClear(target, cwd: "/project", settings: .init(model: "chosen"), request: request) }
         try apply(); try apply()
         try expectEqual(writes, 1)
         accepts = false; model = "default"
@@ -109,6 +116,195 @@ extension ApprovalTests {
         row["parentThreadId"] = UUID().uuidString
         try expect((try? apply()) == nil)
         try expectEqual(writes, 2)
+    }
+
+    func testClearedCodexExecutionSettings() throws {
+        let target = CodexReplyTarget(executable: "", home: "/fixture", threadID: UUID().uuidString.lowercased())
+        var row: JSONObject = ["id": target.threadID, "cwd": "/project", "source": "cli", "status": ["type": "idle"],
+                               "model": "chosen", "reasoningEffort": "low"]
+        var tier = "default", writes = [JSONObject](), empty = false, ignoreTier = false
+        func call(_ method: String, _ params: JSONObject) throws -> JSONObject {
+            try expectEqual(params["threadId"] as? String, target.threadID)
+            switch method {
+            case "thread/read": return ["thread": row]
+            case "thread/resume":
+                try expectEqual(Set(params.keys), ["threadId", "excludeTurns"])
+                if empty { throw CodexControlRPCError(method: method, code: -32600, reason: "no rollout found for thread id " + target.threadID) }
+                return ["thread": row, "serviceTier": tier]
+            case "thread/settings/update":
+                writes.append(params)
+                if let model = params["model"] { row["model"] = model }
+                if let effort = params["effort"] { row["reasoningEffort"] = effort }
+                if !ignoreTier, let speed = params["serviceTier"] as? String { tier = speed }
+                return [:]
+            default: throw AppError.message("Unexpected RPC " + method)
+            }
+        }
+        func apply(_ value: TerminalProfileExecutionSettings) throws {
+            try CodexSessionModelOptions.restoreAfterClear(target, cwd: "/project", settings: value, request: call)
+        }
+        let desired = TerminalProfileExecutionSettings(model: "chosen", reasoningEffort: "xhigh", serviceTier: "priority")
+        try apply(desired)
+        try expectEqual(Set(writes[0].keys), ["threadId", "model", "effort", "serviceTier"])
+        tier = "fast"
+        try expectEqual(try CodexSessionModelOptions.settingsForClear(target, cwd: "/project", request: call), desired)
+        try apply(desired)
+        try expectEqual(writes.count, 1)
+        try apply(.init(serviceTier: "default"))
+        try expectEqual(Set(writes.last!.keys), ["threadId", "serviceTier"])
+        try apply(.init(reasoningEffort: "high"))
+        try expectEqual(Set(writes.last!.keys), ["threadId", "effort"])
+        ignoreTier = true
+        try expectThrows(try apply(.init(serviceTier: "ultrafast")))
+        ignoreTier = false
+        empty = true
+        try apply(desired)
+        try expectEqual(tier, "priority")
+        empty = false
+        try apply(desired)
+        let count = writes.count
+        row["id"] = UUID().uuidString
+        try expectThrows(try apply(.init(reasoningEffort: "low")))
+        row["id"] = target.threadID
+        row["cwd"] = "/different"
+        try expectThrows(try apply(.init(serviceTier: "default")))
+        try expectThrows(try apply(.init(reasoningEffort: "invalid")))
+        try expectEqual(writes.count, count)
+    }
+
+    @MainActor private func settingsClearEngine(_ fixture: GroupClearFixture, directory: URL,
+                                               settings: [String: TerminalProfileExecutionSettings]) throws -> ApprovalEngine {
+        let adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { fixture.records },
+            screenAdapters: [.iterm: adapter], codexGroupReader: { record in
+                guard let i = fixture.records.firstIndex(where: { $0.key == record.key }) else { return nil }
+                return .init(threadID: fixture.id(i), database: "/fixture/home/thread_history_1.sqlite")
+            }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] },
+            profileExecutionSettingsReader: { session in session.conversationID.flatMap { settings[$0] } },
+            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        engine.groupClearInterval = 0.05
+        return engine
+    }
+
+    @MainActor func testGroupClearKeepsPerMemberSettings() async throws {
+        let fixture = GroupClearFixture(leader: .codex)
+        let directory = URL(fileURLWithPath: "/private/tmp/aa-clear-settings-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let originals = [0, 2].map(fixture.id)
+        let choices = [TerminalProfileExecutionSettings(model: "first", reasoningEffort: "high", serviceTier: "default"),
+                       TerminalProfileExecutionSettings(model: "second", reasoningEffort: "xhigh", serviceTier: "priority")]
+        let engine = try settingsClearEngine(fixture, directory: directory, settings: Dictionary(uniqueKeysWithValues: zip(originals, choices)))
+        defer { engine.stop() }
+        let sessions = [0, 2].map { i -> AgentSession in
+            let row = fixture.records[i]
+            return .init(id: row.key, agent: .codex, pid: row.pid, started: row.started, tty: "/dev/" + row.tty, cwd: "/project", terminal: .iterm)
+        }
+        engine.updateDiscovery(sessions, records: fixture.records)
+        await engine.connectScreenHost(.iterm)
+        let live = try await engine.sessionGroupSessions()
+        let members = try sessions.map { session -> SessionGroupMember in
+            guard let row = live.first(where: { $0.id == session.id }) else { throw AppError.message("Missing fixture session") }
+            return row.member
+        }
+        try expectEqual(members.map(\.conversationID), originals)
+        try expectEqual(members.map(\.providerHome), ["/fixture/home", "/fixture/home"])
+        let group = SessionGroup(name: "per member", members: members, leaderMemberID: members[0].id)
+        let groups = SessionGroupStore(directory: directory)
+        try groups.save([group])
+        let profiles = TerminalProfileStore(directory: directory.appendingPathComponent("session-profiles"))
+        let profile = try profiles.save(.init(name: "retained", entries: members.map {
+            TerminalProfileEntry(title: $0.title, agent: "codex", cwd: $0.cwd, conversationID: $0.conversationID,
+                                 providerHome: $0.providerHome, host: .iterm)
+        }))
+        try profiles.selectAutosaveProfile(profile.id)
+        let changes = AppliedClearSettings()
+        engine.applyClearedCodexSettings = { session, target, value in
+            guard let i = sessions.firstIndex(where: { $0.id == session.id }) else { throw AppError.message("Unknown session") }
+            try expectEqual(target.threadID, fixture.id(i == 0 ? 0 : 2))
+            try expectEqual(target.home, "/fixture/home")
+            try expectEqual(value, choices[i])
+            await changes.record(target.threadID, value)
+        }
+        let args: JSONObject = ["tool": "clear_session_group", "sessionID": sessions[0].id, "owner": UUID().uuidString,
+                                "groupID": group.id.uuidString, "requestID": UUID().uuidString]
+        _ = try await engine.mcpAction(args)
+        // A caller included in the clear cannot wait inside its own MCP request.
+        let status = args.merging(["tool": "get_group_clear_status"]) { $1 }
+        var result: JSONObject = [:]
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(100))
+            result = try await engine.mcpAction(status)
+            if result["done"] as? Bool == true { break }
+        }
+        try expectEqual(result["status"] as? String, "completed", String(describing: result))
+        let ids = [0, 2].map(fixture.id)
+        try expectEqual(fixture.counts(), [1,0,1])
+        try expectEqual(try groups.load()[0].members.map(\.conversationID), ids)
+        let saved = try await awaitProfileIDs(profiles, profile.id, ids)
+        try expectEqual(saved.entries.compactMap(\.executionSettings), choices)
+        let calls = await changes.calls
+        for i in ids.indices {
+            try expectEqual(calls[ids[i]], [choices[i]])
+            try expectEqual(engine.selectedCodexSettings(home: "/fixture/home", thread: ids[i]), choices[i])
+            try expect(engine.selectedCodexSettings(home: "/other-home", thread: ids[i]).isEmpty)
+        }
+    }
+
+    @MainActor func testMCPMemberClearSettingsAfterRestart() async throws {
+        let fixture = GroupClearFixture(leader: .codex)
+        let directory = URL(fileURLWithPath: "/private/tmp/aa-member-settings-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessions = [0, 2].map { i -> AgentSession in
+            let row = fixture.records[i]
+            return .init(id: row.key, agent: .codex, pid: row.pid, started: row.started, tty: "/dev/" + row.tty, cwd: "/project", terminal: .iterm)
+        }
+        let before = fixture.id(2)
+        let members = [0, 2].enumerated().map { SessionGroupLiveSession(session: sessions[$0.offset], conversationID: fixture.id($0.element), providerHome: "/fixture/home").member }
+        let group = SessionGroup(name: "member retry", members: members, leaderMemberID: members[0].id)
+        let groups = SessionGroupStore(directory: directory)
+        let settings = TerminalProfileExecutionSettings(model: "worker-model", reasoningEffort: "max", serviceTier: "ultrafast")
+        let args: JSONObject = ["tool": "clear_group_member", "sessionID": sessions[0].id, "owner": UUID().uuidString,
+            "memberID": members[1].id.uuidString, "groupID": group.id.uuidString, "requestID": UUID().uuidString, "waitSeconds": 0]
+        let calls = AppliedClearSettings()
+        do {
+            let engine = try settingsClearEngine(fixture, directory: directory, settings: [before: settings])
+            defer { engine.stop() }
+            try groups.save([group])
+            engine.applyClearedCodexSettings = { _, target, value in
+                await calls.record(target.threadID, value)
+                throw AppError.message("Disconnected after clear")
+            }
+            engine.updateDiscovery(sessions, records: fixture.records)
+            await engine.connectScreenHost(.iterm)
+            _ = try await engine.mcpAction(args)
+            let audit = try AuditStore(path: AppPaths(directory: directory).database)
+            var saved: SessionGroupClearTarget?
+            for _ in 0..<180 {
+                let raw = audit.value("sessionGroupClearOperations") ?? "[]"
+                saved = try JSONDecoder().decode([SessionGroupClearOperation].self, from: Data(raw.utf8)).first?.targets.first
+                if saved?.afterID != nil && saved?.identityAttempts == 1 { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try expectEqual(saved?.phase, "issued")
+            try expectEqual(saved?.afterID, fixture.id(2))
+            try expectEqual(try groups.load()[0].members[1].conversationID, before)
+        }
+        let engine = try settingsClearEngine(fixture, directory: directory, settings: [:])
+        defer { engine.stop() }
+        engine.applyClearedCodexSettings = { _, target, value in await calls.record(target.threadID, value) }
+        try engine.start(poll: false)
+        engine.updateDiscovery(sessions, records: fixture.records)
+        await engine.connectScreenHost(.iterm)
+        let status = args.merging(["tool": "get_group_clear_status", "waitSeconds": 10]) { $1 }
+        let result = try await engine.mcpAction(status)
+        try expectEqual(result["status"] as? String, "completed", String(describing: result))
+        try expectEqual(fixture.counts(), [0,0,1])
+        let after = fixture.id(2), recorded = await calls.calls
+        try expectEqual(recorded, [after: [settings, settings]])
+        try expectEqual(engine.selectedCodexSettings(home: "/fixture/home", thread: after), settings)
+        try expectEqual(try groups.load()[0].members[1].conversationID, after)
     }
 
     @MainActor func testLeaderSelfClearRetryAndHandoff() async throws {
@@ -147,8 +343,9 @@ extension ApprovalTests {
             engine.updateDiscovery([session], records: [record])
             await engine.connectScreenHost(.iterm)
             let changes = ClearModelFixture()
-            try engine.rememberCodexModel("chosen", home: directory.path, thread: before)
-            engine.applyClearedCodexModel = { verified, target, model in
+            try audit.set("codexSelectedModel:" + directory.standardizedFileURL.path + ":" + before, "chosen")
+            engine.applyClearedCodexSettings = { verified, target, settings in
+                try expectEqual(settings, .init(model: "chosen"))
                 try expectEqual(verified.id, session.id)
                 try expectEqual(target.home, directory.path)
                 try expectEqual(target.threadID, fixture.id(0))
@@ -156,7 +353,7 @@ extension ApprovalTests {
                 let notices = try box.list(groupID: group.id, memberID: member.id, includeAcknowledged: true, limit: 10)
                 try expect(!notices.contains { $0.sourceKey == "leaderHandoff:" + target.threadID })
                 try expectEqual(try SessionGroupStore(directory: directory).load()[0].members[0].conversationID, before)
-                try await changes.apply(target.threadID, model: model)
+                try await changes.apply(target.threadID, model: settings.model ?? "")
             }
             if changed { fixture.resetIdentity(0) }
             let request = UUID(), args: JSONObject = ["tool":"clear_group_member","owner":UUID().uuidString,"sessionID":session.id,
@@ -633,7 +830,7 @@ extension ApprovalTests {
         let groups = SessionGroupStore(directory: directory)
         try groups.save([group])
         let changes = ClearModelFixture()
-        engine.applyClearedCodexModel = { _, target, model in try await changes.apply(target.threadID, model: model) }
+        engine.applyClearedCodexSettings = { _, target, settings in try await changes.apply(target.threadID, model: settings.model ?? "") }
         engine.groupClearInterval = 0.1
         engine.updateDiscovery([session], records: [record])
         for _ in 0..<100 where engine.snapshot.sessions.first?.sessionGroup?.role != .leader {

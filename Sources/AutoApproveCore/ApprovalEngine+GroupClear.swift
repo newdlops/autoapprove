@@ -146,22 +146,50 @@ extension ApprovalEngine {
         return result
     }
 
-    private func codexModelKey(home: String, thread: String) -> String {
-        "codexSelectedModel:" + URL(fileURLWithPath: home).standardizedFileURL.path + ":" + thread.lowercased()
+    private func codexSettingsID(home: String, thread: String) -> String {
+        URL(fileURLWithPath: home).standardizedFileURL.path + ":" + thread.lowercased()
     }
 
-    package func rememberCodexModel(_ model: String, home: String, thread: String) throws {
-        try store.set(codexModelKey(home: home, thread: thread), model)
+    package func selectedCodexSettings(home: String, thread: String) -> TerminalProfileExecutionSettings {
+        let id = codexSettingsID(home: home, thread: thread)
+        if let value = store.value("codexSelectedSettings:" + id),
+           let settings = try? JSONDecoder().decode(TerminalProfileExecutionSettings.self, from: Data(value.utf8)).validated(agent: "codex") {
+            return settings
+        }
+        return .init(model: store.value("codexSelectedModel:" + id))
     }
 
-    /// Old installations did not keep an explicit choice. Use metadata from
-    /// the identified predecessor only; a new thread may already show a default.
-    private func modelBeforeClear(_ session: AgentSession, target: SessionGroupClearTarget) async -> String? {
-        guard let home = target.providerHome else { return nil }
-        if let model = store.value(codexModelKey(home: home, thread: target.beforeID)) { return model }
+    package func rememberCodexSettings(_ settings: TerminalProfileExecutionSettings, home: String, thread: String) throws {
+        guard !settings.isEmpty else { return }
+        let data = try JSONEncoder().encode(settings.validated(agent: "codex"))
+        try store.set("codexSelectedSettings:" + codexSettingsID(home: home, thread: thread), String(decoding: data, as: UTF8.self))
+    }
+
+    /// Read the exact predecessor before /clear. An empty thread may not have
+    /// a rollout yet, so keep its last acknowledged speed as a fallback.
+    private func settingsBeforeClear(_ session: AgentSession, target: SessionGroupClearTarget) async throws -> TerminalProfileExecutionSettings {
+        guard let home = target.providerHome else { return .init() }
+        let selected = selectedCodexSettings(home: home, thread: target.beforeID)
+        if target.phase == "waiting", usesLiveDiagnosticTargets, CodexQueueTransport.isAvailable(home: home) {
+            let source = CodexReplyTarget(executable: "", home: home, threadID: target.beforeID.lowercased())
+            let current = try await Task.detached(priority: .userInitiated) {
+                let connection = try CodexSessionModelOptions.clearConnection(session, target: source)
+                return try CodexSessionModelOptions.settingsForClear(source, cwd: session.cwd) {
+                    try connection.request($0, $1, classifyError: true)
+                }
+            }.value
+            return current.fillingMissing(from: selected)
+        }
+        // Manual leader clears and legacy receipts can arrive after the old
+        // thread has been unloaded. Never resume the predecessor in this path.
         let live = SessionGroupLiveSession(session: session, conversationID: target.beforeID, providerHome: home)
         let reader = profileExecutionSettingsReader
-        return await Task.detached(priority: .utility) { reader(live)?.model }.value
+        let observed = await Task.detached(priority: .utility) { reader(live) }.value
+        let settings = selected.fillingMissing(from: observed ?? .init())
+        if target.phase == "waiting", usesLiveDiagnosticTargets, !settings.isEmpty {
+            throw AppError.message("선택한 설정을 복구할 Codex 서버가 연결되지 않아 초기화를 보류했습니다.")
+        }
+        return settings
     }
 
     func scheduleObservedLeaderModelClear(_ live: SessionGroupLiveSession, before: String, at: Date) throws -> Bool {
@@ -315,8 +343,10 @@ extension ApprovalEngine {
                     target.beforeID = id; target.verifiedAt = Date(); target.identityAttempts = 0; try saveGroupClearTarget(job.id, target)
                     if current.agent == .codex { try await waitForGroupStatusInput(current,backgroundOnly:true) }
                 }
-                if current.agent == .codex, group.isLeader(target.memberID) {
-                    target.retainedModel = await modelBeforeClear(current, target: target)
+                if current.agent == .codex {
+                    target.retainedSettings = try await settingsBeforeClear(current, target: target)
+                    try Task.checkCancellation()
+                    guard sessions[current.id].map(target.identifies) == true else { return }
                 }
                 let issued = Date()
                 target.phase = "issued"; target.issuedAt = issued
@@ -397,37 +427,42 @@ extension ApprovalEngine {
     func finishGroupClear(_ job: SessionGroupClearOperation, target original: SessionGroupClearTarget, current: AgentSession, newID: String,
                           commitMembership: (() throws -> Void)? = nil) async throws {
         var target = original
-        var verifiedModel: String?
+        var restoredSettings: TerminalProfileExecutionSettings?
         guard let next = UUID(uuidString: newID), next != UUID(uuidString: target.beforeID),
               target.afterID.flatMap(UUID.init(uuidString:)).map({ $0 == next }) ?? true else {
             throw AppError.message("모델 복구 중 초기화한 대화가 바뀌었습니다.")
         }
-        if current.agent == .codex, let home = target.providerHome,
-           try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true {
-            if target.retainedModel == nil { target.retainedModel = await modelBeforeClear(current, target: target) }
-            let key = codexModelKey(home: home, thread: newID)
-            let selected = store.value(key)
-            if let model = selected ?? target.retainedModel {
+        if current.agent == .codex, let home = target.providerHome {
+            if target.retainedSettings.isEmpty {
+                target.retainedSettings = try await settingsBeforeClear(current, target: target)
+            }
+            let selected = selectedCodexSettings(home: home, thread: newID)
+            let settings = selected.fillingMissing(from: target.retainedSettings)
+            if !settings.isEmpty {
+                guard sessions[current.id].map(target.identifies) == true,
+                      latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else { throw ClearModelPending() }
+                target.retainedSettings = settings
                 if target.afterID == nil { target.identityAttempts = 0 }
                 target.afterID = newID
                 target.retryLeaderClearIfUnchanged = false
                 try saveGroupClearTarget(job.id, target)
                 do {
-                    try await applyClearedCodexModel(current, .init(executable: "", home: home, threadID: newID), model)
+                    try await applyClearedCodexSettings(current, .init(executable: "", home: home, threadID: newID), settings)
                     try Task.checkCancellation()
                     guard latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else { throw ClearModelPending() }
-                    guard sessions[current.id].map(target.identifies) == true, store.value(key) == selected else {
-                        throw AppError.message("모델을 확인하는 동안 세션이나 선택이 바뀌었습니다.")
+                    guard sessions[current.id].map(target.identifies) == true,
+                          selectedCodexSettings(home: home, thread: newID) == selected else {
+                        throw AppError.message("설정을 확인하는 동안 세션이나 선택이 바뀌었습니다.")
                     }
-                    try rememberCodexModel(model, home: home, thread: newID)
-                    verifiedModel = model
+                    try rememberCodexSettings(settings, home: home, thread: newID)
+                    restoredSettings = settings
                 } catch is ClearModelPending { throw ClearModelPending() } catch {
                     guard !Task.isCancelled, latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else { throw ClearModelPending() }
                     // The clear already succeeded. Retry settings only, even after restart.
                     target.identityAttempts += 1
                     target.retryModelAt = Date().addingTimeInterval(Double(target.identityAttempts * 2))
                     target.phase = target.identityAttempts >= 3 ? "needs_review" : "issued"
-                    target.detail = "초기화된 대화의 모델 복구 대기 · " + error.localizedDescription
+                    target.detail = "초기화된 대화의 모델·추론 수준·처리 속도 복구 대기 · " + error.localizedDescription
                     try saveGroupClearTarget(job.id, target)
                     throw ClearModelPending()
                 }
@@ -471,7 +506,7 @@ extension ApprovalEngine {
         target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
         try saveGroupClearTarget(job.id, target)
         autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
-                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID, verifiedModel: verifiedModel)
+                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID, restoredSettings: restoredSettings)
         lastQueueScan = .distantPast
         refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
     }

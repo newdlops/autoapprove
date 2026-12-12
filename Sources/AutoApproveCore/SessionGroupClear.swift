@@ -13,7 +13,18 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public var savedID: String
     public var afterID: String?
     var retryModelAt: Date?
+    // Keep the original key so a clear issued by an older build can resume.
     var retainedModel: String?
+    var retainedReasoningEffort: String?
+    var retainedServiceTier: String?
+    var retainedSettings: TerminalProfileExecutionSettings {
+        get { .init(model: retainedModel, reasoningEffort: retainedReasoningEffort, serviceTier: retainedServiceTier) }
+        set {
+            retainedModel = newValue.model
+            retainedReasoningEffort = newValue.reasoningEffort
+            retainedServiceTier = newValue.serviceTier
+        }
+    }
     var observedManualClear: Bool?
     var processVerifiedBefore: Bool?
     // Set only by a new self-clear request after an uncertain write.
@@ -23,7 +34,7 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public var phase: String = "waiting"
     public var detail: String?
     public var identityAttempts = 0
-    var awaitingModelReview: Bool { phase == "needs_review" && afterID != nil && retainedModel != nil }
+    var awaitingModelReview: Bool { phase == "needs_review" && afterID != nil && !retainedSettings.isEmpty }
     public var terminal: Bool { ["completed", "failed", "needs_review"].contains(phase) }
     func identifies(_ session: AgentSession) -> Bool {
         runtimeID == session.id && pid == session.pid && started == session.started &&
