@@ -1105,6 +1105,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: Codex mailbox batches preserve order and priority",tests.testCodexMailboxBatchLimits),
             ("Session groups: Codex mailbox submits one verified follow-up without typing",tests.testCodexMailboxWorkingDelivery),
             ("Session groups: Codex mailbox protects drafts and uncertain receipts",tests.testCodexMailboxWorkingHolds),
+            ("Session groups: Codex mailbox recovers earlier turns with exact receipts",tests.testCodexMailboxHistoryReceipts),
             ("Session groups: live Codex identity retries missing headers without guessing",tests.testCodexLiveIdentityRetriesOnlyMissingHeaders),
             ("PTY creation: pending admission and stop keep inventory responsive",tests.testPTYCreationAdmissionAndStopDoNotBlockReaders),
             ("PTY creation: cancellation keeps the main actor responsive",tests.testPTYCreationCancellationLeavesMainActorResponsive),

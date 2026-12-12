@@ -219,7 +219,12 @@ extension ApprovalEngine {
                 settleMailboxWake()
                 continue
             }
-            try box.finishDelivery(delivery, result: "direct_submitted", retryAt: receiptDue)
+            // Look for positive evidence on the next pass, even during a long turn.
+            // A negative check must still respect the full loss-detection grace.
+            let earlyReceipt = message.kind == .message &&
+                group?.members.contains { $0.id == message.recipientID && $0.agent == .codex } == true
+            let checkAt = earlyReceipt ? min(receiptDue, Date().addingTimeInterval(groupMailboxPollInterval)) : receiptDue
+            try box.finishDelivery(delivery, result: "direct_submitted", retryAt: checkAt)
             settleMailboxWake()
 
             func settleMailboxWake() {
@@ -326,6 +331,42 @@ extension ApprovalEngine {
         return "입력창 모양을 판독하지 못함"
     }
 
+    /// The most recent turn can already be a later message. Check each original
+    /// conversation once before checking for loss or retrying any of its inputs.
+    func recoverCodexGroupReceipts(_ due: [SessionGroupMailbox.DueReceipt], live: SessionGroupLiveSession,
+                                   box: SessionGroupMailbox) async -> Set<UUID> {
+        guard live.session.agent == .codex, !live.providerIdentityAmbiguous,
+              let thread = live.conversationID, UUID(uuidString: thread) != nil,
+              let home = live.providerHome, home.hasPrefix("/") else { return [] }
+        var sent: [UUID: Date] = [:], heads: [UUID: UUID] = [:]
+        for entry in due where !activeGroupMailboxMessages.contains(entry.id) {
+            guard let message = try? box.message(entry.id), message.acknowledgedAt == nil,
+                  message.kind == .message || (message.kind == .notice && message.sourceKey?.hasPrefix("followup:") != true),
+                  let date = try? box.submittedAt(message.id), let head = try? box.submissionHead(message.id) else { continue }
+            sent[head] = date
+            heads[message.id] = head
+        }
+        guard !sent.isEmpty else { return [] }
+        let location = CodexThreadLocation(threadID: thread.lowercased(),
+            database: URL(fileURLWithPath: home).appendingPathComponent("thread_history_1.sqlite").path)
+        guard let evidence = try? await Task.detached(priority: .utility, operation: { [sent] in
+            try CodexTurnReader.groupReceipts(location, submitted: sent)
+        }).value, !Task.isCancelled, !remoteInputStopped else { return Set(heads.keys) }
+        var received = false
+        for (id, receipt) in evidence.found {
+            guard (try? box.submittedAt(id)) == sent[id],
+                  (try? box.confirmedPrompt(id, conversation: thread, prompt: receipt.prompt)) == true else { continue }
+            receiveGroupTurn(conversation: thread, turn: "codex:" + receipt.turn, prompt: receipt.prompt, response: nil)
+            received = true
+        }
+        if received { wakeGroupMailbox(live.id) }
+        return Set(heads.compactMap { id, head in
+            guard let date = sent[head] else { return id }
+            return evidence.found[head] != nil || evidence.inconclusive.contains(head) ||
+                Date().timeIntervalSince(date) < groupMailboxReceiptGrace ? id : nil
+        })
+    }
+
     private func verifyGroupReceipts(_ messages: [SessionGroupMailbox.DueReceipt], observed: [SessionGroupLiveSession]) async {
         guard let box = try? groupMailbox() else { return }
         let groups = (try? SessionGroupStore(directory: paths.directory).load()) ?? []
@@ -335,6 +376,13 @@ extension ApprovalEngine {
             guard let due = recipients[group.id] else { continue }
             for member in group.members where due.contains(member.id) {
                 matches[group.id, default: [:]][member.id] = SessionGroupMatching.match(member, in: observed)
+            }
+        }
+        var protected = Set<UUID>()
+        for (group, due) in Dictionary(grouping: messages, by: \.groupID) {
+            for (recipient, items) in Dictionary(grouping: due, by: \.recipientID) {
+                guard let live = matches[group]?[recipient], live.session.agent == .codex else { continue }
+                protected.formUnion(await recoverCodexGroupReceipts(items, live: live, box: box))
             }
         }
         var deferred: [(SessionGroupMailbox.DueReceipt, Date)] = []
@@ -351,7 +399,8 @@ extension ApprovalEngine {
                 } catch { continue }
             }
             let later = Date().addingTimeInterval(groupMailboxReceiptGrace)
-            guard let live = matches[message.groupID]?[message.recipientID], let session = sessions[live.id] else {
+            guard !protected.contains(message.id), let live = matches[message.groupID]?[message.recipientID],
+                  let session = sessions[live.id] else {
                 deferred.append((message, later))
                 continue
             }

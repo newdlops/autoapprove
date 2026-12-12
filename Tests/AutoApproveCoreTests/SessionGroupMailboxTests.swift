@@ -9,6 +9,79 @@ import CSQLite
 
 extension ApprovalTests {
 #if DEBUG
+    @MainActor func testCodexMailboxHistoryReceipts() async throws {
+        let history = try HistoryFixture()
+        let directory = history.directory, thread = UUID().uuidString.lowercased()
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("thread_history_1.sqlite"),
+                                                  withDestinationURL: URL(fileURLWithPath: history.location.database))
+        try history.sql("ALTER TABLE thread_items ADD COLUMN created_at_ms INTEGER;")
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), processReader: { [] },
+                                        isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        let session = AgentSession(id: "fixture", agent: .codex, pid: 109991, started: "today", tty: "/dev/fixture",
+                                   cwd: directory.path, terminal: .iterm)
+        let live = SessionGroupLiveSession(session: session, conversationID: thread, providerHome: directory.path)
+        let recipient = live.member
+        let sender = SessionGroupMember(agent: .codex, title: "sender", cwd: directory.path, conversationID: UUID().uuidString)
+        let group = SessionGroup(name: "history", members: [sender, recipient])
+        try SessionGroupStore(directory: directory).save([group])
+        let box = try SessionGroupMailbox(directory: directory)
+        let time = Date().addingTimeInterval(-120)
+        func submit(_ text: String, kind: SessionGroupMessage.Kind = .message) throws -> SessionGroupMessage {
+            let item = try box.enqueue(groupID: group.id, senderID: sender.id, recipientID: recipient.id,
+                                       kind: kind, text: text, at: time)
+            try box.noteAttempt(item.id, result: "direct_submitted", retryAt: .distantPast, increment: true)
+            try box.recordSubmission(item.id, conversation: thread, prompt: item.terminalPrompt(senderTitle: sender.title), at: time)
+            return item
+        }
+        var sequence = 0
+        func insert(_ item: SessionGroupMessage, into turn: String, status: String = "completed",
+                    other: Bool = false, before: Bool = false, suffix: String = "", extra: Bool = false) throws {
+            sequence += 1
+            let source = other ? UUID().uuidString : thread
+            let text = item.terminalPrompt(senderTitle: sender.title) + suffix
+            let row: JSONObject = ["type": "userMessage", "content": [["type": "text", "text": text]]]
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: row), as: UTF8.self)
+                .replacingOccurrences(of: "'", with: "''")
+            let timestamp = Int64(time.addingTimeInterval(before ? -1 : 1).timeIntervalSince1970 * 1000)
+            if !extra {
+                try history.sql("INSERT INTO thread_turns VALUES('\(source)','\(turn)','\(status)',NULL,\(sequence),NULL);")
+            }
+            try history.sql("""
+                INSERT INTO thread_items VALUES('\(source)','\(turn)','item-\(sequence)',\(sequence),'userMessage',1,'\(json)',\(timestamp));
+                """)
+        }
+        let earlier = try submit("earlier"), running = try submit("working")
+        let stale = try submit("before submission"), different = try submit("changed"), other = try submit("wrong thread")
+        let ambiguous = try submit("two inputs"), followup = try submit("question", kind: .question)
+        try insert(earlier, into: "original")
+        try insert(stale, into: "too-early", before: true)
+        try insert(different, into: "not-exact", suffix: " extra")
+        try insert(other, into: "elsewhere", other: true)
+        try insert(ambiguous, into: "multiple")
+        try insert(ambiguous, into: "multiple", extra: true)
+        try insert(followup, into: "needs-answer")
+        try insert(running, into: "latest", status: "inProgress")
+        let pending = try box.overdueReceipts()
+        try expectEqual(pending.count, 7)
+        let protected = await engine.recoverCodexGroupReceipts(pending, live: live, box: box)
+        for item in [earlier, running] {
+            try expect(protected.contains(item.id))
+            try expectEqual(try box.message(item.id)?.lastResult, "observed")
+            try expectEqual(try box.message(item.id)?.attempts, 1)
+        }
+        for item in [stale, different, other, ambiguous, followup] {
+            try expectNil(try box.message(item.id)?.acknowledgedAt)
+        }
+        try expect(protected.contains(different.id))
+        try expect(protected.contains(ambiguous.id))
+        try expect(!protected.contains(followup.id))
+        try history.sql("DROP TABLE thread_items;")
+        let unreadable = await engine.recoverCodexGroupReceipts(pending, live: live, box: box)
+        try expect(unreadable.contains(stale.id))
+        try expectNil(try box.message(stale.id)?.acknowledgedAt)
+    }
+
     func testCodexMailboxBatchLimits() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mailbox-order-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -181,6 +181,63 @@ public enum CodexTurnReader {
         state.finalItemUpdatedAt = finalItemUpdatedAt
         return state
     }
+
+    struct GroupReceipt {
+        let turn: String
+        let prompt: String
+    }
+
+    /// A queued turn can replace the previous one between two completion polls.
+    /// Check one bounded page of user items for the original thread. A missing
+    /// page or timestamp is not evidence that the input was lost.
+    static func groupReceipts(_ location: CodexThreadLocation, submitted: [UUID: Date]) throws
+        -> (found: [UUID: GroupReceipt], inconclusive: Set<UUID>) {
+        guard let first = submitted.values.min() else { return ([:], []) }
+        let subject = "그룹 메시지 수신 확인"
+        let db = try CodexHistoryAccess.open(location.database, subject: subject)
+        defer { sqlite3_close_v2(db) }
+        let sql = """
+            SELECT i.turn_id, i.created_at_ms, t.status FROM thread_items i
+            LEFT JOIN thread_turns t ON t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+            WHERE i.thread_id=? AND i.item_type='userMessage'
+            ORDER BY i.rollout_ordinal DESC LIMIT 512
+            """
+        var raw: OpaquePointer?
+        let result = sqlite3_prepare_v2(db, sql, -1, &raw, nil)
+        guard result == SQLITE_OK, let statement = raw else {
+            throw CodexHistoryAccess.failure(db, subject: subject, result: result)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, location.threadID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        var found: [UUID: GroupReceipt] = [:], incomplete = false, count = 0
+        var earliest = Date.distantFuture
+        while true {
+            try Task.checkCancellation()
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw CodexHistoryAccess.failure(db, subject: subject, result: step) }
+            count += 1
+            guard let turn = sqlite3_column_text(statement, 0), sqlite3_column_type(statement, 1) == SQLITE_INTEGER,
+                  let status = sqlite3_column_text(statement, 2) else { incomplete = true; continue }
+            let date = Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 1)) / 1000)
+            earliest = min(earliest, date)
+            guard date >= first else { continue }
+            let turnID = String(cString: turn)
+            guard ["completed", "inProgress"].contains(String(cString: status)),
+                  let prompt = groupPrompt(database: db, threadID: location.threadID, turnID: turnID) else {
+                incomplete = true
+                continue
+            }
+            guard let id = SessionGroupMessage.terminalMessageID(prompt), let sent = submitted[id], date >= sent else { continue }
+            found[id] = GroupReceipt(turn: turnID, prompt: prompt)
+            if found.count == submitted.count { break }
+        }
+        let inconclusive = Set(submitted.compactMap { id, sent in
+            incomplete || (count == 512 && earliest > sent) ? id : nil
+        })
+        return (found, inconclusive)
+    }
+
     private static func groupPrompt(database: OpaquePointer, threadID: String, turnID: String) -> String? {
         var statement: OpaquePointer?
         let sql = "SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=? AND item_type='userMessage' LIMIT 2"
