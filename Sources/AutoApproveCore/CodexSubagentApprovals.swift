@@ -180,6 +180,38 @@ struct CodexServerApproval {
     }
 }
 
+/// Only a detected, single-use Allow menu can supply this additional check.
+/// Codex can display just the first few arguments of two different tool calls.
+package struct AutoApproveToolPermission: Sendable {
+    let tool: String
+    let fields: [String: String]
+
+    package init?(_ prompt: ApprovalPrompt) {
+        guard prompt.answer == "1", !prompt.serverVerifiedFence, prompt.hasRequestBoundary else { return nil }
+        let lines = prompt.summary.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let prefix = "Allow the autoapprove MCP server to run tool \""
+        guard let heading = lines.first, heading.hasPrefix(prefix), heading.hasSuffix("\"?") else { return nil }
+        let name = String(heading.dropFirst(prefix.count).dropLast(2))
+        guard AutoApproveMCPServer.tools.contains(where: { $0["name"] as? String == name }) else { return nil }
+        var visible: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let separator = line.range(of: ": ") else { return nil }
+            let key = String(line[..<separator.lowerBound]), value = String(line[separator.upperBound...])
+            guard !key.isEmpty, !value.isEmpty, visible[key] == nil else { return nil }
+            visible[key] = value
+        }
+        tool = name
+        fields = visible
+    }
+
+    func matches(_ item: JSONObject) -> Bool {
+        guard item["type"] as? String == "mcpToolCall", item["server"] as? String == "autoapprove",
+              item["tool"] as? String == tool, let arguments = item["arguments"] as? JSONObject else { return false }
+        return fields.allSatisfy { key, value in arguments[key] as? String == value }
+    }
+}
+
 package enum CodexSubagentApprovals {
     static func activity(root: String, rows: [JSONObject], loaded: Set<String> = []) throws -> CodexActivitySnapshot {
         let owned = ownedThreads(root: root, rows: rows, includeInactive: true)
@@ -282,6 +314,89 @@ package enum CodexSubagentApprovals {
         let serverCommandCWD = (item["cwd"] as? String) ?? threadCWD
         return FencedCodexVerification(home: target.home, threadID: threadID, turnID: turnID, itemID: itemID,
             serverCommand: serverCommand, serverCommandCWD: serverCommandCWD)
+    }
+
+    /// A matching screen by itself is never evidence of another permission.
+    /// Require the call spanning the original dispatch to have finished, then
+    /// a different, uniquely pending call in that same turn on the same root.
+    package static func nextAutoApproveItem(turns: [JSONObject], permission: AutoApproveToolPermission,
+                                            dispatchedAt: Date, now: Date) -> String? {
+        let running = turns.filter { $0["status"] as? String == "inProgress" }
+        guard running.count == 1, let turn = running.first, let turnID = turn["id"] as? String, !turnID.isEmpty,
+              let items = turn["items"] as? [JSONObject] else { return nil }
+        let active = items.filter(isActiveExecutionItem)
+        let dispatch = Int64(dispatchedAt.timeIntervalSince1970 * 1000)
+        guard active.count == 1, let next = active.first, permission.matches(next),
+              let nextID = next["id"] as? String, !nextID.isEmpty,
+              let start = next["startedAtMs"] as? Int64, start > dispatch, start <= Int64(now.timeIntervalSince1970 * 1000),
+              ["result", "error", "completedAtMs", "durationMs"].allSatisfy({ next[$0] == nil || next[$0] is NSNull }) else { return nil }
+        let previous = items.filter { item in
+            guard permission.matches(item), let status = item["status"] as? String,
+                  status == "completed" || status == "failed",
+                  let began = item["startedAtMs"] as? Int64, let ended = item["completedAtMs"] as? Int64,
+                  began <= dispatch, dispatch <= ended, ended <= start else { return false }
+            return true
+        }
+        guard previous.count == 1, let previousID = previous.first?["id"] as? String,
+              !previousID.isEmpty, previousID != nextID else { return nil }
+        return nextID
+    }
+
+    // Loading the full turn can exceed the queue's per-message limit. Walk
+    // the active turn with deferred outputs. Missing or incomplete pages
+    // cannot establish that there is only one pending tool.
+    package static func autoApproveTurns(threadID: String, permission: AutoApproveToolPermission,
+                                         request: (String, JSONObject) throws -> JSONObject) throws -> [JSONObject] {
+        let response = try request("thread/turns/list", ["threadId": threadID, "limit": 2,
+            "sortDirection": "desc", "itemsView": "notLoaded"])
+        let active = (response["data"] as? [JSONObject] ?? []).filter { $0["status"] as? String == "inProgress" }
+        guard active.count == 1, var turn = active.first, let turnID = turn["id"] as? String, !turnID.isEmpty else { return [] }
+        var params: JSONObject = ["threadId": threadID, "turnId": turnID, "sortDirection": "desc", "limit": 100,
+            "deferOutput": ["commandExecution": true, "mcpToolCall": true]]
+        var items: [JSONObject] = [], cursors = Set<String>()
+        for _ in 0..<32 {
+            try Task.checkCancellation()
+            let page = try request("thread/items/list", params)
+            guard let entries = page["data"] as? [JSONObject], entries.count <= 100 else { return [] }
+            for entry in entries {
+                guard entry["turnId"] as? String == turnID, var item = entry["item"] as? JSONObject else { return [] }
+                guard isActiveExecutionItem(item) || permission.matches(item) else { continue }
+                if item["status"] as? String != "inProgress" {
+                    item.removeValue(forKey: "result")
+                    item.removeValue(forKey: "error")
+                }
+                item["startedAtMs"] = entry["startedAtMs"]
+                item["completedAtMs"] = entry["completedAtMs"]
+                items.append(item)
+            }
+            if page["nextCursor"] == nil || page["nextCursor"] is NSNull {
+                turn["items"] = items
+                return [turn]
+            }
+            guard let cursor = page["nextCursor"] as? String, !cursor.isEmpty, cursors.insert(cursor).inserted else { return [] }
+            params["cursor"] = cursor
+        }
+        return []
+    }
+
+    static func corroborateNextAutoApproveCall(target: CodexReplyTarget, cwd: String,
+                                              permission: AutoApproveToolPermission, dispatchedAt: Date) throws -> String? {
+        let connection = try CodexQueueConnection(home: target.home, timeout: 3)
+        func waitingOnRoot() throws -> Bool {
+            let result = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])
+            guard let row = result["thread"] as? JSONObject, row["id"] as? String == target.threadID,
+                  CodexQueueTransport.isLoadedRoot(row, cwd: cwd), isWaitingApprovalStatus(row),
+                  let status = row["status"] as? JSONObject,
+                  status["activeFlags"] as? [String] == ["waitingOnApproval"] else { return false }
+            return true
+        }
+        guard try waitingOnRoot(), try loadedThreadIDs(connection).contains(target.threadID) else { return nil }
+        let turns = try autoApproveTurns(threadID: target.threadID, permission: permission) {
+            try connection.request($0, $1)
+        }
+        guard let item = nextAutoApproveItem(turns: turns, permission: permission, dispatchedAt: dispatchedAt, now: Date()),
+              try waitingOnRoot() else { return nil }
+        return item
     }
 
     private static func isWaitingApprovalStatus(_ row: JSONObject) -> Bool {

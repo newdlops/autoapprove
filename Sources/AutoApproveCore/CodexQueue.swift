@@ -73,6 +73,7 @@ public struct CodexQueueTransport: Sendable {
     public var conversations: @Sendable (CodexReplyTarget, String) async throws -> [CodexQueueConversation]
     public var validate: @Sendable (CodexReplyTarget, String) async throws -> Void
     package var corroborateFencedApproval: (@Sendable (CodexReplyTarget, String, ApprovalPrompt) async throws -> FencedCodexVerification?)?
+    package var nextAutoApproveCall: (@Sendable (CodexReplyTarget, String, AutoApproveToolPermission, Date) async throws -> String?)?
     package var isLiveFencedApprovalCheck: Bool = false
     public init(list: @escaping @Sendable (CodexReplyTarget) async throws -> [CodexQueuedInput],
                 delete: @escaping @Sendable (CodexReplyTarget, [String]) async throws -> CodexQueueDeletion,
@@ -167,6 +168,12 @@ public struct CodexQueueTransport: Sendable {
             } onCancel: {
                 work.cancel()
             }
+        }
+        transport.nextAutoApproveCall = { target, cwd, permission, dispatchedAt in
+            try await Task.detached(priority: .utility) {
+                try CodexSubagentApprovals.corroborateNextAutoApproveCall(target: target, cwd: cwd,
+                    permission: permission, dispatchedAt: dispatchedAt)
+            }.value
         }
         transport.isLiveFencedApprovalCheck = true
         return transport

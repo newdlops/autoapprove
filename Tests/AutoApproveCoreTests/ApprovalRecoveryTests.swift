@@ -84,6 +84,105 @@ private final class DeliveredFrameProbe:@unchecked Sendable {
 extension ApprovalTests {
 #if DEBUG
     func testAgySingleUseScreenDelivery() async throws {
+        // Keep each scenario's locals and defers in its own scope. Combining
+        // them in one async function makes Swift duplicate a huge coroutine.
+        try checkAgyTranscriptValidation()
+        let raw = Self.agyCommandScreen
+        try await checkAgyScreenScenarios(raw: raw)
+        try await checkAgyHostLeaseRequirements(raw: raw)
+        try await checkAgyReceiptPersistence(raw: raw)
+        let fixture = try await checkAgyHookGuardPersistence(frameA: raw)
+        try await checkAgyHostDisconnect(frameA: raw)
+        try await checkAgyRiskNotice(raw: raw)
+        try await checkAgySuccessiveSteps(frameA: raw)
+        try await checkAgySlowLookup(frameA: raw)
+        try await checkAgyRetryAfterGenerationChange(frameA: raw)
+        try checkAgyLeaseRevocation()
+        try await checkAgyOrphanedSeal(fixture)
+        try await checkAgyReadOnlySeal(fixture)
+        try await checkAgyStalePersistenceRetry(fixture)
+        try await checkAgyVSCodePermitSupport(fixture)
+        try await checkAgyManagedPTYAbort(raw: raw)
+        try await checkAgyGuardAcrossDiscovery(fixture)
+        try checkAgyMissingReceiptAndOversizedSeal(fixture)
+        try await checkAgySameEngineRestart(fixture)
+        try await checkAgyCrossProcessPermitRevocation(fixture)
+        try await checkAgyPreStartupHold(fixture)
+        try await checkAgyRestoredGuardOwnership(fixture)
+        try await checkAgyExternalStoreGeneration(fixture)
+        try await checkAgyStartupLockContention(fixture)
+        try checkAgyMissingGuardRow(fixture)
+        try await checkAgyConcurrentSealUpdate(fixture)
+        try checkAgyRefreshOnStart(fixture)
+        try await checkAgyStopDuringSeal(fixture)
+        try checkAgySiblingCallOwnership(fixture)
+        try await checkAgyRestoredCallOwnership(fixture)
+        try await checkAgyExternalCommitDuringRetry(fixture)
+        try await checkAgyDatabaseSwapDuringRetry(fixture)
+        try checkAgySynchronousSaveConflict(fixture)
+        try await checkAgyBusyInitialBaseline(fixture)
+        try checkAgyInactiveConversationAge()
+        try checkAgyEmbeddedNULCorruption(fixture)
+        try await checkAgyHooksDuringStartup(fixture)
+        try await checkAgyReplacedDatabase(fixture)
+        try checkAgySealPublication()
+        try await checkAgyDiscoveryReadiness(fixture)
+        try checkAgyStopDuringStartup(fixture)
+        try await checkAgyOrderedCompletionReplay(fixture)
+        try checkAgyStartupSentinelFailure(fixture)
+        try checkAgyManagedSessionFreshness(fixture)
+        try await checkAgyNestedProcesses(fixture)
+        try await checkAgyConcurrentOwnerStartup(fixture)
+        try await checkAgyCompletionSnapshot(fixture)
+        try await checkAgyLiveGenerationChange(fixture)
+        try checkAgyPublicStoreInitialization()
+        try await checkAgyCompletionOverflow(fixture)
+        try checkAgyPersistentFailureMarker(fixture)
+        try checkAgyLiveProcessAfterDiscovery(fixture)
+        try await checkAgyEarlyIdleStop(fixture)
+        try checkAgyNestedConversationSwitch(fixture)
+        try checkAgyTransientSealReadFailure(fixture)
+        try await checkAgyEngineDatabaseStartup(fixture)
+        try checkAgyPersistenceLockBusy(fixture)
+        try checkAgyOwnerLockPermissions(fixture)
+        try await checkAgyR18Hardening(
+            guardRecords: fixture.records,
+            guardSessions: fixture.sessions,
+            guardAgent: fixture.agent,
+            guardID: fixture.sessionID,
+            conv1: fixture.conv1,
+            safePwdHook: fixture.safePwdHook,
+            noopITermAdapter: fixture.adapter,
+            vscKeyboard: fixture.keyboard,
+            decodeHook: { try decodeHook($0, conversation: $1, extra: $2) },
+            configureAgy: { configureAgy($0, clean: $1) }
+        )
+    }
+
+    private func configureAgy(_ engine: ApprovalEngine, host: ScreenHost = .iterm, cwd: String = "/tmp/approval-fixture", clean: String? = nil) {
+        engine.screenConnections[host]?.enabled = true
+        engine.agyProcessCWD = { _ in cwd }
+        if let clean {
+            for sid in engine.sessions.keys {
+                engine.agyObservedCleanSessions.insert(ApprovalEngine.agyCleanSessionKey(sid, conversation: clean))
+            }
+        }
+    }
+
+    private func decodeHook(_ event: String, conversation: String, extra: JSONObject = [:]) throws -> AgyHookRequest {
+        var payload = extra
+        payload["conversationId"] = conversation
+        payload["hookEventName"] = event
+        return try JSONDecoder().decode(AgyHookRequest.self, from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private final class AgySealOnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func take() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
+    }
+
+    private func checkAgyTranscriptValidation() throws {
         let args = ["CommandLine": #""git status --short""#, "BypassSandbox": "false", "toolSummary": #""Git status""#, "WaitMsBeforeAsync": "1000"]
         let bypassArgs = ["CommandLine": #""git status --short""#, "BypassSandbox": "true", "toolSummary": #""Git status""#, "WaitMsBeforeAsync": "1000"]
         let call: JSONObject = ["name": "run_command", "args": args]
@@ -221,21 +320,12 @@ extension ApprovalTests {
         try expectEqual(parallelMatch.step, 4)
         try expectEqual(parallelMatch.callIndex, 1)
         try expectNil(AgyTranscript.pendingApproval(rows: [parallelRow, genericRow], dialog: parsedCommand))
+    }
 
-        func configureAgy(_ engine: ApprovalEngine, host: ScreenHost = .iterm, cwd: String = "/tmp/approval-fixture", clean: String? = nil) {
-            engine.screenConnections[host]?.enabled = true
-            engine.agyProcessCWD = { _ in cwd }
-            if let clean {
-                for sid in engine.sessions.keys {
-                    engine.agyObservedCleanSessions.insert(ApprovalEngine.agyCleanSessionKey(sid, conversation: clean))
-                }
-            }
-        }
-
+    private func checkAgyScreenScenarios(raw: String) async throws {
         let elevenSafe = (1...11).map { "echo line_\($0)" }.joined(separator: "\n")
         let elevenDangerous = (1...7).map { "echo line_\($0)" }.joined(separator: "\n") + "\nsudo shutdown -h now\n" + (9...11).map { "echo line_\($0)" }.joined(separator: "\n")
         let fullBypassCmd = "/usr/bin/swift build --disable-sandbox --cache-path .build/cache --product AutoApproveApp"
-        let raw = Self.agyCommandScreen
         let scenarios = [
             "valid", "sandbox-bypass", "hidden-safe", "hidden-dangerous",
             "hook-ask-safe", "hook-guarded-call", "hook-guarded-until-idle",
@@ -324,6 +414,9 @@ extension ApprovalTests {
             try await Task.sleep(for: .milliseconds(140))
             try expectEqual(probe.inputs.count, shouldApprove ? 1 : 0, scenario)
         }
+    }
+
+    private func checkAgyHostLeaseRequirements(raw: String) async throws {
         // OrcaAdapter and TmuxRelay fail closed for agy even if invoked directly, and guarded/unguarded dispatchApproval
         // rejects missing agy lease without leaving any temporary permit file behind.
         try expectEqual(try OrcaAdapter.approve(target: ScreenTarget(tty: "/dev/fixture", handle: "orca-1"), expectedScreen: raw, agent: .agy), .screenChanged)
@@ -348,7 +441,9 @@ extension ApprovalTests {
         let permitsAfter = Set((try? FileManager.default.contentsOfDirectory(atPath: tmpDir.path))?.filter { $0.hasPrefix("aa-approval-") } ?? [])
         try expect(guardedMissingLeaseRejected, "guardedApproval must reject agy without lease")
         try expectEqual(permitsAfter.subtracting(permitsBefore), [], "Rejected guardedApproval must not leave temporary permit files")
+    }
 
+    private func checkAgyReceiptPersistence(raw: String) async throws {
         // Multi-request A -> B -> A must never replay A, and a restarted engine sharing the same store must not replay A either.
         let sharedProbe = ApprovalRecoveryProbe()
         let (engineA, sessionsA, sharedDir) = try recoveryEngine(sharedProbe, agents: [.agy])
@@ -468,12 +563,6 @@ extension ApprovalTests {
         }
         // Other conversation's Stop(fullyIdle: true) and same conversation's SessionStart MUST NOT graduate conv:55:0.
         let hookAgent = restartedRecords[0]
-        func decodeHook(_ event: String, conversation: String, extra: JSONObject = [:]) throws -> AgyHookRequest {
-            var payload = extra
-            payload["conversationId"] = conversation
-            payload["hookEventName"] = event
-            return try JSONDecoder().decode(AgyHookRequest.self, from: JSONSerialization.data(withJSONObject: payload))
-        }
         let otherHookAgent = ProcessDiscovery.parse("82099 1 ttys999 82099 82099 Mon Sep 21 09:00:00 2026 /usr/local/bin/agy")[0]
         _ = unconfirmedEngine.handleAgyHook(try decodeHook("Stop", conversation: UUID().uuidString.lowercased(), extra: ["fullyIdle": true]), from: otherHookAgent)
         _ = unconfirmedEngine.handleAgyHook(try decodeHook("SessionStart", conversation: conv), from: hookAgent)
@@ -497,7 +586,24 @@ extension ApprovalTests {
         unconfirmedEngine.receiveScreen(sessionID: sessionID, raw: frameA, generation: "gen-unconfirmed", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(140))
         try expectEqual(unconfirmedProbe.inputs.count, 1, "Graduated step 55 receipt must still prevent replay")
+    }
 
+    private struct AgyGuardFixture {
+        let records: [ProcessRecord]
+        let sessions: [AgentSession]
+        let sessionID: String
+        let agent: ProcessRecord
+        let conv1: String
+        let conv2: String
+        let safePwdHook: AgyHookRequest
+        let frame: String
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { _, _, _ in .screenChanged }, reveal: { _ in nil })
+        let keyboard = NativeTypingActivity()
+        let idleComposerScreen = "────────────────────────────────────────\n>\n────────────────────────────────────────\ngemini-3.1-pro | 10% context\n"
+        let otherSessionRecords = ProcessDiscovery.parse("82097 1 ttys892 82097 82097 Mon Sep 21 09:04:00 2026 /usr/local/bin/agy")
+    }
+
+    private func checkAgyHookGuardPersistence(frameA: String) async throws -> AgyGuardFixture {
         // P1-4: Real handleAgyHook per-conversation guard survives SessionStart, conversation switch, AND engine restart;
         // clears only on matching PostToolUse / Stop(fullyIdle: true) for that conversation.
         let guardProbe = ApprovalRecoveryProbe()
@@ -596,6 +702,11 @@ extension ApprovalTests {
         try await Task.sleep(for: .milliseconds(140))
         try expectEqual(failedSaveProbe.inputs.count, 0, "Missing clean seal on restart must fail closed for screen approval")
 
+        return AgyGuardFixture(records: guardRecords, sessions: guardSessions, sessionID: guardID, agent: guardAgent,
+            conv1: conv1, conv2: conv2, safePwdHook: safePwdHook, frame: frameA)
+    }
+
+    private func checkAgyHostDisconnect(frameA: String) async throws {
         // New P1: Disconnecting or failing screen host read cancels and clears hook-mode agy session; reconnect requires fresh observation.
         final class FailReadSwitch: @unchecked Sendable {
             private let lock = NSLock()
@@ -647,7 +758,9 @@ extension ApprovalTests {
         try expectEqual(discProbe.inputs.count, 0, "Reconnect without fresh observation must not send")
         discEngine.receiveScreen(sessionID: discID, raw: frameA, generation: "gen-reconnected", source: .itermScreen)
         try await waitForRecovery({ discProbe.inputs.count == 1 }, "Fresh screen after reconnect must approve once")
+    }
 
+    private func checkAgyRiskNotice(raw: String) async throws {
         // P2-5 + P2 reviewDetail: Risk notice survives discovery & transient repaint (1 audit),
         // and reviewDetail on a safe timed-out request is NOT overwritten by subsequent frames.
         let riskProbe = ApprovalRecoveryProbe()
@@ -679,7 +792,9 @@ extension ApprovalTests {
         try await waitForRecovery({ riskEngine.sessions[riskID]?.systemCommandRisk != nil && riskEngine.sessions[riskID]?.phase == .approval }, "Returning to same risky panel must restore risk notice")
         try expectEqual(riskEngine.snapshot.events.filter { $0.guardDecision != nil }.count, 1, "Guard audit must remain deduplicated to 1 record")
         try expectEqual(riskProbe.inputs.count, 0)
+    }
 
+    private func checkAgySuccessiveSteps(frameA: String) async throws {
         // New P2-A + reviewDetail preservation: Identical screen across two distinct steps approves each once,
         // and an explicit reviewDetail on an attempted request survives subsequent repaints.
         final class StepCounter: @unchecked Sendable {
@@ -717,7 +832,9 @@ extension ApprovalTests {
         stepEngine.receiveScreen(sessionID: stepID, raw: frameA, generation: "gen-same", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expectEqual(stepProbe.inputs.count, 2, "Repaint of step 21 must not double-approve")
+    }
 
+    private func checkAgySlowLookup(frameA: String) async throws {
         // New P2-B: Slow corroboration coalesces repeated identical frames instead of cancelling and restarting.
         final class SlowLookupCounter: @unchecked Sendable {
             private let lock = NSLock()
@@ -747,7 +864,9 @@ extension ApprovalTests {
         try expectEqual(slowCounter.value(), 1, "Repeated identical frames during slow corroboration must coalesce into 1 lookup")
         try await waitForRecovery({ slowProbe.inputs.count == 1 }, "Coalesced slow corroboration must complete and approve once")
         try expectEqual(slowCounter.value(), 3, "Expected 1 coalesced corroboration + 1 scheduler revalidation + 1 final write-boundary lease check")
+    }
 
+    private func checkAgyRetryAfterGenerationChange(frameA: String) async throws {
         // P2-1: proven non-delivery (.screenChanged) after a generation change must release the in-flight reservation and retry.
         let retryProbe = ApprovalRecoveryProbe()
         retryProbe.blockedTTY = "/dev/ttys891"
@@ -768,7 +887,9 @@ extension ApprovalTests {
         try await Task.sleep(for: .milliseconds(80))
         retryProbe.release()
         try await waitForRecovery({ retryProbe.inputs.count == 2 }, "Proven non-delivery on older generation must release reservation for newer generation retry")
+    }
 
+    private func checkAgyLeaseRevocation() throws {
         // P1-5: AgyApprovalLease revalidation at final write boundary aborts if live transcript/conversation/permit changed.
         final class LeaseFlag: @unchecked Sendable {
             private let lock = NSLock()
@@ -786,12 +907,13 @@ extension ApprovalTests {
         try expectFalse(lease.isValid(), "Lease must fail closed when live ownership/transcript revalidation fails")
         lease.revoke()
         try expectFalse(FileManager.default.fileExists(atPath: permit.path), "Revoking lease must unlink attached permit")
+    }
 
+    private func checkAgyOrphanedSeal(_ fixture: AgyGuardFixture) async throws {
         // R7 P1-2: Orphaned clean seal with deleted/reset DB MUST fail closed and MUST NOT be overwritten.
-        let noopITermAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { _, _, _ in .screenChanged }, reveal: { _ in nil })
         let orphanDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-orphan-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: orphanDir) }
-        let orphanInitEngine = try ApprovalEngine(paths: AppPaths(directory: orphanDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let orphanInitEngine = try ApprovalEngine(paths: AppPaths(directory: orphanDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         orphanInitEngine.stop()
         let orphanSealURL = orphanDir.appendingPathComponent("agy-hook-guard-clean")
         let originalSeal = try String(contentsOf: orphanSealURL, encoding: .utf8)
@@ -802,27 +924,29 @@ extension ApprovalTests {
         let orphanAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try orphanProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let orphanEngine = try ApprovalEngine(paths: AppPaths(directory: orphanDir), processReader: { guardRecords }, screenAdapters: [.iterm: orphanAdapter])
+        let orphanEngine = try ApprovalEngine(paths: AppPaths(directory: orphanDir), processReader: { fixture.records }, screenAdapters: [.iterm: orphanAdapter])
         defer { orphanEngine.stop() }
-        orphanEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try orphanEngine.setAutomatic(guardID, enabled: true)
+        orphanEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try orphanEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(orphanEngine)
-        orphanEngine.sessions[guardID]?.channel = .hook
-        orphanEngine.sessions[guardID]?.providerID = conv1
-        orphanEngine.agyProcessConversation = { _, _ in conv1 }
+        orphanEngine.sessions[fixture.sessionID]?.channel = .hook
+        orphanEngine.sessions[fixture.sessionID]?.providerID = fixture.conv1
+        orphanEngine.agyProcessConversation = { _, _ in fixture.conv1 }
         orphanEngine.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 5, callIndex: 0, toolName: "run_command", command: "git status --short")
         }
-        try expectEqual(orphanEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Orphaned seal with reset DB must hold hook auto_approve")
-        let orphanRiskyDecision = orphanEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        try expectEqual(orphanEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Orphaned seal with reset DB must hold hook auto_approve")
+        let orphanRiskyDecision = orphanEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-orphan-risky", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(orphanRiskyDecision, "deny", "Corrupted store must deny risky PreToolUse instead of opening unguarded prompt")
-        orphanEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-orphan", source: .itermScreen)
+        orphanEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-orphan", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expectEqual(orphanProbe.inputs.count, 0, "Orphaned seal with reset DB must fail closed for screen approval")
         try expectEqual(try String(contentsOf: orphanSealURL, encoding: .utf8), originalSeal, "Orphaned clean seal must not be overwritten")
+    }
 
+    private func checkAgyReadOnlySeal(_ fixture: AgyGuardFixture) async throws {
         // R7 residual P1-1: Unremovable clean seal (0o555 dir) must deny risky ask-hook, write seal_unremovable to DB,
         // and fail closed after directory permissions are restored and engine restarts.
         let roDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-ro-" + UUID().uuidString)
@@ -830,16 +954,16 @@ extension ApprovalTests {
             _ = chmod(roDir.path, 0o755)
             try? FileManager.default.removeItem(at: roDir)
         }
-        let roEngine = try ApprovalEngine(paths: AppPaths(directory: roDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
-        roEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try roEngine.setAutomatic(guardID, enabled: true)
+        let roEngine = try ApprovalEngine(paths: AppPaths(directory: roDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
+        roEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try roEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(roEngine)
-        roEngine.sessions[guardID]?.channel = .hook
-        roEngine.sessions[guardID]?.providerID = conv1
+        roEngine.sessions[fixture.sessionID]?.channel = .hook
+        roEngine.sessions[fixture.sessionID]?.providerID = fixture.conv1
         try expectEqual(chmod(roDir.path, 0o555), 0)
-        let roRiskyDecision = roEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let roRiskyDecision = roEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-ro-risky", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(roRiskyDecision, "deny", "Unpersistable risky PreToolUse must upgrade ask to deny")
         try expectEqual(chmod(roDir.path, 0o755), 0)
         roEngine.stop()
@@ -849,22 +973,24 @@ extension ApprovalTests {
         let roRestartAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try roRestartProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let roRestartEngine = try ApprovalEngine(paths: AppPaths(directory: roDir), processReader: { guardRecords }, screenAdapters: [.iterm: roRestartAdapter])
+        let roRestartEngine = try ApprovalEngine(paths: AppPaths(directory: roDir), processReader: { fixture.records }, screenAdapters: [.iterm: roRestartAdapter])
         defer { roRestartEngine.stop() }
-        roRestartEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try roRestartEngine.setAutomatic(guardID, enabled: true)
+        roRestartEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try roRestartEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(roRestartEngine)
-        roRestartEngine.sessions[guardID]?.channel = .hook
-        roRestartEngine.sessions[guardID]?.providerID = conv1
-        roRestartEngine.agyProcessConversation = { _, _ in conv1 }
+        roRestartEngine.sessions[fixture.sessionID]?.channel = .hook
+        roRestartEngine.sessions[fixture.sessionID]?.providerID = fixture.conv1
+        roRestartEngine.agyProcessConversation = { _, _ in fixture.conv1 }
         roRestartEngine.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 6, callIndex: 0, toolName: "run_command", command: "git status --short")
         }
-        try expectEqual(roRestartEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask")
-        roRestartEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-ro-restart", source: .itermScreen)
+        try expectEqual(roRestartEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask")
+        roRestartEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-ro-restart", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expectEqual(roRestartProbe.inputs.count, 0, "seal_unremovable marker must fail closed across restart")
+    }
 
+    private func checkAgyStalePersistenceRetry(_ fixture: AgyGuardFixture) async throws {
         // R7 P1-1: Detached persistence retry MUST NOT issue a clean seal for a stale revision or after stop().
         final class RetryGate: @unchecked Sendable {
             private let lock = NSLock()
@@ -884,14 +1010,14 @@ extension ApprovalTests {
         let raceDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-retry-race-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: raceDir) }
         let raceGate = RetryGate()
-        let raceEngine = try ApprovalEngine(paths: AppPaths(directory: raceDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let raceEngine = try ApprovalEngine(paths: AppPaths(directory: raceDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         raceEngine.agyPersistenceRetryDelay = 0.03
         raceEngine.agyBeforeDetachedPersistenceWrite = { raceGate.enter() }
-        raceEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try raceEngine.setAutomatic(guardID, enabled: true)
+        raceEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try raceEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(raceEngine)
-        raceEngine.sessions[guardID]?.channel = .hook
-        raceEngine.sessions[guardID]?.providerID = conv1
+        raceEngine.sessions[fixture.sessionID]?.channel = .hook
+        raceEngine.sessions[fixture.sessionID]?.providerID = fixture.conv1
         var raceLockDB: OpaquePointer?
         defer {
             if let db = raceLockDB {
@@ -901,18 +1027,18 @@ extension ApprovalTests {
         }
         try expectEqual(sqlite3_open(AppPaths(directory: raceDir).database, &raceLockDB), SQLITE_OK)
         try expectEqual(sqlite3_exec(raceLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        let firstFailedDecision = raceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let firstFailedDecision = raceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-race-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(firstFailedDecision, "deny")
         _ = sqlite3_exec(raceLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(raceLockDB)
         raceLockDB = nil
         // Wait until detached retry for rev1 pauses before writing SQLite, then mutate state on MainActor (rev2).
         try await waitForRecovery({ raceGate.enteredCount() >= 1 }, "First detached retry should enter gate")
-        let secondDirtyDecision = raceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let secondDirtyDecision = raceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-race-2", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(secondDirtyDecision, "deny")
         // Release rev1 detached write; it MUST NOT create a clean seal because rev2 superseded it.
         raceGate.firstRelease.signal()
@@ -924,13 +1050,15 @@ extension ApprovalTests {
         raceGate.secondRelease.signal()
         try await Task.sleep(for: .milliseconds(100))
         try expectFalse(FileManager.default.fileExists(atPath: raceSealURL.path), "Stopped detached retry must never publish a clean seal")
-        let raceRestartEngine = try ApprovalEngine(paths: AppPaths(directory: raceDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let raceRestartEngine = try ApprovalEngine(paths: AppPaths(directory: raceDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         defer { raceRestartEngine.stop() }
-        raceRestartEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try raceRestartEngine.setAutomatic(guardID, enabled: true)
+        raceRestartEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try raceRestartEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(raceRestartEngine)
-        try expectEqual(raceRestartEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Unsealed state after cancelled retry must fail closed on restart")
+        try expectEqual(raceRestartEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Unsealed state after cancelled retry must fail closed on restart")
+    }
 
+    private func checkAgyVSCodePermitSupport(_ fixture: AgyGuardFixture) async throws {
         // R7 P2-2: Outdated VS Code extension (missing agyPermitApproval) stays manual; updated extension auto-approves with permit.
         let vscDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-vsc-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: vscDir) }
@@ -938,9 +1066,8 @@ extension ApprovalTests {
         var vscSession = AgentSession(id: vscRecords[0].key, agent: .agy, pid: vscRecords[0].pid, started: vscRecords[0].started, tty: "/dev/" + vscRecords[0].tty, cwd: "/tmp/approval-fixture", terminal: .vscode)
         vscSession.channel = .hook
         let vscConv = UUID().uuidString.lowercased()
-        let vscKeyboard = NativeTypingActivity()
-        vscKeyboard.set(idle: 100, bundle: nil)
-        let vscEngine = try ApprovalEngine(paths: AppPaths(directory: vscDir), processReader: { vscRecords }, screenAdapters: [:], nativeKeyboardActivity: vscKeyboard.activity)
+        fixture.keyboard.set(idle: 100, bundle: nil)
+        let vscEngine = try ApprovalEngine(paths: AppPaths(directory: vscDir), processReader: { vscRecords }, screenAdapters: [:], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { vscEngine.stop() }
         vscEngine.updateDiscovery([vscSession], records: vscRecords)
         try vscEngine.setAutomatic(vscSession.id, enabled: true)
@@ -969,7 +1096,7 @@ extension ApprovalTests {
         vscEngine.receive([
             "id": "scr-old",
             "method": "screen",
-            "params": ["terminalID": vscTermID, "screen": frameA, "generation": "gen-vsc-old"]
+            "params": ["terminalID": vscTermID, "screen": fixture.frame, "generation": "gen-vsc-old"]
         ], from: bridgePeer)
         _ = clientPeer.receive() // ack for screen
         try await waitForRecovery({ vscEngine.sessions[vscSession.id]?.pendingInTerminal == true && vscEngine.sessions[vscSession.id]?.activityDetail?.contains("확장") == true }, "Outdated VS Code extension must explain update requirement")
@@ -985,7 +1112,7 @@ extension ApprovalTests {
         vscEngine.receive([
             "id": "scr-new",
             "method": "screen",
-            "params": ["terminalID": vscTermID, "screen": frameA, "generation": "gen-vsc-new"]
+            "params": ["terminalID": vscTermID, "screen": fixture.frame, "generation": "gen-vsc-new"]
         ], from: bridgePeer)
         _ = clientPeer.receive() // ack for screen
         var approvePayload: JSONObject? = nil
@@ -1002,7 +1129,9 @@ extension ApprovalTests {
         try expectEqual(approvePayload?["answer"] as? String, "")
         let vscPermitPath = approvePayload?["permit"] as? String
         try expect(vscPermitPath != nil && FileManager.default.fileExists(atPath: vscPermitPath!), "VS Code agy approve payload must carry a live single-use permit")
+    }
 
+    private func checkAgyManagedPTYAbort(raw: String) async throws {
         // R8 P2-3 + R7 P2-1: ManagedPTY aborted guarded write (even after a >1s slow guard) MUST still flush deferred VT query replies without sending approval bytes.
         let ptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-pty-vt-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: ptyDir, withIntermediateDirectories: true)
@@ -1090,7 +1219,9 @@ extension ApprovalTests {
         let receivedText = String(decoding: receivedBytes, as: UTF8.self)
         try expect(receivedText.hasPrefix("\u{1B}[") && receivedText.hasSuffix("R"), "Child must receive deferred DSR cursor reply: \(receivedText.debugDescription)")
         try expectFalse(receivedText.contains("\r") || receivedText.contains("\n"), "Aborted approval must never leak Return byte")
+    }
 
+    private func checkAgyGuardAcrossDiscovery(_ fixture: AgyGuardFixture) async throws {
         // R8 P1-1: Unresolved hook guard MUST survive process disappearance from discovery AND conversation resume by a new PID.
         final class LiveRecordBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -1099,23 +1230,23 @@ extension ApprovalTests {
             func get() -> [ProcessRecord] { lock.withLock { current } }
             func set(_ next: [ProcessRecord]) { lock.withLock { current = next } }
         }
-        let liveDiscRecords = LiveRecordBox(guardRecords)
+        let liveDiscRecords = LiveRecordBox(fixture.records)
         let discGuardDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-disc-guard-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: discGuardDir) }
         let discGuardProbe = ApprovalRecoveryProbe()
         let discGuardAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try discGuardProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let discGuardEngine = try ApprovalEngine(paths: AppPaths(directory: discGuardDir), processReader: { liveDiscRecords.get() }, screenAdapters: [.iterm: discGuardAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let discGuardEngine = try ApprovalEngine(paths: AppPaths(directory: discGuardDir), processReader: { liveDiscRecords.get() }, screenAdapters: [.iterm: discGuardAdapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { discGuardEngine.stop() }
-        discGuardEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try discGuardEngine.setAutomatic(guardID, enabled: true)
-        configureAgy(discGuardEngine, clean: conv1)
-        discGuardEngine.sessions[guardID]?.channel = .hook
-        discGuardEngine.sessions[guardID]?.providerID = conv1
-        _ = discGuardEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        discGuardEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try discGuardEngine.setAutomatic(fixture.sessionID, enabled: true)
+        configureAgy(discGuardEngine, clean: fixture.conv1)
+        discGuardEngine.sessions[fixture.sessionID]?.channel = .hook
+        discGuardEngine.sessions[fixture.sessionID]?.providerID = fixture.conv1
+        _ = discGuardEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-survive-discovery", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         // Process disappears from discovery completely.
         liveDiscRecords.set([])
         discGuardEngine.updateDiscovery([], records: [])
@@ -1126,60 +1257,64 @@ extension ApprovalTests {
         resumedSession.channel = .hook
         discGuardEngine.updateDiscovery([resumedSession], records: resumedRecords)
         try discGuardEngine.setAutomatic(resumedSession.id, enabled: true)
-        configureAgy(discGuardEngine, clean: conv1)
+        configureAgy(discGuardEngine, clean: fixture.conv1)
         discGuardEngine.sessions[resumedSession.id]?.channel = .hook
-        discGuardEngine.sessions[resumedSession.id]?.providerID = conv1
-        discGuardEngine.agyProcessConversation = { _, _ in conv1 }
+        discGuardEngine.sessions[resumedSession.id]?.providerID = fixture.conv1
+        discGuardEngine.agyProcessConversation = { _, _ in fixture.conv1 }
         discGuardEngine.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 8, callIndex: 0, toolName: "run_command", command: "git status --short")
         }
-        discGuardEngine.receiveScreen(sessionID: resumedSession.id, raw: frameA, generation: "gen-resumed-guarded", source: .itermScreen)
+        discGuardEngine.receiveScreen(sessionID: resumedSession.id, raw: fixture.frame, generation: "gen-resumed-guarded", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(140))
         try expectEqual(discGuardProbe.inputs.count, 0, "Unresolved hook guard must survive discovery loss and new-PID conversation resume")
-        _ = discGuardEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: conv1, extra: [
+        _ = discGuardEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-survive-discovery", "name": "run_command"]
         ]), from: resumedRecords[0])
-        discGuardEngine.receiveScreen(sessionID: resumedSession.id, raw: frameA, generation: "gen-resumed-cleared", source: .itermScreen)
+        discGuardEngine.receiveScreen(sessionID: resumedSession.id, raw: fixture.frame, generation: "gen-resumed-cleared", source: .itermScreen)
         try await waitForRecovery({ discGuardProbe.inputs.count == 1 }, "Matching PostToolUse must clear conversation hook guard")
+    }
 
+    private func checkAgyMissingReceiptAndOversizedSeal(_ fixture: AgyGuardFixture) throws {
         // R8 P2-2 (residual): Missing empty receipt row in SQLite MUST fail closed on restart.
         let missingRowDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-missing-row-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: missingRowDir) }
-        let missingRowInit = try ApprovalEngine(paths: AppPaths(directory: missingRowDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let missingRowInit = try ApprovalEngine(paths: AppPaths(directory: missingRowDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         missingRowInit.stop()
         var delDB: OpaquePointer?
         try expectEqual(sqlite3_open(AppPaths(directory: missingRowDir).database, &delDB), SQLITE_OK)
         defer { if let db = delDB { sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(delDB, "DELETE FROM settings WHERE key = 'agyApprovalReceipts';", nil, nil, nil), SQLITE_OK)
         sqlite3_close(delDB); delDB = nil
-        let missingRowEngine = try ApprovalEngine(paths: AppPaths(directory: missingRowDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let missingRowEngine = try ApprovalEngine(paths: AppPaths(directory: missingRowDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         defer { missingRowEngine.stop() }
-        missingRowEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try missingRowEngine.setAutomatic(guardID, enabled: true)
+        missingRowEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try missingRowEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(missingRowEngine)
-        try expectEqual(missingRowEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Deleted empty agyApprovalReceipts row must fail closed on restart")
+        try expectEqual(missingRowEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Deleted empty agyApprovalReceipts row must fail closed on restart")
 
         // R8 P2-1 (new): Oversized (>256B) clean seal file MUST fail closed on startup.
         let bigSealDir = FileManager.default.temporaryDirectory.appendingPathComponent("aa-agy-bigseal-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: bigSealDir) }
-        let bigSealInit = try ApprovalEngine(paths: AppPaths(directory: bigSealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let bigSealInit = try ApprovalEngine(paths: AppPaths(directory: bigSealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         bigSealInit.stop()
         try Data(repeating: 0x41, count: 512).write(to: bigSealDir.appendingPathComponent("agy-hook-guard-clean"))
-        let bigSealEngine = try ApprovalEngine(paths: AppPaths(directory: bigSealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let bigSealEngine = try ApprovalEngine(paths: AppPaths(directory: bigSealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         defer { bigSealEngine.stop() }
-        bigSealEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try bigSealEngine.setAutomatic(guardID, enabled: true)
+        bigSealEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try bigSealEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(bigSealEngine)
-        try expectEqual(bigSealEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Oversized clean seal must fail closed on startup")
+        try expectEqual(bigSealEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Oversized clean seal must fail closed on startup")
+    }
 
+    private func checkAgySameEngineRestart(_ fixture: AgyGuardFixture) async throws {
         // R8 P2-2 (new): Stopping and restarting the SAME engine instance must re-enable persistence retry.
         let restartSameDir = URL(fileURLWithPath: "/tmp/aa-r-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: restartSameDir) }
-        let restartSameEngine = try ApprovalEngine(paths: AppPaths(directory: restartSameDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter])
+        let restartSameEngine = try ApprovalEngine(paths: AppPaths(directory: restartSameDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter])
         defer { restartSameEngine.stop() }
         restartSameEngine.agyPersistenceRetryDelay = 0.03
-        restartSameEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try restartSameEngine.setAutomatic(guardID, enabled: true)
+        restartSameEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try restartSameEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(restartSameEngine)
         restartSameEngine.stop()
         try restartSameEngine.start(poll: false)
@@ -1194,19 +1329,21 @@ extension ApprovalTests {
         let sameSealBefore = try String(contentsOf: sameSealURL, encoding: .utf8)
         try expectEqual(sqlite3_open(AppPaths(directory: restartSameDir).database, &sameLockDB), SQLITE_OK)
         try expectEqual(sqlite3_exec(sameLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = restartSameEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = restartSameEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-same-restart", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         try expectEqual(try String(contentsOf: sameSealURL, encoding: .utf8), sameSealBefore, "SQLite contention must preserve clean seal until retry acquires BEGIN IMMEDIATE")
-        try expectEqual(restartSameEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask")
+        try expectEqual(restartSameEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask")
         _ = sqlite3_exec(sameLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(sameLockDB); sameLockDB = nil
         try await waitForRecovery({
             guard let updated = try? String(contentsOf: sameSealURL, encoding: .utf8) else { return false }
             return updated != sameSealBefore
         }, "Restarted engine instance must resume persistence retry and re-seal")
-        try expectEqual(restartSameEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "auto_approve", "Recovered restarted engine must lift global hold")
+        try expectEqual(restartSameEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "auto_approve", "Recovered restarted engine must lift global hold")
+    }
 
+    private func checkAgyCrossProcessPermitRevocation(_ fixture: AgyGuardFixture) async throws {
         // R9 P1-1 (new): Risky hook from another PID sharing the same conversation MUST immediately
         // revoke and unlink an already-issued VS Code permit and active lease on the first session.
         let crossDir = URL(fileURLWithPath: "/tmp/aa-x-\(UUID().uuidString.prefix(8))")
@@ -1218,7 +1355,7 @@ extension ApprovalTests {
         var crossSession1 = AgentSession(id: crossRecords[0].key, agent: .agy, pid: crossRecords[0].pid, started: crossRecords[0].started, tty: "/dev/" + crossRecords[0].tty, cwd: "/tmp/approval-fixture", terminal: .vscode)
         crossSession1.channel = .hook
         let crossConv = UUID().uuidString.lowercased()
-        let crossEngine = try ApprovalEngine(paths: AppPaths(directory: crossDir), processReader: { crossRecords }, screenAdapters: [:], nativeKeyboardActivity: vscKeyboard.activity)
+        let crossEngine = try ApprovalEngine(paths: AppPaths(directory: crossDir), processReader: { crossRecords }, screenAdapters: [:], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { crossEngine.stop() }
         crossEngine.updateDiscovery([crossSession1], records: crossRecords)
         try crossEngine.setAutomatic(crossSession1.id, enabled: true)
@@ -1246,7 +1383,7 @@ extension ApprovalTests {
         crossEngine.receive([
             "id": "cross-scr",
             "method": "screen",
-            "params": ["terminalID": "cross-term", "screen": frameA, "generation": "gen-cross"]
+            "params": ["terminalID": "cross-term", "screen": fixture.frame, "generation": "gen-cross"]
         ], from: crossBridge)
         _ = crossClient.receive()
         var crossApprove: JSONObject? = nil
@@ -1268,7 +1405,9 @@ extension ApprovalTests {
             "toolCall": ["id": "call-cross-risky", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
         ]), from: crossRecords[1])
         try expectFalse(FileManager.default.fileExists(atPath: crossPermitPath), "Risky hook on same conversation from another PID must immediately unlink existing VS Code permit")
+    }
 
+    private func checkAgyPreStartupHold(_ fixture: AgyGuardFixture) async throws {
         // R10 zero-file pre-startup protection:
         // 1) A dialog visible before observing a clean boundary (Stop(fullyIdle: true), unguarded SessionStart,
         //    or transcript-corroborated idle composer) stays manual so prompts opened while AutoApprove was closed
@@ -1279,14 +1418,14 @@ extension ApprovalTests {
         let preAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try preProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let preEngine = try ApprovalEngine(paths: AppPaths(directory: preDir), processReader: { guardRecords }, screenAdapters: [.iterm: preAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let preEngine = try ApprovalEngine(paths: AppPaths(directory: preDir), processReader: { fixture.records }, screenAdapters: [.iterm: preAdapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { preEngine.stop() }
         let preConv = UUID().uuidString.lowercased()
-        preEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try preEngine.setAutomatic(guardID, enabled: true)
+        preEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try preEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(preEngine) // NOTE: intentionally NOT marking `preConv` clean yet!
-        preEngine.sessions[guardID]?.channel = .hook
-        preEngine.sessions[guardID]?.providerID = preConv
+        preEngine.sessions[fixture.sessionID]?.channel = .hook
+        preEngine.sessions[fixture.sessionID]?.providerID = preConv
         preEngine.agyProcessConversation = { _, _ in preConv }
         preEngine.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 14, callIndex: 0, toolName: "run_command", command: "git status --short")
@@ -1295,33 +1434,33 @@ extension ApprovalTests {
         preEngine.agyConversationIsSessionStartClean = { _ in false }
         // R11 P1-1: Same-PID SessionStart BEFORE first screen observation must NOT bypass pre-startup hold
         // when the transcript still has a pending turn (`isSessionStartClean == false`).
-        _ = preEngine.handleAgyHook(try decodeHook("SessionStart", conversation: preConv), from: guardAgent)
+        _ = preEngine.handleAgyHook(try decodeHook("SessionStart", conversation: preConv), from: fixture.agent)
         try await Task.sleep(for: .milliseconds(80))
-        preEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-pre-1", source: .itermScreen)
-        try await waitForRecovery({ preEngine.sessions[guardID]?.pendingInTerminal == true && preEngine.sessions[guardID]?.activityDetail?.contains("시작 전") == true }, "Pre-startup agy dialog must stay manual even after same-PID SessionStart with pending transcript")
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-pre-1", source: .itermScreen)
+        try await waitForRecovery({ preEngine.sessions[fixture.sessionID]?.pendingInTerminal == true && preEngine.sessions[fixture.sessionID]?.activityDetail?.contains("시작 전") == true }, "Pre-startup agy dialog must stay manual even after same-PID SessionStart with pending transcript")
         try expectEqual(preProbe.inputs.count, 0)
         // Spoofed `>` composer text while transcript is NOT idle must NOT mark conversation clean.
-        let idleComposerScreen = "────────────────────────────────────────\n>\n────────────────────────────────────────\ngemini-3.1-pro | 10% context\n"
-        preEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-pre-spoof", source: .itermScreen)
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-pre-spoof", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
-        preEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-pre-2", source: .itermScreen)
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-pre-2", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(140))
         try expectEqual(preProbe.inputs.count, 0, "Unverified idle screen without idle transcript must not lift pre-startup hold")
         // Another PID resuming the same conversation with SessionStart OR Stop(fullyIdle: true) must NOT lift
         // pre-startup hold on the older session (R11 P1-2).
-        let otherSessionRecords = ProcessDiscovery.parse("82097 1 ttys892 82097 82097 Mon Sep 21 09:04:00 2026 /usr/local/bin/agy")
-        _ = preEngine.handleAgyHook(try decodeHook("SessionStart", conversation: preConv), from: otherSessionRecords[0])
-        _ = preEngine.handleAgyHook(try decodeHook("Stop", conversation: preConv, extra: ["fullyIdle": true]), from: otherSessionRecords[0])
-        preEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-pre-cross-start", source: .itermScreen)
+        _ = preEngine.handleAgyHook(try decodeHook("SessionStart", conversation: preConv), from: fixture.otherSessionRecords[0])
+        _ = preEngine.handleAgyHook(try decodeHook("Stop", conversation: preConv, extra: ["fullyIdle": true]), from: fixture.otherSessionRecords[0])
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-pre-cross-start", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(140))
         try expectEqual(preProbe.inputs.count, 0, "Sibling PID SessionStart/Stop must not clear pre-startup hold on existing session")
         // Genuine idle composer corroborated by transcript (`isTurnIdle == true`) marks this session clean.
         preEngine.agyConversationIsTurnIdle = { $0 == preConv }
-        preEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-pre-idle", source: .itermScreen)
-        try await waitForRecovery({ preEngine.agyObservedCleanSessions.contains(ApprovalEngine.agyCleanSessionKey(guardID, conversation: preConv)) }, "Transcript-corroborated idle composer must mark session clean")
-        preEngine.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-pre-clean", source: .itermScreen)
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-pre-idle", source: .itermScreen)
+        try await waitForRecovery({ preEngine.agyObservedCleanSessions.contains(ApprovalEngine.agyCleanSessionKey(fixture.sessionID, conversation: preConv)) }, "Transcript-corroborated idle composer must mark session clean")
+        preEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-pre-clean", source: .itermScreen)
         try await waitForRecovery({ preProbe.inputs.count == 1 }, "Post-idle safe dialog must approve once")
+    }
 
+    private func checkAgyRestoredGuardOwnership(_ fixture: AgyGuardFixture) async throws {
         // R11 P1-2 (guard owner isolation) + R10 P2-3 (offline restored guard recovery via idle transcript):
         // 1) A sibling PID's Stop(fullyIdle: true) MUST NOT clear PID 1's unresolved risky guard.
         // 2) An online guard from the current run is NOT cleared merely by an idle screen;
@@ -1332,14 +1471,14 @@ extension ApprovalTests {
         let isoAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try isoProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let isoEngine = try ApprovalEngine(paths: AppPaths(directory: isoDir), processReader: { guardRecords }, screenAdapters: [.iterm: isoAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let isoEngine = try ApprovalEngine(paths: AppPaths(directory: isoDir), processReader: { fixture.records }, screenAdapters: [.iterm: isoAdapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { isoEngine.stop() }
         let isoConv = UUID().uuidString.lowercased()
-        isoEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try isoEngine.setAutomatic(guardID, enabled: true)
+        isoEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try isoEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(isoEngine, clean: isoConv)
-        isoEngine.sessions[guardID]?.channel = .hook
-        isoEngine.sessions[guardID]?.providerID = isoConv
+        isoEngine.sessions[fixture.sessionID]?.channel = .hook
+        isoEngine.sessions[fixture.sessionID]?.providerID = isoConv
         isoEngine.agyProcessConversation = { _, _ in isoConv }
         isoEngine.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 16, callIndex: 0, toolName: "run_command", command: "git status --short")
@@ -1347,12 +1486,12 @@ extension ApprovalTests {
         isoEngine.agyConversationIsTurnIdle = { $0 == isoConv }
         _ = isoEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: isoConv, extra: [
             "toolCall": ["id": "call-owner-pid1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
-        // Sibling PID's Stop(fullyIdle: true) must NOT clear guardAgent's risky guard!
-        _ = isoEngine.handleAgyHook(try decodeHook("Stop", conversation: isoConv, extra: ["fullyIdle": true]), from: otherSessionRecords[0])
+        ]), from: fixture.agent)
+        // Sibling PID's Stop(fullyIdle: true) must NOT clear fixture.agent's risky guard!
+        _ = isoEngine.handleAgyHook(try decodeHook("Stop", conversation: isoConv, extra: ["fullyIdle": true]), from: fixture.otherSessionRecords[0])
         try expect(isoEngine.agyHookGuards[isoConv]?.isActive == true, "Sibling PID Stop must not clear another PID's risky guard")
         // Current-run online guard must NOT be cleared by idle screen alone!
-        isoEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-iso-online-idle", source: .itermScreen)
+        isoEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-iso-online-idle", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expect(isoEngine.agyHookGuards[isoConv]?.isActive == true, "Online risky guard from current run must not clear via idle screen")
         isoEngine.stop()
@@ -1361,38 +1500,40 @@ extension ApprovalTests {
         let isoRestartAdapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, expected, _ in
             try isoRestartProbe.approve(target, expected)
         }, reveal: { _ in nil })
-        let isoRestart = try ApprovalEngine(paths: AppPaths(directory: isoDir), processReader: { guardRecords }, screenAdapters: [.iterm: isoRestartAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let isoRestart = try ApprovalEngine(paths: AppPaths(directory: isoDir), processReader: { fixture.records }, screenAdapters: [.iterm: isoRestartAdapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { isoRestart.stop() }
-        isoRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try isoRestart.setAutomatic(guardID, enabled: true)
+        isoRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try isoRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(isoRestart)
-        isoRestart.sessions[guardID]?.channel = .hook
-        isoRestart.sessions[guardID]?.providerID = isoConv
+        isoRestart.sessions[fixture.sessionID]?.channel = .hook
+        isoRestart.sessions[fixture.sessionID]?.providerID = isoConv
         isoRestart.agyProcessConversation = { _, _ in isoConv }
         isoRestart.agyPendingApproval = { _, _ in
             AgyTranscript.PendingApproval(step: 16, callIndex: 0, toolName: "run_command", command: "git status --short")
         }
         isoRestart.agyConversationIsTurnIdle = { $0 == isoConv }
         // While 4-choice dialog is still shown, restored guard blocks approval.
-        isoRestart.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-iso-restored-dialog", source: .itermScreen)
+        isoRestart.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-iso-restored-dialog", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expectEqual(isoRestartProbe.inputs.count, 0)
         // Once idle composer + idle transcript are observed (offline turn completion proven), restored guard recovers!
-        isoRestart.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-iso-restored-idle", source: .itermScreen)
-        try await waitForRecovery({ isoRestart.agyHookGuards[isoConv] == nil && isoRestart.agyObservedCleanSessions.contains(ApprovalEngine.agyCleanSessionKey(guardID, conversation: isoConv)) }, "Restored prior-run guard must recover when idle composer + idle transcript prove offline completion")
-        isoRestart.receiveScreen(sessionID: guardID, raw: frameA, generation: "gen-iso-restored-clean", source: .itermScreen)
+        isoRestart.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-iso-restored-idle", source: .itermScreen)
+        try await waitForRecovery({ isoRestart.agyHookGuards[isoConv] == nil && isoRestart.agyObservedCleanSessions.contains(ApprovalEngine.agyCleanSessionKey(fixture.sessionID, conversation: isoConv)) }, "Restored prior-run guard must recover when idle composer + idle transcript prove offline completion")
+        isoRestart.receiveScreen(sessionID: fixture.sessionID, raw: fixture.frame, generation: "gen-iso-restored-clean", source: .itermScreen)
         try await waitForRecovery({ isoRestartProbe.inputs.count == 1 }, "Recovered conversation must approve subsequent safe dialog")
+    }
 
+    private func checkAgyExternalStoreGeneration(_ fixture: AgyGuardFixture) async throws {
         // 2) R10 P1-3 + R15 P1-6: Post-init `.agy-persistence.lock` contention during a risky hook MUST unlink
         //    D0 so a brand-new engine fails closed; AND a dirty stopped engine restarted after an external DB + D1
         //    update MUST detect D1 != D0, fail closed, and preserve D1!
         let extDir = URL(fileURLWithPath: "/tmp/aa-e-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: extDir) }
-        let extEngine1 = try ApprovalEngine(paths: AppPaths(directory: extDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let extEngine1 = try ApprovalEngine(paths: AppPaths(directory: extDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { extEngine1.stop() }
         extEngine1.agyPersistenceRetryDelay = 0.03
-        extEngine1.updateDiscovery(guardSessions, records: guardRecords)
-        try extEngine1.setAutomatic(guardID, enabled: true)
+        extEngine1.updateDiscovery(fixture.sessions, records: fixture.records)
+        try extEngine1.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(extEngine1)
         try extEngine1.start(poll: false)
         // Hold `.agy-persistence.lock` externally so extEngine1's sync save fails and unlinks D0 seal.
@@ -1401,25 +1542,25 @@ extension ApprovalTests {
         try expect(extLockFD >= 0)
         try expectEqual(flock(extLockFD, LOCK_EX | LOCK_NB), 0)
         let extSealBefore = try String(contentsOf: extDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
-        let extDirtyDecision = extEngine1.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let extDirtyDecision = extEngine1.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-ext-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(extDirtyDecision, "deny")
         try expectEqual(try String(contentsOf: extDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), extSealBefore, "File-lock contention must preserve clean seal instead of unlinking outside lock")
         extEngine1.stop()
         _ = flock(extLockFD, LOCK_UN)
         _ = Darwin.close(extLockFD)
         // R15 P1-6 + R18 P1-1: A brand-new engine starting right after extEngine1 stopped MUST fail closed via pre-armed active owner slot!
-        let extFreshAfterBusy = try ApprovalEngine(paths: AppPaths(directory: extDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        extFreshAfterBusy.updateDiscovery(guardSessions, records: guardRecords)
-        try extFreshAfterBusy.setAutomatic(guardID, enabled: true)
+        let extFreshAfterBusy = try ApprovalEngine(paths: AppPaths(directory: extDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        extFreshAfterBusy.updateDiscovery(fixture.sessions, records: fixture.records)
+        try extFreshAfterBusy.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(extFreshAfterBusy)
-        try expectEqual(extFreshAfterBusy.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Fresh process after post-init lock-busy risky hook stop must fail closed")
+        try expectEqual(extFreshAfterBusy.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Fresh process after post-init lock-busy risky hook stop must fail closed")
         extFreshAfterBusy.stop()
         // Now simulate an external writer committing a new DB generation + clean seal D1.
         let extStoreID = UUID().uuidString
         let extNonceD1 = UUID().uuidString
-        let extGuardsD1 = String(decoding: try JSONSerialization.data(withJSONObject: [conv2: ["guardedCalls": ["call-ext-owner2": [guardAgent.key]], "guardedUntilIdleOwners": []]]), as: UTF8.self)
+        let extGuardsD1 = String(decoding: try JSONSerialization.data(withJSONObject: [fixture.conv2: ["guardedCalls": ["call-ext-owner2": [fixture.agent.key]], "guardedUntilIdleOwners": []]]), as: UTF8.self)
         try AuditStore(path: AppPaths(directory: extDir).database).setValues([
             "agyStoreID": extStoreID,
             "agyWriteNonce": extNonceD1,
@@ -1433,7 +1574,7 @@ extension ApprovalTests {
         // Restarting dirty extEngine1 MUST detect D1 != D0, fail closed, and preserve D1!
         try extEngine1.start(poll: false)
         try await Task.sleep(for: .milliseconds(120))
-        try expectEqual(extEngine1.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Dirty restarted engine must fail closed when another owner updated DB")
+        try expectEqual(extEngine1.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Dirty restarted engine must fail closed when another owner updated DB")
         try expectEqual(try String(contentsOf: extDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), sealD1, "Dirty restarted engine must never overwrite newer clean seal")
         extEngine1.stop()
 
@@ -1441,27 +1582,27 @@ extension ApprovalTests {
         //     a dirty restarted engine MUST detect the external unsealed DB update and preserve D1!
         let unsealedExtDir = URL(fileURLWithPath: "/tmp/aa-u-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: unsealedExtDir) }
-        let unsealedExt1 = try ApprovalEngine(paths: AppPaths(directory: unsealedExtDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let unsealedExt1 = try ApprovalEngine(paths: AppPaths(directory: unsealedExtDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { unsealedExt1.stop() }
         unsealedExt1.agyPersistenceRetryDelay = 0.03
-        unsealedExt1.updateDiscovery(guardSessions, records: guardRecords)
-        try unsealedExt1.setAutomatic(guardID, enabled: true)
+        unsealedExt1.updateDiscovery(fixture.sessions, records: fixture.records)
+        try unsealedExt1.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(unsealedExt1)
         try unsealedExt1.start(poll: false)
         let uLockFD = open(unsealedExtDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(uLockFD >= 0)
         try expectEqual(flock(uLockFD, LOCK_EX | LOCK_NB), 0)
-        _ = unsealedExt1.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = unsealedExt1.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-uext-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         unsealedExt1.stop()
         _ = flock(uLockFD, LOCK_UN)
         _ = Darwin.close(uLockFD)
-        // Simulate another owner unsealing, updating DB, and crashing before sealing (seal absent, DB has conv2 guard).
+        // Simulate another owner unsealing, updating DB, and crashing before sealing (seal absent, DB has fixture.conv2 guard).
         _ = unlink(unsealedExtDir.appendingPathComponent("agy-hook-guard-clean").path)
         let uExtStoreID = UUID().uuidString
         let uExtNonce = UUID().uuidString
-        let uExtGuards = String(decoding: try JSONSerialization.data(withJSONObject: [conv2: ["guardedCalls": ["call-uext-owner2": [guardAgent.key]], "guardedUntilIdleOwners": []]]), as: UTF8.self)
+        let uExtGuards = String(decoding: try JSONSerialization.data(withJSONObject: [fixture.conv2: ["guardedCalls": ["call-uext-owner2": [fixture.agent.key]], "guardedUntilIdleOwners": []]]), as: UTF8.self)
         try AuditStore(path: AppPaths(directory: unsealedExtDir).database).setValues([
             "agyStoreID": uExtStoreID,
             "agyWriteNonce": uExtNonce,
@@ -1473,24 +1614,26 @@ extension ApprovalTests {
         let unsealedDBGuards = try AuditStore(path: AppPaths(directory: unsealedExtDir).database).strictValue("agyHookGuards")
         try unsealedExt1.start(poll: false)
         try await Task.sleep(for: .milliseconds(120))
-        try expectEqual(unsealedExt1.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Dirty restarted engine must fail closed when another owner left unsealed DB")
+        try expectEqual(unsealedExt1.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Dirty restarted engine must fail closed when another owner left unsealed DB")
         try expectFalse(FileManager.default.fileExists(atPath: unsealedExtDir.appendingPathComponent("agy-hook-guard-clean").path), "Dirty restarted engine must not publish a clean seal over external unsealed DB")
         try expectEqual(try AuditStore(path: AppPaths(directory: unsealedExtDir).database).strictValue("agyHookGuards"), unsealedDBGuards, "Dirty restarted engine must preserve external unsealed DB rows")
         unsealedExt1.stop()
+    }
 
+    private func checkAgyStartupLockContention(_ fixture: AgyGuardFixture) async throws {
         // 3) R10 P2-1 & P2-3 + R10 P1-2: Non-blocking lock contention during BOTH init AND start() does NOT
         //    permanently corrupt the store; once lock is released AFTER start(), backoff recovery lifts the hold.
         //    Also verify owner-lock prevents socket bind before bridge.sock even exists.
         let contDir = URL(fileURLWithPath: "/tmp/aa-l-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: contDir) }
-        let contSeed = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let contSeed = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         contSeed.stop()
         // R10 P1-2: Holding `.agy-owner.lock` alone (with NO bridge.sock yet) must reject start() without creating bridge.sock.
         let ownerLockPath = contDir.appendingPathComponent(".agy-owner.lock").path
         let rawOwnerFD = open(ownerLockPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(rawOwnerFD >= 0)
         try expectEqual(flock(rawOwnerFD, LOCK_EX | LOCK_NB), 0)
-        let blockedOwnerEngine = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let blockedOwnerEngine = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { blockedOwnerEngine.stop() }
         try expectThrows(try blockedOwnerEngine.start(poll: false))
         try expectFalse(FileManager.default.fileExists(atPath: AppPaths(directory: contDir).socket), "Non-owner start() must never touch or bind bridge.sock")
@@ -1500,30 +1643,32 @@ extension ApprovalTests {
         let contLockFD = open(contDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(contLockFD >= 0)
         try expectEqual(flock(contLockFD, LOCK_EX | LOCK_NB), 0)
-        let contEngine = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let contEngine = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { contEngine.stop() }
         contEngine.agyPersistenceRetryDelay = 0.03
-        contEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try contEngine.setAutomatic(guardID, enabled: true)
+        contEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try contEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(contEngine)
         // Start WHILE `.agy-persistence.lock` is STILL held!
         try contEngine.start(poll: false)
-        try expectEqual(contEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Contended start() must stay safely held while lock is held")
+        try expectEqual(contEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Contended start() must stay safely held while lock is held")
         _ = flock(contLockFD, LOCK_UN)
         _ = Darwin.close(contLockFD)
-        try await waitForRecovery({ contEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String == "auto_approve" }, "Contention during start() must recover via backoff once lock releases")
+        try await waitForRecovery({ contEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String == "auto_approve" }, "Contention during start() must recover via backoff once lock releases")
         // Overlapping second engine cannot acquire ownership while contEngine is running.
-        let contOverlap = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let contOverlap = try ApprovalEngine(paths: AppPaths(directory: contDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { contOverlap.stop() }
         try expectThrows(try contOverlap.start(poll: false))
+    }
 
+    private func checkAgyMissingGuardRow(_ fixture: AgyGuardFixture) throws {
         // 4) R11 P1-3: Missing required DB row while clean seal exists MUST fail closed without deleting seal or overwriting DB.
         let missRowWriteDir = URL(fileURLWithPath: "/tmp/aa-m-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: missRowWriteDir) }
-        let missRowWriteEngine = try ApprovalEngine(paths: AppPaths(directory: missRowWriteDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let missRowWriteEngine = try ApprovalEngine(paths: AppPaths(directory: missRowWriteDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { missRowWriteEngine.stop() }
-        missRowWriteEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try missRowWriteEngine.setAutomatic(guardID, enabled: true)
+        missRowWriteEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try missRowWriteEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(missRowWriteEngine)
         let sealBeforeMissingRow = try String(contentsOf: missRowWriteDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
         var mrDB: OpaquePointer?
@@ -1531,30 +1676,27 @@ extension ApprovalTests {
         defer { if let db = mrDB { sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(mrDB, "DELETE FROM settings WHERE key = 'agyApprovalReceipts';", nil, nil, nil), SQLITE_OK)
         sqlite3_close(mrDB); mrDB = nil
-        let mrDecision = missRowWriteEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let mrDecision = missRowWriteEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-mr-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(mrDecision, "deny")
         try expectEqual(try String(contentsOf: missRowWriteDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), sealBeforeMissingRow, "Missing DB row must fail closed without unlinking existing clean seal")
         try expectNil(try AuditStore(path: AppPaths(directory: missRowWriteDir).database).strictValue("agyApprovalReceipts"), "Missing DB row must not be overwritten by stale memory snapshot")
+    }
 
+    private func checkAgyConcurrentSealUpdate(_ fixture: AgyGuardFixture) async throws {
         // 5) R11 P1-4: External DB + clean seal update between detached DB write and MainActor re-seal MUST NOT
         //    let re-seal clobber the newer external seal or lift the global hold.
         let resealDir = URL(fileURLWithPath: "/tmp/aa-s-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: resealDir) }
-        let resealEngine = try ApprovalEngine(paths: AppPaths(directory: resealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let resealEngine = try ApprovalEngine(paths: AppPaths(directory: resealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { resealEngine.stop() }
         resealEngine.agyPersistenceRetryDelay = 0.03
-        resealEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try resealEngine.setAutomatic(guardID, enabled: true)
+        resealEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try resealEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(resealEngine)
         let extSealInjected = "ext-newer-seal-" + UUID().uuidString
-        final class OnceFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var done = false
-            func take() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
-        }
-        let resealOnce = OnceFlag()
+        let resealOnce = AgySealOnceFlag()
         resealEngine.agyBeforeDetachedPersistenceSeal = {
             guard resealOnce.take() else { return }
             try? Data(extSealInjected.utf8).write(to: resealDir.appendingPathComponent("agy-hook-guard-clean"))
@@ -1563,55 +1705,59 @@ extension ApprovalTests {
         try expectEqual(sqlite3_open(AppPaths(directory: resealDir).database, &rsLockDB), SQLITE_OK)
         defer { if let db = rsLockDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(rsLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = resealEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = resealEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-reseal-race", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = sqlite3_exec(rsLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(rsLockDB); rsLockDB = nil
         try await waitForRecovery({ resealEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Re-seal must detect external seal injected after detached DB write")
         try expectEqual(try String(contentsOf: resealDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), extSealInjected, "Re-seal must preserve newer external seal")
-        try expectEqual(resealEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask")
+        try expectEqual(resealEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask")
+    }
 
+    private func checkAgyRefreshOnStart(_ fixture: AgyGuardFixture) throws {
         // 6) R11 P2-1: Clean engine initialized before another owner commits D1 must refresh to D1 on start() without false conflict.
         let refreshDir = URL(fileURLWithPath: "/tmp/aa-f-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: refreshDir) }
-        let refreshE1 = try ApprovalEngine(paths: AppPaths(directory: refreshDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let refreshE1 = try ApprovalEngine(paths: AppPaths(directory: refreshDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { refreshE1.stop() }
-        refreshE1.updateDiscovery(guardSessions, records: guardRecords)
-        try refreshE1.setAutomatic(guardID, enabled: true)
+        refreshE1.updateDiscovery(fixture.sessions, records: fixture.records)
+        try refreshE1.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(refreshE1)
         // Before refreshE1 starts, refreshE2 starts, commits D1, and stops.
-        let refreshE2 = try ApprovalEngine(paths: AppPaths(directory: refreshDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        refreshE2.updateDiscovery(guardSessions, records: guardRecords)
-        try refreshE2.setAutomatic(guardID, enabled: true)
+        let refreshE2 = try ApprovalEngine(paths: AppPaths(directory: refreshDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        refreshE2.updateDiscovery(fixture.sessions, records: fixture.records)
+        try refreshE2.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(refreshE2)
         try refreshE2.start(poll: false)
-        _ = refreshE2.handleAgyHook(try decodeHook("PreToolUse", conversation: conv2, extra: [
+        _ = refreshE2.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv2, extra: [
             "toolCall": ["id": "call-refresh-e2", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         refreshE2.stop()
-        // Now refreshE1 starts cleanly: must load D1 (conv2 guard) and persist new writes without conflict.
+        // Now refreshE1 starts cleanly: must load D1 (fixture.conv2 guard) and persist new writes without conflict.
         try refreshE1.start(poll: false)
-        try expect(refreshE1.agyHookGuards[conv2]?.isActive == true, "start() must refresh clean engine to latest committed DB state")
-        try expectEqual(refreshE1.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "auto_approve")
-        _ = refreshE1.handleAgyHook(try decodeHook("PostToolUse", conversation: conv2, extra: [
+        try expect(refreshE1.agyHookGuards[fixture.conv2]?.isActive == true, "start() must refresh clean engine to latest committed DB state")
+        try expectEqual(refreshE1.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "auto_approve")
+        _ = refreshE1.handleAgyHook(try decodeHook("PostToolUse", conversation: fixture.conv2, extra: [
             "toolCall": ["id": "call-refresh-e2", "name": "run_command"]
-        ]), from: guardAgent)
-        try expectEqual(refreshE1.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "auto_approve", "Refreshed engine must persist subsequent saves without false external conflict")
+        ]), from: fixture.agent)
+        try expectEqual(refreshE1.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "auto_approve", "Refreshed engine must persist subsequent saves without false external conflict")
+    }
 
+    private func checkAgyStopDuringSeal(_ fixture: AgyGuardFixture) async throws {
         // 7) R11 P2-2: stop() racing right after detached DB write completes must preserve own unsealed digest
         //    so restarting the SAME engine recovers and re-seals cleanly without false conflict.
         let stopRaceDir = URL(fileURLWithPath: "/tmp/aa-z-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: stopRaceDir) }
-        let stopRaceEngine = try ApprovalEngine(paths: AppPaths(directory: stopRaceDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let stopRaceEngine = try ApprovalEngine(paths: AppPaths(directory: stopRaceDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { stopRaceEngine.stop() }
         stopRaceEngine.agyPersistenceRetryDelay = 0.03
-        stopRaceEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try stopRaceEngine.setAutomatic(guardID, enabled: true)
+        stopRaceEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try stopRaceEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(stopRaceEngine)
         try stopRaceEngine.start(poll: false)
         let stopDone = DispatchSemaphore(value: 0)
-        let stopOnce = OnceFlag()
+        let stopOnce = AgySealOnceFlag()
         stopRaceEngine.agyBeforeDetachedPersistenceSeal = { [weak stopRaceEngine] in
             guard stopOnce.take() else { return }
             DispatchQueue.main.async {
@@ -1624,9 +1770,9 @@ extension ApprovalTests {
         try expectEqual(sqlite3_open(AppPaths(directory: stopRaceDir).database, &srLockDB), SQLITE_OK)
         defer { if let db = srLockDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(srLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = stopRaceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = stopRaceEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-stop-race", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = sqlite3_exec(srLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(srLockDB); srLockDB = nil
         // Wait for stopRaceEngine.stop() to fire inside beforeSeal (cancelling MainActor continuation after DB write).
@@ -1635,35 +1781,37 @@ extension ApprovalTests {
         // Restarting the same engine must recognize its own unsealed write and re-seal cleanly!
         try stopRaceEngine.start(poll: false)
         try await waitForRecovery({ FileManager.default.fileExists(atPath: stopRaceDir.appendingPathComponent("agy-hook-guard-clean").path) }, "Restarted engine must recover its own unsealed write after overlapping stop()")
-        try expectEqual(stopRaceEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "auto_approve")
+        try expectEqual(stopRaceEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "auto_approve")
+    }
 
+    private func checkAgySiblingCallOwnership(_ fixture: AgyGuardFixture) throws {
         // 8) R12 P1-1: Same callID shared by two sibling PIDs + PostToolUse sender verification + legacy unknown-owner preservation.
         let ownDir = URL(fileURLWithPath: "/tmp/aa-o-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: ownDir) }
-        let ownEngine = try ApprovalEngine(paths: AppPaths(directory: ownDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ownEngine = try ApprovalEngine(paths: AppPaths(directory: ownDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ownEngine.stop() }
-        ownEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try ownEngine.setAutomatic(guardID, enabled: true)
+        ownEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ownEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ownEngine)
         let ownConv = UUID().uuidString.lowercased()
-        let siblingAgent = otherSessionRecords[0]
-        // Both guardAgent (PID 1) and siblingAgent (PID 2) register risky PreToolUse with the EXACT SAME callID!
+        let siblingAgent = fixture.otherSessionRecords[0]
+        // Both fixture.agent (PID 1) and siblingAgent (PID 2) register risky PreToolUse with the EXACT SAME callID!
         _ = ownEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: ownConv, extra: [
             "toolCall": ["id": "call-colliding-id", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = ownEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: ownConv, extra: [
             "toolCall": ["id": "call-colliding-id", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
         ]), from: siblingAgent)
-        // Sibling PID's PostToolUse and Stop(fullyIdle: true) must NOT clear guardAgent's ownership of call-colliding-id!
+        // Sibling PID's PostToolUse and Stop(fullyIdle: true) must NOT clear fixture.agent's ownership of call-colliding-id!
         _ = ownEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: ownConv, extra: [
             "toolCall": ["id": "call-colliding-id", "name": "run_command"]
         ]), from: siblingAgent)
         _ = ownEngine.handleAgyHook(try decodeHook("Stop", conversation: ownConv, extra: ["fullyIdle": true]), from: siblingAgent)
         try expect(ownEngine.agyHookGuards[ownConv]?.isActive == true, "Sibling PostToolUse/Stop must not clear live PID 1 guard sharing the same callID")
-        // Only guardAgent's own PostToolUse clears its ownership.
+        // Only fixture.agent's own PostToolUse clears its ownership.
         _ = ownEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: ownConv, extra: [
             "toolCall": ["id": "call-colliding-id", "name": "run_command"]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         try expectNil(ownEngine.agyHookGuards[ownConv], "Matching owner PostToolUse must clear call guard")
         // Legacy format `{"guardedCallIDs":[],"guardedUntilIdle":true}` (unknown owner) must stay active even after
         // a new PID adds and clears an ID-less until-idle guard!
@@ -1675,25 +1823,28 @@ extension ApprovalTests {
         ]), from: siblingAgent)
         _ = ownEngine.handleAgyHook(try decodeHook("Stop", conversation: legacyGuardConv, extra: ["fullyIdle": true]), from: siblingAgent)
         try expect(ownEngine.agyHookGuards[legacyGuardConv]?.isActive == true, "Legacy unknown-owner until-idle guard must not be cleared when another PID adds and clears its own until-idle guard")
+    }
 
+    private func checkAgyRestoredCallOwnership(_ fixture: AgyGuardFixture) async throws {
+        let siblingAgent = fixture.otherSessionRecords[0]
         // 9) R12 P1-2: Re-registering an identical callID on a restored prior-run guard revokes auto-recovery;
         //    undiscovered sibling PID present only in agyEvents also blocks auto-recovery.
         let reregDir = URL(fileURLWithPath: "/tmp/aa-g-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: reregDir) }
-        let reregSeed = try ApprovalEngine(paths: AppPaths(directory: reregDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        reregSeed.updateDiscovery(guardSessions, records: guardRecords)
+        let reregSeed = try ApprovalEngine(paths: AppPaths(directory: reregDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        reregSeed.updateDiscovery(fixture.sessions, records: fixture.records)
         let reregConv = UUID().uuidString.lowercased()
         _ = reregSeed.handleAgyHook(try decodeHook("PreToolUse", conversation: reregConv, extra: [
             "toolCall": ["id": "call-rereg-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         reregSeed.stop()
-        let reregEngine = try ApprovalEngine(paths: AppPaths(directory: reregDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let reregEngine = try ApprovalEngine(paths: AppPaths(directory: reregDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { reregEngine.stop() }
-        reregEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try reregEngine.setAutomatic(guardID, enabled: true)
+        reregEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try reregEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(reregEngine)
-        reregEngine.sessions[guardID]?.channel = .hook
-        reregEngine.sessions[guardID]?.providerID = reregConv
+        reregEngine.sessions[fixture.sessionID]?.channel = .hook
+        reregEngine.sessions[fixture.sessionID]?.providerID = reregConv
         reregEngine.agyProcessConversation = { _, _ in reregConv }
         reregEngine.agyConversationIsTurnIdle = { $0 == reregConv }
         // First verify an undiscovered sibling PID (present only in agyEvents) blocks restored-guard recovery!
@@ -1701,58 +1852,62 @@ extension ApprovalTests {
         try await Task.sleep(for: .milliseconds(5))
         _ = reregEngine.handleAgyHook(try decodeHook("PreInvocation", conversation: reregConv), from: siblingAgent)
         // R14 P1-3: A stale discovery snapshot captured BEFORE siblingAgent's hook must NOT prune or mark siblingAgent ended!
-        reregEngine.updateDiscovery(guardSessions, records: guardRecords, capturedUptime: snapshotBeforeSibling)
+        reregEngine.updateDiscovery(fixture.sessions, records: fixture.records, capturedUptime: snapshotBeforeSibling)
         try expect(reregEngine.agyEvents[siblingAgent.key] != nil, "Discovery snapshot older than hook arrival must not prune live hook sender")
-        reregEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-rereg-sibling", source: .itermScreen)
+        reregEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-rereg-sibling", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expect(reregEngine.agyHookGuards[reregConv]?.isActive == true, "Undiscovered sibling PID in agyEvents must block restored guard auto-recovery")
         // R13 P2-1: A fresh discovery captured AFTER siblingAgent exited automatically cleans up the exited hook-only sender!
-        reregEngine.updateDiscovery(guardSessions, records: guardRecords)
+        reregEngine.updateDiscovery(fixture.sessions, records: fixture.records)
         try expectNil(reregEngine.agyEvents[siblingAgent.key], "Exited hook-only sender must be pruned on fresh discovery")
-        // Now re-send the EXACT SAME risky callID online from guardAgent (value identical to restored snapshot!).
+        // Now re-send the EXACT SAME risky callID online from fixture.agent (value identical to restored snapshot!).
         _ = reregEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: reregConv, extra: [
             "toolCall": ["id": "call-rereg-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
-        reregEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-rereg-online", source: .itermScreen)
+        ]), from: fixture.agent)
+        reregEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-rereg-online", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expect(reregEngine.agyHookGuards[reregConv]?.isActive == true, "Online re-registration with identical callID must permanently revoke prior-run restored-guard auto-recovery")
+    }
 
+    private func checkAgyExternalCommitDuringRetry(_ fixture: AgyGuardFixture) async throws {
         // 10) R12 P1-3: External SQLite commit during SQLITE_BUSY contention MUST NOT be overwritten when lock releases.
         let busyCommitDir = URL(fileURLWithPath: "/tmp/aa-b-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: busyCommitDir) }
-        let busyCommitEngine = try ApprovalEngine(paths: AppPaths(directory: busyCommitDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let busyCommitEngine = try ApprovalEngine(paths: AppPaths(directory: busyCommitDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { busyCommitEngine.stop() }
         busyCommitEngine.agyPersistenceRetryDelay = 0.03
-        busyCommitEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try busyCommitEngine.setAutomatic(guardID, enabled: true)
+        busyCommitEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try busyCommitEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(busyCommitEngine)
         let bcSealBefore = try String(contentsOf: busyCommitDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
         var bcDB: OpaquePointer?
         try expectEqual(sqlite3_open(AppPaths(directory: busyCommitDir).database, &bcDB), SQLITE_OK)
         defer { if let db = bcDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(bcDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = busyCommitEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = busyCommitEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-bc-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         // While locked, external writer mutates agyHookGuards and COMMITs instead of rolling back!
-        let externalMutatedGuards = #"{"\#(conv2)":{"guardedCalls":{"call-ext-sql":["ext-owner"]},"guardedUntilIdleOwners":[]}}"#
+        let externalMutatedGuards = #"{"\#(fixture.conv2)":{"guardedCalls":{"call-ext-sql":["ext-owner"]},"guardedUntilIdleOwners":[]}}"#
         let escapedMutated = externalMutatedGuards.replacingOccurrences(of: "'", with: "''")
         try expectEqual(sqlite3_exec(bcDB, "UPDATE settings SET value = '\(escapedMutated)' WHERE key = 'agyHookGuards'; COMMIT;", nil, nil, nil), SQLITE_OK)
         sqlite3_close(bcDB); bcDB = nil
         try await waitForRecovery({ busyCommitEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Retry after SQLITE_BUSY must detect external SQLite commit inside BEGIN IMMEDIATE")
         try expectEqual(try AuditStore(path: AppPaths(directory: busyCommitDir).database).strictValue("agyHookGuards"), externalMutatedGuards, "External SQLite commit during contention must be preserved")
         try expectEqual(try String(contentsOf: busyCommitDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), bcSealBefore, "Must never unlink or re-seal over external SQLite commit")
+    }
 
+    private func checkAgyDatabaseSwapDuringRetry(_ fixture: AgyGuardFixture) async throws {
         // 11) R12 P1-4: Replacing the DB file itself (new inode) between detached write and re-seal MUST fail closed.
         let swapDir = URL(fileURLWithPath: "/tmp/aa-w-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: swapDir) }
-        let swapEngine = try ApprovalEngine(paths: AppPaths(directory: swapDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let swapEngine = try ApprovalEngine(paths: AppPaths(directory: swapDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { swapEngine.stop() }
         swapEngine.agyPersistenceRetryDelay = 0.03
-        swapEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try swapEngine.setAutomatic(guardID, enabled: true)
+        swapEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try swapEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(swapEngine)
-        let swapOnce = OnceFlag()
+        let swapOnce = AgySealOnceFlag()
         swapEngine.agyBeforeDetachedPersistenceSeal = {
             guard swapOnce.take() else { return }
             let dbPath = AppPaths(directory: swapDir).database
@@ -1771,31 +1926,35 @@ extension ApprovalTests {
         try expectEqual(sqlite3_open(AppPaths(directory: swapDir).database, &swLockDB), SQLITE_OK)
         defer { if let db = swLockDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(swLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = swapEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = swapEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-swap-race", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = sqlite3_exec(swLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(swLockDB); swLockDB = nil
         try await waitForRecovery({ swapEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Re-seal must detect replaced DB file inode")
         try expectFalse(FileManager.default.fileExists(atPath: swapDir.appendingPathComponent("agy-hook-guard-clean").path), "Must never publish clean seal after DB file inode replacement")
+    }
 
+    private func checkAgySynchronousSaveConflict(_ fixture: AgyGuardFixture) throws {
         // 12) R12 P1-5: Normal synchronous save MUST reject and fail closed if legacy `agy-hook-guard-unsaved` marker appears.
         let markerDir = URL(fileURLWithPath: "/tmp/aa-k-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: markerDir) }
-        let markerEngine = try ApprovalEngine(paths: AppPaths(directory: markerDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let markerEngine = try ApprovalEngine(paths: AppPaths(directory: markerDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { markerEngine.stop() }
-        markerEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try markerEngine.setAutomatic(guardID, enabled: true)
+        markerEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try markerEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(markerEngine)
         let sealBeforeMarker = try String(contentsOf: markerDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
         try Data("unsaved\n".utf8).write(to: markerDir.appendingPathComponent("agy-hook-guard-unsaved"))
-        let markerDecision = markerEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let markerDecision = markerEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-marker-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(markerDecision, "deny")
-        try expectEqual(markerEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Sync save must fail closed when legacy unsaved marker exists")
+        try expectEqual(markerEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Sync save must fail closed when legacy unsaved marker exists")
         try expectEqual(try String(contentsOf: markerDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), sealBeforeMarker)
+    }
 
+    private func checkAgyBusyInitialBaseline(_ fixture: AgyGuardFixture) async throws {
         // 13) R12 P2-1: Initial baseline creation hitting SQLite BEGIN IMMEDIATE write lock (while SELECT succeeds!)
         //     must NOT become permanent corruption and must auto-recover via backoff after unlock!
         let initWriteDir = URL(fileURLWithPath: "/tmp/aa-q-\(UUID().uuidString.prefix(8))")
@@ -1806,11 +1965,11 @@ extension ApprovalTests {
         let iwFileLockFD = open(initWriteDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(iwFileLockFD >= 0)
         try expectEqual(flock(iwFileLockFD, LOCK_EX | LOCK_NB), 0)
-        let iwEngine = try ApprovalEngine(paths: initWritePaths, processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let iwEngine = try ApprovalEngine(paths: initWritePaths, processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { iwEngine.stop() }
         iwEngine.agyPersistenceRetryDelay = 0.03
-        iwEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try iwEngine.setAutomatic(guardID, enabled: true)
+        iwEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try iwEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(iwEngine)
         _ = flock(iwFileLockFD, LOCK_UN)
         _ = Darwin.close(iwFileLockFD)
@@ -1822,11 +1981,13 @@ extension ApprovalTests {
         try expectEqual(sqlite3_exec(iwDB, "BEGIN IMMEDIATE;", nil, nil, nil), SQLITE_OK)
         try iwEngine.start(poll: false)
         try expectFalse(FileManager.default.fileExists(atPath: initWriteDir.appendingPathComponent("agy-hook-guard-unsaved").path), "Transient BEGIN IMMEDIATE contention on baseline init must not leave permanent failure marker")
-        try expectEqual(iwEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask")
+        try expectEqual(iwEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask")
         _ = sqlite3_exec(iwDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(iwDB); iwDB = nil
-        try await waitForRecovery({ iwEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String == "auto_approve" }, "Baseline BEGIN IMMEDIATE contention must auto-recover once SQLite write lock releases")
+        try await waitForRecovery({ iwEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String == "auto_approve" }, "Baseline BEGIN IMMEDIATE contention must auto-recover once SQLite write lock releases")
+    }
 
+    private func checkAgyInactiveConversationAge() throws {
         // 14) R12 P2-2 + P2-3: Stale inactive conversations with missing/truncated transcripts (even when directory remains)
         //     are graduated in a single batched save under 200-cap pressure so unrelated conversations stay unblocked.
         let brainRoot = FileManager.default.temporaryDirectory.appendingPathComponent("aa-brain-" + UUID().uuidString)
@@ -1874,11 +2035,13 @@ extension ApprovalTests {
         try FileManager.default.setAttributes([.modificationDate: nowExact.addingTimeInterval(-59.5)], ofItemAtPath: boundaryFile.path)
         try expectFalse(AgyTranscript.isConversationStaleInactive(conversation: boundaryConv, brainRoot: brainRoot, staleAfter: 60, now: nowExact), "59.5s elapsed must not satisfy 60s stale grace window")
         try expect(AgyTranscript.isConversationStaleInactive(conversation: boundaryConv, brainRoot: brainRoot, staleAfter: 60, now: nowExact.addingTimeInterval(0.6)), "60.1s elapsed must satisfy 60s stale grace window")
+    }
 
+    private func checkAgyEmbeddedNULCorruption(_ fixture: AgyGuardFixture) throws {
         // 15) R12 P2-4: Embedded NUL byte corruption in SQLite TEXT row MUST be rejected by strictValue (never truncated by cString).
         let nulDir = URL(fileURLWithPath: "/tmp/aa-n-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: nulDir) }
-        let nulSeed = try ApprovalEngine(paths: AppPaths(directory: nulDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let nulSeed = try ApprovalEngine(paths: AppPaths(directory: nulDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         nulSeed.stop()
         var nulDB: OpaquePointer?
         try expectEqual(sqlite3_open(AppPaths(directory: nulDir).database, &nulDB), SQLITE_OK)
@@ -1889,71 +2052,75 @@ extension ApprovalTests {
         do { _ = try AuditStore(path: AppPaths(directory: nulDir).database).strictValue("agyApprovalReceipts") }
         catch { nulRejected = true }
         try expect(nulRejected, "strictValue must reject embedded NUL bytes instead of truncating via cString")
-        let nulEngine = try ApprovalEngine(paths: AppPaths(directory: nulDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let nulEngine = try ApprovalEngine(paths: AppPaths(directory: nulDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { nulEngine.stop() }
-        nulEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try nulEngine.setAutomatic(guardID, enabled: true)
+        nulEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try nulEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(nulEngine)
-        try expectEqual(nulEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Engine must fail closed on startup when SQLite TEXT row has embedded NUL corruption")
+        try expectEqual(nulEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Engine must fail closed on startup when SQLite TEXT row has embedded NUL corruption")
+    }
 
+    private func checkAgyHooksDuringStartup(_ fixture: AgyGuardFixture) async throws {
         // 16) R13 P1-1: Online risky hooks arriving DURING init-lock contention recovery MUST be merged into
         //     reloaded DB guards, persisted BEFORE lifting global hold, and permanently revoke restored-guard auto-recovery!
         let initHookDir = URL(fileURLWithPath: "/tmp/aa-h-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: initHookDir) }
-        let initHookSeed = try ApprovalEngine(paths: AppPaths(directory: initHookDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        initHookSeed.updateDiscovery(guardSessions, records: guardRecords)
+        let initHookSeed = try ApprovalEngine(paths: AppPaths(directory: initHookDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        initHookSeed.updateDiscovery(fixture.sessions, records: fixture.records)
         let initHookConv = UUID().uuidString.lowercased()
         _ = initHookSeed.handleAgyHook(try decodeHook("PreToolUse", conversation: initHookConv, extra: [
             "toolCall": ["id": "call-preexisting", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         initHookSeed.stop()
         let ihLockFD = open(initHookDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(ihLockFD >= 0)
         try expectEqual(flock(ihLockFD, LOCK_EX | LOCK_NB), 0)
-        let ihEngine = try ApprovalEngine(paths: AppPaths(directory: initHookDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ihEngine = try ApprovalEngine(paths: AppPaths(directory: initHookDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ihEngine.stop() }
         ihEngine.agyPersistenceRetryDelay = 0.03
-        ihEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try ihEngine.setAutomatic(guardID, enabled: true)
+        ihEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ihEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ihEngine)
-        ihEngine.sessions[guardID]?.channel = .hook
-        ihEngine.sessions[guardID]?.providerID = initHookConv
+        ihEngine.sessions[fixture.sessionID]?.channel = .hook
+        ihEngine.sessions[fixture.sessionID]?.providerID = initHookConv
         ihEngine.agyProcessConversation = { _, _ in initHookConv }
         ihEngine.agyConversationIsTurnIdle = { $0 == initHookConv }
         try ihEngine.start(poll: false)
         // While init recovery is still contended, receive BOTH a brand-new risky call AND a re-registration of call-preexisting!
         let ihNewDecision = ihEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: initHookConv, extra: [
             "toolCall": ["id": "call-during-init-contention", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(ihNewDecision, "deny")
         _ = ihEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: initHookConv, extra: [
             "toolCall": ["id": "call-preexisting", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         // Release contention lock: recovery must merge & persist BOTH guards before lifting global hold!
         _ = flock(ihLockFD, LOCK_UN)
         _ = Darwin.close(ihLockFD)
-        try await waitForRecovery({ ihEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String == "auto_approve" }, "Init contention recovery must complete after persisting merged guards")
-        try expect(ihEngine.agyHookGuards[initHookConv]?.guardedCalls["call-during-init-contention"]?.contains(guardAgent.key) == true, "Online risky guard received during init contention must survive reload")
-        try expect(ihEngine.agyHookGuards[initHookConv]?.guardedCalls["call-preexisting"]?.contains(guardAgent.key) == true, "Pre-existing DB guard must survive merge")
+        try await waitForRecovery({ ihEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String == "auto_approve" }, "Init contention recovery must complete after persisting merged guards")
+        try expect(ihEngine.agyHookGuards[initHookConv]?.guardedCalls["call-during-init-contention"]?.contains(fixture.agent.key) == true, "Online risky guard received during init contention must survive reload")
+        try expect(ihEngine.agyHookGuards[initHookConv]?.guardedCalls["call-preexisting"]?.contains(fixture.agent.key) == true, "Pre-existing DB guard must survive merge")
         // Verify merged guard was actually persisted to SQLite AND that idle screen cannot clear it (online risky conv!).
         let persistedIHGuards = try AuditStore(path: AppPaths(directory: initHookDir).database).strictValue("agyHookGuards")
         try expect(persistedIHGuards?.contains("call-during-init-contention") == true, "Merged online guard must be persisted to DB before lifting global hold")
-        ihEngine.receiveScreen(sessionID: guardID, raw: idleComposerScreen, generation: "gen-ih-idle", source: .itermScreen)
+        ihEngine.receiveScreen(sessionID: fixture.sessionID, raw: fixture.idleComposerScreen, generation: "gen-ih-idle", source: .itermScreen)
         try await Task.sleep(for: .milliseconds(120))
         try expect(ihEngine.agyHookGuards[initHookConv]?.isActive == true, "Conversation that received online risky hook during init contention must not auto-clear via idle screen")
+    }
 
+    private func checkAgyReplacedDatabase(_ fixture: AgyGuardFixture) async throws {
         // 17) R13 P1-2: Detached retry MUST NOT write to a replaced DB inode (even with matching 4 rows) AND MUST NOT
         //     create a brand-new DB file when the original DB path was unlinked!
         let preSwapDir = URL(fileURLWithPath: "/tmp/aa-v-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: preSwapDir) }
-        let preSwapEngine = try ApprovalEngine(paths: AppPaths(directory: preSwapDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let preSwapEngine = try ApprovalEngine(paths: AppPaths(directory: preSwapDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { preSwapEngine.stop() }
         preSwapEngine.agyPersistenceRetryDelay = 0.03
-        preSwapEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try preSwapEngine.setAutomatic(guardID, enabled: true)
+        preSwapEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try preSwapEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(preSwapEngine)
         let preSwapDBPath = AppPaths(directory: preSwapDir).database
-        let preSwapOnce = OnceFlag()
+        let preSwapOnce = AgySealOnceFlag()
         preSwapEngine.agyBeforeDetachedPersistenceWrite = {
             guard preSwapOnce.take() else { return }
             let clonePath = preSwapDBPath + ".clone"
@@ -1971,27 +2138,27 @@ extension ApprovalTests {
         try expectEqual(sqlite3_open(preSwapDBPath, &psLockDB), SQLITE_OK)
         defer { if let db = psLockDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(psLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = preSwapEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = preSwapEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-preswap", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = sqlite3_exec(psLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(psLockDB); psLockDB = nil
         try await waitForRecovery({ preSwapEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Detached retry must reject replaced DB inode before opening/writing")
         // Verify the replacement DB was NEVER written to by detached retry!
         try expectEqual(try AuditStore(path: preSwapDBPath, readOnly: true).strictValue("agyHookGuards"), "{}", "Detached retry must never mutate a replaced DB file")
-        try expectEqual(preSwapEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Replaced DB inode must keep engine fail-closed")
+        try expectEqual(preSwapEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Replaced DB inode must keep engine fail-closed")
 
         // 17b) Missing DB path before detached retry must NOT create a fresh DB file!
         let missingDBDir = URL(fileURLWithPath: "/tmp/aa-d-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: missingDBDir) }
-        let missingDBEngine = try ApprovalEngine(paths: AppPaths(directory: missingDBDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let missingDBEngine = try ApprovalEngine(paths: AppPaths(directory: missingDBDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { missingDBEngine.stop() }
         missingDBEngine.agyPersistenceRetryDelay = 0.03
-        missingDBEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try missingDBEngine.setAutomatic(guardID, enabled: true)
+        missingDBEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try missingDBEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(missingDBEngine)
         let missingDBPath = AppPaths(directory: missingDBDir).database
-        let missingDBOnce = OnceFlag()
+        let missingDBOnce = AgySealOnceFlag()
         missingDBEngine.agyBeforeDetachedPersistenceWrite = {
             guard missingDBOnce.take() else { return }
             _ = unlink(missingDBPath)
@@ -2000,14 +2167,16 @@ extension ApprovalTests {
         try expectEqual(sqlite3_open(missingDBPath, &mdLockDB), SQLITE_OK)
         defer { if let db = mdLockDB { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(mdLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = missingDBEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = missingDBEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-missingdb", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = sqlite3_exec(mdLockDB, "ROLLBACK;", nil, nil, nil)
         sqlite3_close(mdLockDB); mdLockDB = nil
         try await waitForRecovery({ missingDBEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Detached retry must fail closed when original DB path is unlinked")
         try expectFalse(FileManager.default.fileExists(atPath: missingDBPath), "Detached retry must never recreate an unlinked DB file via SQLITE_OPEN_CREATE")
+    }
 
+    private func checkAgySealPublication() throws {
         // 18) R13 P1-3: `sealAgyValuesIfMatching` refuses to publish a clean seal when an external SQLite commit
         //     mutated rows between COMMIT and seal publication (and respects BEGIN IMMEDIATE write lock).
         let sealLockDir = URL(fileURLWithPath: "/tmp/aa-c-\(UUID().uuidString.prefix(8))")
@@ -2053,7 +2222,9 @@ extension ApprovalTests {
         )
         try expectEqual(markerRaceOutcome, .conflict, "Failure marker appearing during seal publication must return .conflict")
         try expect(rolledBackAfterMarker, "Failure marker appearing during seal publication must roll back newly written seal")
+    }
 
+    private func checkAgyDiscoveryReadiness(_ fixture: AgyGuardFixture) async throws {
         // 19) R13 P1-4 + R14 P1-4: Before first discovery succeeds OR while ANY live agy process has no known
         //     conversation ID, stale-inactive graduation MUST NOT fire even at the 200 cap; once every live agy
         //     session is identified while still at >=200, inactive stale convs batch-graduate!
@@ -2077,7 +2248,7 @@ extension ApprovalTests {
             "agyHookGuardsInitialized": "true"
         ])
         try Data(preDiscSeal.utf8).write(to: preDiscDir.appendingPathComponent("agy-hook-guard-clean"))
-        let preDiscEngine = try ApprovalEngine(paths: preDiscPaths, processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let preDiscEngine = try ApprovalEngine(paths: preDiscPaths, processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { preDiscEngine.stop() }
         preDiscEngine.agyCompletedStepBound = { _ in nil }
         preDiscEngine.agyConversationStaleInactive = { _ in true } // Even if disk reports all stale!
@@ -2086,86 +2257,92 @@ extension ApprovalTests {
         let unconfirmedBeforeDisc = try AuditStore(path: preDiscPaths.database).strictValue("agyUnconfirmedReceipts")
         try expect(unconfirmedBeforeDisc?.contains(liveBeforeDiscConv) == true, "Before first discovery succeeds, stale-inactive graduation must never move live receipts to completed FIFO")
         // R14 P1-4: Discovery runs with an UNIDENTIFIED live agy session (`providerID == nil`, no `agyIDs`, no `agyEvents`) -> MUST STILL hold stale-inactive graduation!
-        var unidentifiedPreDiscSession = guardSessions[0]
+        var unidentifiedPreDiscSession = fixture.sessions[0]
         unidentifiedPreDiscSession.providerID = nil
-        preDiscEngine.updateDiscovery([unidentifiedPreDiscSession], records: guardRecords)
+        preDiscEngine.updateDiscovery([unidentifiedPreDiscSession], records: fixture.records)
         try await Task.sleep(for: .milliseconds(150))
         let unconfirmedWhileUnidentified = try AuditStore(path: preDiscPaths.database).strictValue("agyUnconfirmedReceipts")
         try expect(unconfirmedWhileUnidentified?.contains(liveBeforeDiscConv) == true, "While a live agy process lacks a conversation ID, stale-inactive graduation must stay held")
         // Now discovery identifies `liveBeforeDiscConv`: ONLY the 199 dead stale convs graduate in one batch!
-        var activePreDiscSession = guardSessions[0]
+        var activePreDiscSession = fixture.sessions[0]
         activePreDiscSession.providerID = liveBeforeDiscConv
-        preDiscEngine.updateDiscovery([activePreDiscSession], records: guardRecords, agyIDs: [activePreDiscSession.id: liveBeforeDiscConv])
+        preDiscEngine.updateDiscovery([activePreDiscSession], records: fixture.records, agyIDs: [activePreDiscSession.id: liveBeforeDiscConv])
         try await waitForRecovery({
             guard let rawVal = try? AuditStore(path: preDiscPaths.database).strictValue("agyUnconfirmedReceipts"),
                   let arr = try? JSONDecoder().decode([String].self, from: Data(rawVal.utf8)) else { return false }
             return arr == ["agy:\(liveBeforeDiscConv):1:0"]
         }, "After discovery identifies all live agy sessions at 200 cap, inactive stale convs must batch-graduate while preserving the active conversation")
+    }
 
+    private func checkAgyStopDuringStartup(_ fixture: AgyGuardFixture) throws {
         // 20) R14 P1-2: Stopping DURING init contention after receiving a risky hook MUST leave on-disk fail-closed
         //     sentinel so the next engine startup fails closed instead of silently losing the risky guard!
         let ihStopDir = URL(fileURLWithPath: "/tmp/aa-p2-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: ihStopDir) }
-        let ihStopSeed = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ihStopSeed = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         ihStopSeed.stop()
         let ihStopLockFD = open(ihStopDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(ihStopLockFD >= 0)
         try expectEqual(flock(ihStopLockFD, LOCK_EX | LOCK_NB), 0)
-        let ihStopEngine = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        ihStopEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try ihStopEngine.setAutomatic(guardID, enabled: true)
+        let ihStopEngine = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        ihStopEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ihStopEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ihStopEngine)
         try ihStopEngine.start(poll: false)
-        _ = ihStopEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = ihStopEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-lost-on-stop", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         // Stop BEFORE init contention releases!
         ihStopEngine.stop()
         _ = flock(ihStopLockFD, LOCK_UN)
         _ = Darwin.close(ihStopLockFD)
         // Next startup MUST see the init-pending failure marker and fail closed!
-        let ihStopRestart = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ihStopRestart = try ApprovalEngine(paths: AppPaths(directory: ihStopDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ihStopRestart.stop() }
-        ihStopRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try ihStopRestart.setAutomatic(guardID, enabled: true)
+        ihStopRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ihStopRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ihStopRestart)
-        try expectEqual(ihStopRestart.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Restart after stopping during init contention with pending risky hook must fail closed")
+        try expectEqual(ihStopRestart.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Restart after stopping during init contention with pending risky hook must fail closed")
+    }
 
+    private func checkAgyOrderedCompletionReplay(_ fixture: AgyGuardFixture) async throws {
         // 21) R14 P2-2: Ordered replay of completion hook (`PostToolUse`) received DURING init contention clears
         //     matching persisted DB guard and removes our own init-pending sentinel on recovery!
         let ihOrdDir = URL(fileURLWithPath: "/tmp/aa-p3-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: ihOrdDir) }
-        let ihOrdSeed = try ApprovalEngine(paths: AppPaths(directory: ihOrdDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        ihOrdSeed.updateDiscovery(guardSessions, records: guardRecords)
+        let ihOrdSeed = try ApprovalEngine(paths: AppPaths(directory: ihOrdDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        ihOrdSeed.updateDiscovery(fixture.sessions, records: fixture.records)
         let ihOrdConv = UUID().uuidString.lowercased()
         _ = ihOrdSeed.handleAgyHook(try decodeHook("PreToolUse", conversation: ihOrdConv, extra: [
             "toolCall": ["id": "call-ord-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         ihOrdSeed.stop()
         let ihOrdLockFD = open(ihOrdDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(ihOrdLockFD >= 0)
         try expectEqual(flock(ihOrdLockFD, LOCK_EX | LOCK_NB), 0)
-        let ihOrdEngine = try ApprovalEngine(paths: AppPaths(directory: ihOrdDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ihOrdEngine = try ApprovalEngine(paths: AppPaths(directory: ihOrdDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ihOrdEngine.stop() }
         ihOrdEngine.agyPersistenceRetryDelay = 0.03
-        ihOrdEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try ihOrdEngine.setAutomatic(guardID, enabled: true)
+        ihOrdEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ihOrdEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ihOrdEngine)
         try ihOrdEngine.start(poll: false)
         // During init contention: re-register call-ord-1, THEN complete it with PostToolUse from the same sender!
         _ = ihOrdEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: ihOrdConv, extra: [
             "toolCall": ["id": "call-ord-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = ihOrdEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: ihOrdConv, extra: [
             "toolCall": ["id": "call-ord-1", "name": "run_command"]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = flock(ihOrdLockFD, LOCK_UN)
         _ = Darwin.close(ihOrdLockFD)
-        try await waitForRecovery({ ihOrdEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String == "auto_approve" }, "Ordered replay during init recovery must clear completed guard and lift global hold")
+        try await waitForRecovery({ ihOrdEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String == "auto_approve" }, "Ordered replay during init recovery must clear completed guard and lift global hold")
         try expectNil(ihOrdEngine.agyHookGuards[ihOrdConv], "Ordered replay of PostToolUse during init contention must clear persisted DB guard")
         try expectFalse(FileManager.default.fileExists(atPath: ihOrdDir.appendingPathComponent("agy-hook-guard-init-pending").path), "Own init-pending sentinel must be removed once recovery completes")
         try expectFalse(FileManager.default.fileExists(atPath: ihOrdDir.appendingPathComponent("agy-hook-guard-unsaved").path), "Permanent failure marker must remain absent after clean recovery")
+    }
 
+    private func checkAgyStartupSentinelFailure(_ fixture: AgyGuardFixture) throws {
         // 22) R15 P1-1: Init-pending sentinel creation failure (e.g. chmod 500 directory) MUST durably
         //     invalidate SQLite (`agyHookGuardsInitialized = "dirty"`) so restart fails closed after chmod 700!
         //     Also verify fresh-DB mid-contention risky hook + stop() leaves fail-closed state on restart.
@@ -2174,20 +2351,20 @@ extension ApprovalTests {
             _ = chmod(roInitDir.path, 0o700)
             try? FileManager.default.removeItem(at: roInitDir)
         }
-        let roInitSeed = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let roInitSeed = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         roInitSeed.stop()
         let roInitLockFD = open(roInitDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(roInitLockFD >= 0)
         try expectEqual(flock(roInitLockFD, LOCK_EX | LOCK_NB), 0)
-        let roInitEngine = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        roInitEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try roInitEngine.setAutomatic(guardID, enabled: true)
+        let roInitEngine = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        roInitEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try roInitEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(roInitEngine)
         try roInitEngine.start(poll: false)
         try expectEqual(chmod(roInitDir.path, 0o500), 0)
-        let roInitDeny = roInitEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let roInitDeny = roInitEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-ro-init", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(roInitDeny, "deny")
         roInitEngine.stop()
         _ = flock(roInitLockFD, LOCK_UN)
@@ -2196,12 +2373,12 @@ extension ApprovalTests {
         let roOwnerSlot = try String(contentsOf: roInitDir.appendingPathComponent(".agy-owner.lock"), encoding: .utf8)
         try expectFalse(roOwnerSlot.hasPrefix("clean\n"), "Sentinel creation failure under read-only dir must leave owner slot non-clean without mutating SQLite")
         try expectEqual(try AuditStore(path: AppPaths(directory: roInitDir).database, readOnly: true).strictValue("agyHookGuardsInitialized"), "true", "Durable invalidation must not mutate SQLite settings rows directly")
-        let roInitRestart = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let roInitRestart = try ApprovalEngine(paths: AppPaths(directory: roInitDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { roInitRestart.stop() }
-        roInitRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try roInitRestart.setAutomatic(guardID, enabled: true)
+        roInitRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try roInitRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(roInitRestart)
-        try expectEqual(roInitRestart.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Restart after chmod-500 init sentinel creation failure must fail closed")
+        try expectEqual(roInitRestart.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Restart after chmod-500 init sentinel creation failure must fail closed")
 
         // 22b) Fresh DB (uninitialized) + init contention + risky hook + stop() -> restart fails closed!
         let freshStopDir = URL(fileURLWithPath: "/tmp/aa-r2-\(UUID().uuidString.prefix(8))")
@@ -2210,49 +2387,53 @@ extension ApprovalTests {
         let freshStopLockFD = open(freshStopDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(freshStopLockFD >= 0)
         try expectEqual(flock(freshStopLockFD, LOCK_EX | LOCK_NB), 0)
-        let freshStopEngine = try ApprovalEngine(paths: AppPaths(directory: freshStopDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        freshStopEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try freshStopEngine.setAutomatic(guardID, enabled: true)
+        let freshStopEngine = try ApprovalEngine(paths: AppPaths(directory: freshStopDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        freshStopEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try freshStopEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(freshStopEngine)
         try freshStopEngine.start(poll: false)
-        _ = freshStopEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = freshStopEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-fresh-stop", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         freshStopEngine.stop()
         _ = flock(freshStopLockFD, LOCK_UN)
         _ = Darwin.close(freshStopLockFD)
-        let freshStopRestart = try ApprovalEngine(paths: AppPaths(directory: freshStopDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let freshStopRestart = try ApprovalEngine(paths: AppPaths(directory: freshStopDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { freshStopRestart.stop() }
-        freshStopRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try freshStopRestart.setAutomatic(guardID, enabled: true)
+        freshStopRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try freshStopRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(freshStopRestart)
-        try expectEqual(freshStopRestart.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Fresh DB restart after mid-contention risky hook + stop must fail closed")
+        try expectEqual(freshStopRestart.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Fresh DB restart after mid-contention risky hook + stop must fail closed")
+    }
 
+    private func checkAgyManagedSessionFreshness(_ fixture: AgyGuardFixture) throws {
         // 23) R15 P1-2: Registered managed `agy` session observed at T2 MUST NOT be marked ended by a stale
         //     async discovery snapshot captured at T1 < T2; sibling PostToolUse on same callID cannot clear its guard!
         let staleRegDir = URL(fileURLWithPath: "/tmp/aa-r3-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: staleRegDir) }
-        let staleRegEngine = try ApprovalEngine(paths: AppPaths(directory: staleRegDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let staleRegEngine = try ApprovalEngine(paths: AppPaths(directory: staleRegDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { staleRegEngine.stop() }
         let regT1 = ProcessInfo.processInfo.systemUptime - 5.0
         let staleRegConv = UUID().uuidString.lowercased()
         let siblingRec = ProcessDiscovery.parse("9302 1 ttys031 9302 9302 Mon Jun 2 10:00:00 2025 /opt/homebrew/bin/agy")[0]
         let siblingSess = AgentSession(id: siblingRec.key, agent: .agy, pid: siblingRec.pid, started: siblingRec.started, tty: "/dev/ttys031", cwd: "/tmp/proj", terminal: .iterm)
-        staleRegEngine.updateDiscovery([guardSessions[0], siblingSess], records: [guardAgent, siblingRec], agyIDs: [guardID: staleRegConv, siblingSess.id: staleRegConv])
+        staleRegEngine.updateDiscovery([fixture.sessions[0], siblingSess], records: [fixture.agent, siblingRec], agyIDs: [fixture.sessionID: staleRegConv, siblingSess.id: staleRegConv])
         _ = staleRegEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: staleRegConv, extra: [
             "toolCall": ["id": "call-stale-reg", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         _ = staleRegEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: staleRegConv, extra: [
             "toolCall": ["id": "call-stale-reg", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
         ]), from: siblingRec)
-        // Stale snapshot from T1 (before `guardAgent` was registered!) omits `guardAgent`:
+        // Stale snapshot from T1 (before `fixture.agent` was registered!) omits `fixture.agent`:
         staleRegEngine.updateDiscovery([siblingSess], records: [siblingRec], agyIDs: [siblingSess.id: staleRegConv], capturedUptime: regT1)
-        try expect(staleRegEngine.sessions[guardID]?.phase != .ended, "Registered agy session newer than stale capturedUptime must not be marked ended")
+        try expect(staleRegEngine.sessions[fixture.sessionID]?.phase != .ended, "Registered agy session newer than stale capturedUptime must not be marked ended")
         _ = staleRegEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: staleRegConv, extra: [
             "toolCall": ["id": "call-stale-reg", "name": "run_command"]
         ]), from: siblingRec)
         try expect(staleRegEngine.agyHookGuards[staleRegConv]?.isActive == true, "Sibling PostToolUse must not clear guard of live session protected from stale snapshot")
+    }
 
+    private func checkAgyNestedProcesses(_ fixture: AgyGuardFixture) async throws {
         // 24) R15 P1-3: Nested `agy` process on same TTY as an ancestor agent (in `records` but excluded from
         //     `ProcessDiscovery.sessions`) MUST block both 200-cap stale-inactive graduation AND idle Stop
         //     full-conversation receipt graduation while its conversation ID is unknown!
@@ -2285,7 +2466,7 @@ extension ApprovalTests {
         let nestedAgyRec = nestedAllRecords[1]
         let nestedManagedSessions = ProcessDiscovery.sessions(nestedAllRecords)
         try expectEqual(nestedManagedSessions.count, 1, "Nested agy on same TTY must be excluded from managed sessions")
-        let nestedEngine = try ApprovalEngine(paths: nestedPaths, processReader: { nestedAllRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let nestedEngine = try ApprovalEngine(paths: nestedPaths, processReader: { nestedAllRecords }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { nestedEngine.stop() }
         nestedEngine.agyCompletedStepBound = { _ -> Int? in nil }
         nestedEngine.agyConversationStaleInactive = { _ -> Bool in true }
@@ -2307,38 +2488,40 @@ extension ApprovalTests {
         }, "Once nested agy is identified, inactive stale convs must batch-graduate")
         _ = nestedEngine.handleAgyHook(try decodeHook("Stop", conversation: nestedConvA, extra: ["fullyIdle": true]), from: parentAgentRec)
         try expectEqual(try AuditStore(path: nestedPaths.database).strictValue("agyUnconfirmedReceipts"), "[]", "Idle Stop must graduate conversation once nested agy is proven on a different conversation")
+    }
 
+    private func checkAgyConcurrentOwnerStartup(_ fixture: AgyGuardFixture) async throws {
         // 25) R15 P1-4: Second engine `init` while Engine 1 holds `.agy-owner.lock` MUST NOT write failure markers
         //     or touch Engine 1's clean seal; AND permanent `agy-hook-guard-unsaved` is never removed by init recovery!
         let ownerIsoDir = URL(fileURLWithPath: "/tmp/aa-r5-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: ownerIsoDir) }
         try AppPaths(directory: ownerIsoDir).prepare()
-        let ownerPrimary = try ApprovalEngine(paths: AppPaths(directory: ownerIsoDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ownerPrimary = try ApprovalEngine(paths: AppPaths(directory: ownerIsoDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ownerPrimary.stop() }
         try ownerPrimary.start(poll: false)
         let primarySealBefore = try String(contentsOf: ownerIsoDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
-        let ownerSecondary = try ApprovalEngine(paths: AppPaths(directory: ownerIsoDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ownerSecondary = try ApprovalEngine(paths: AppPaths(directory: ownerIsoDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         ownerSecondary.stop()
         try expectFalse(FileManager.default.fileExists(atPath: ownerIsoDir.appendingPathComponent("agy-hook-guard-unsaved").path), "Secondary init while primary holds owner lock must never create failure marker")
         try expectEqual(try String(contentsOf: ownerIsoDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), primarySealBefore, "Secondary init must preserve primary clean seal")
         // Permanent `agy-hook-guard-unsaved` coexisting with `agy-hook-guard-init-pending` must never be cleared:
         let dualMarkerDir = URL(fileURLWithPath: "/tmp/aa-r5b-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: dualMarkerDir) }
-        let dualSeed = try ApprovalEngine(paths: AppPaths(directory: dualMarkerDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let dualSeed = try ApprovalEngine(paths: AppPaths(directory: dualMarkerDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         dualSeed.stop()
         let dualLockFD = open(dualMarkerDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(dualLockFD >= 0)
         try expectEqual(flock(dualLockFD, LOCK_EX | LOCK_NB), 0)
-        let dualEngine = try ApprovalEngine(paths: AppPaths(directory: dualMarkerDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let dualEngine = try ApprovalEngine(paths: AppPaths(directory: dualMarkerDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { dualEngine.stop() }
         dualEngine.agyPersistenceRetryDelay = 0.03
-        dualEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try dualEngine.setAutomatic(guardID, enabled: true)
+        dualEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try dualEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(dualEngine)
         try dualEngine.start(poll: false)
-        _ = dualEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = dualEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-dual-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         try expect(FileManager.default.fileExists(atPath: dualMarkerDir.appendingPathComponent("agy-hook-guard-init-pending").path))
         // Inject permanent failure marker alongside init-pending marker:
         try Data("permanent_failure\n".utf8).write(to: dualMarkerDir.appendingPathComponent("agy-hook-guard-unsaved"))
@@ -2346,8 +2529,10 @@ extension ApprovalTests {
         _ = Darwin.close(dualLockFD)
         try await Task.sleep(for: .milliseconds(150))
         try expect(FileManager.default.fileExists(atPath: dualMarkerDir.appendingPathComponent("agy-hook-guard-unsaved").path), "Permanent failure marker must never be deleted by init-pending recovery")
-        try expectEqual(dualEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Permanent failure marker alongside init-pending must force fail-closed")
+        try expectEqual(dualEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Permanent failure marker alongside init-pending must force fail-closed")
+    }
 
+    private func checkAgyCompletionSnapshot(_ fixture: AgyGuardFixture) async throws {
         // 26) R15 P1-5: Replayed `.clearCall` from init contention MUST use the arrival-time `endedOwnersSnapshot`,
         //     never clearing a sibling that exited AFTER the PostToolUse hook arrived!
         let snapDir = URL(fileURLWithPath: "/tmp/aa-r6-\(UUID().uuidString.prefix(8))")
@@ -2361,7 +2546,7 @@ extension ApprovalTests {
         let snapSibB = snapRecords[1]
         let snapSessA = AgentSession(id: snapSibA.key, agent: .agy, pid: snapSibA.pid, started: snapSibA.started, tty: "/dev/ttys060", cwd: "/tmp/proj", terminal: .iterm)
         let snapSessB = AgentSession(id: snapSibB.key, agent: .agy, pid: snapSibB.pid, started: snapSibB.started, tty: "/dev/ttys061", cwd: "/tmp/proj", terminal: .iterm)
-        let snapSeed = try ApprovalEngine(paths: AppPaths(directory: snapDir), processReader: { [snapSibA, snapSibB] }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let snapSeed = try ApprovalEngine(paths: AppPaths(directory: snapDir), processReader: { [snapSibA, snapSibB] }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         snapSeed.updateDiscovery([snapSessA, snapSessB], records: [snapSibA, snapSibB])
         _ = snapSeed.handleAgyHook(try decodeHook("PreToolUse", conversation: snapConv, extra: [
             "toolCall": ["id": "call-shared-snap", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
@@ -2373,7 +2558,7 @@ extension ApprovalTests {
         let snapLockFD = open(snapDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(snapLockFD >= 0)
         try expectEqual(flock(snapLockFD, LOCK_EX | LOCK_NB), 0)
-        let snapEngine = try ApprovalEngine(paths: AppPaths(directory: snapDir), processReader: { [snapSibA, snapSibB] }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let snapEngine = try ApprovalEngine(paths: AppPaths(directory: snapDir), processReader: { [snapSibA, snapSibB] }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { snapEngine.stop() }
         snapEngine.agyPersistenceRetryDelay = 0.03
         snapEngine.updateDiscovery([snapSessA, snapSessB], records: [snapSibA, snapSibB])
@@ -2388,25 +2573,27 @@ extension ApprovalTests {
         _ = flock(snapLockFD, LOCK_UN)
         _ = Darwin.close(snapLockFD)
         try await waitForRecovery({ snapEngine.agyHookGuards[snapConv]?.guardedCalls["call-shared-snap"] == Set([snapSibB.key]) }, "Replayed PostToolUse must use arrival-time endedOwnersSnapshot and keep sibB guarded")
+    }
 
+    private func checkAgyLiveGenerationChange(_ fixture: AgyGuardFixture) async throws {
         // 27) R15 P1-6 (live retry): Staying alive when post-init `.agy-persistence.lock` clears MUST
         //     recover via background retry, verify DB == D0, and publish fresh clean seal D1!
         let lockRetryDir = URL(fileURLWithPath: "/tmp/aa-r7-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: lockRetryDir) }
-        let lockRetryEngine = try ApprovalEngine(paths: AppPaths(directory: lockRetryDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let lockRetryEngine = try ApprovalEngine(paths: AppPaths(directory: lockRetryDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { lockRetryEngine.stop() }
         lockRetryEngine.agyPersistenceRetryDelay = 0.03
-        lockRetryEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try lockRetryEngine.setAutomatic(guardID, enabled: true)
+        lockRetryEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try lockRetryEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(lockRetryEngine)
         try lockRetryEngine.start(poll: false)
         let lrSealBefore = try String(contentsOf: lockRetryDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8)
         let lrFD = open(lockRetryDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(lrFD >= 0)
         try expectEqual(flock(lrFD, LOCK_EX | LOCK_NB), 0)
-        _ = lockRetryEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = lockRetryEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-lr-1", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         try expectEqual(try String(contentsOf: lockRetryDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), lrSealBefore, "Post-init lock contention must keep clean seal untouched until lock is held")
         _ = flock(lrFD, LOCK_UN)
         _ = Darwin.close(lrFD)
@@ -2426,7 +2613,9 @@ extension ApprovalTests {
             guards: lrGuards ?? ""
         )
         try expectEqual(lrSeal, lrExpectedSeal, "Re-sealed clean seal must match persisted call-lr-1 generation")
+    }
 
+    private func checkAgyPublicStoreInitialization() throws {
         // 28) R15 P2-1 + P2-2: Public `AuditStore.init` preserves full non-agy compatibility (`:memory:`,
         //     empty temp path `""`, symlinked DB path) AND never drops another same-process SQLite connection's lock!
         let memStore = try AuditStore(path: ":memory:")
@@ -2460,43 +2649,47 @@ extension ApprovalTests {
         sqlite3_busy_timeout(probeWriter, 0)
         let lockProbeRC = sqlite3_exec(probeWriter, "BEGIN IMMEDIATE;", nil, nil, nil)
         try expect(lockProbeRC == SQLITE_BUSY || lockProbeRC == SQLITE_LOCKED, "Opening/closing AuditStore must never release another same-process SQLite connection's lock")
+    }
 
+    private func checkAgyCompletionOverflow(_ fixture: AgyGuardFixture) async throws {
         // 29) R15 P2-3: Sustained init contention with >512 completion hooks MUST bound pending op log and
         //     escalate cleanly to fail-closed manual hold without unbounded memory or MainActor stall!
         let capOpDir = URL(fileURLWithPath: "/tmp/aa-r9-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: capOpDir) }
-        let capOpSeed = try ApprovalEngine(paths: AppPaths(directory: capOpDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let capOpSeed = try ApprovalEngine(paths: AppPaths(directory: capOpDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         capOpSeed.stop()
         let capOpLockFD = open(capOpDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(capOpLockFD >= 0)
         try expectEqual(flock(capOpLockFD, LOCK_EX | LOCK_NB), 0)
-        let capOpEngine = try ApprovalEngine(paths: AppPaths(directory: capOpDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let capOpEngine = try ApprovalEngine(paths: AppPaths(directory: capOpDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { capOpEngine.stop() }
         capOpEngine.agyPersistenceRetryDelay = 0.03
-        capOpEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try capOpEngine.setAutomatic(guardID, enabled: true)
+        capOpEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try capOpEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(capOpEngine)
         try capOpEngine.start(poll: false)
         for idx in 0..<520 {
-            _ = capOpEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: conv1, extra: [
+            _ = capOpEngine.handleAgyHook(try decodeHook("PostToolUse", conversation: fixture.conv1, extra: [
                 "toolCall": ["id": "call-cap-\(idx)", "name": "run_command"]
-            ]), from: guardAgent)
+            ]), from: fixture.agent)
         }
         _ = flock(capOpLockFD, LOCK_UN)
         _ = Darwin.close(capOpLockFD)
         try await Task.sleep(for: .milliseconds(120))
-        try expectEqual(capOpEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Exceeding init-contention op cap must escalate cleanly to fail-closed manual hold")
+        try expectEqual(capOpEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Exceeding init-contention op cap must escalate cleanly to fail-closed manual hold")
         // R16 P2-5: Subsequent risky hooks across distinct conversations after cap overflow MUST NOT grow
         // `agyHookGuards` in memory while continuing to fail closed (`deny`).
         for idx in 0..<50 {
             let overflowConv = UUID().uuidString.lowercased()
             let dec = capOpEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: overflowConv, extra: [
                 "toolCall": ["id": "call-overflow-\(idx)", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-            ]), from: guardAgent)["decision"] as? String
+            ]), from: fixture.agent)["decision"] as? String
             try expectEqual(dec, "deny")
         }
         try expect(capOpEngine.agyHookGuards.isEmpty, "Once permanently fail-closed after cap overflow, agyHookGuards must not grow in memory")
+    }
 
+    private func checkAgyPersistentFailureMarker(_ fixture: AgyGuardFixture) throws {
         // 30) R16 P1-1: Even when BOTH directory (`chmod 500`) AND SQLite (`BEGIN EXCLUSIVE`) are blocked
         //     simultaneously during init contention + `stop()`, pre-allocated `.agy-owner.lock` in-place
         //     `"dirty\n"` write guarantees the next process fails closed after permissions & locks clear!
@@ -2505,14 +2698,14 @@ extension ApprovalTests {
             _ = chmod(allBlockedDir.path, 0o700)
             try? FileManager.default.removeItem(at: allBlockedDir)
         }
-        let abSeed = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let abSeed = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         abSeed.stop()
         let abLockFD = open(allBlockedDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(abLockFD >= 0)
         try expectEqual(flock(abLockFD, LOCK_EX | LOCK_NB), 0)
-        let abEngine = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        abEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try abEngine.setAutomatic(guardID, enabled: true)
+        let abEngine = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        abEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try abEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(abEngine)
         try abEngine.start(poll: false)
         var abSQLite: OpaquePointer?
@@ -2520,9 +2713,9 @@ extension ApprovalTests {
         defer { if let db = abSQLite { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(abSQLite, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
         try expectEqual(chmod(allBlockedDir.path, 0o500), 0)
-        let abDeny = abEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let abDeny = abEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-all-blocked", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(abDeny, "deny")
         // Stop while BOTH chmod 500 AND SQLite BEGIN EXCLUSIVE are still held!
         abEngine.stop()
@@ -2531,19 +2724,21 @@ extension ApprovalTests {
         _ = flock(abLockFD, LOCK_UN)
         _ = Darwin.close(abLockFD)
         try expectEqual(chmod(allBlockedDir.path, 0o700), 0)
-        let abRestart = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let abRestart = try ApprovalEngine(paths: AppPaths(directory: allBlockedDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { abRestart.stop() }
-        abRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try abRestart.setAutomatic(guardID, enabled: true)
+        abRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try abRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(abRestart)
-        try expectEqual(abRestart.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Pre-allocated owner-lock dirty slot must survive simultaneous chmod 500 + SQLite lock across restart")
+        try expectEqual(abRestart.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Pre-allocated owner-lock dirty slot must survive simultaneous chmod 500 + SQLite lock across restart")
+    }
 
+    private func checkAgyLiveProcessAfterDiscovery(_ fixture: AgyGuardFixture) throws {
         // 31) R16 P1-2: Live `agy` PID previously in `sessions` that drops out of `managed` while staying alive
         //     in raw `records` MUST NOT be classified as ended (sibling PostToolUse cannot clear its guard);
         //     AND disappearing raw-only `agy` record records exit uptime so stale snapshots cannot resurrect it.
         let rawAliveDir = URL(fileURLWithPath: "/tmp/aa-s2-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: rawAliveDir) }
-        let rawAliveEngine = try ApprovalEngine(paths: AppPaths(directory: rawAliveDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let rawAliveEngine = try ApprovalEngine(paths: AppPaths(directory: rawAliveDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { rawAliveEngine.stop() }
         let rawAliveConv = UUID().uuidString.lowercased()
         let rawRecs = ProcessDiscovery.parse("""
@@ -2584,7 +2779,7 @@ extension ApprovalTests {
         ])
         try Data(ApprovalEngine.agyCleanSealDigest(storeID: rawResSID, writeNonce: rawResNonce, completed: "[]", unconfirmed: rawResUnconfirmed, guards: "{}").utf8)
             .write(to: rawResDir.appendingPathComponent("agy-hook-guard-clean"))
-        let rawResEngine = try ApprovalEngine(paths: rawResPaths, processReader: { [rawB] }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let rawResEngine = try ApprovalEngine(paths: rawResPaths, processReader: { [rawB] }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { rawResEngine.stop() }
         try rawResEngine.start(poll: false)
         let rawOnlyRec = ProcessDiscovery.parse("9703 9702 ttys071 9703 9703 Mon Jun 2 10:00:05 2025 /opt/homebrew/bin/agy")[0]
@@ -2595,7 +2790,9 @@ extension ApprovalTests {
         // Verify stale snapshot did NOT resurrect unidentified `rawOnlyRec`: idle Stop on rawB MUST graduate rawResConv!
         _ = rawResEngine.handleAgyHook(try decodeHook("Stop", conversation: rawResConv, extra: ["fullyIdle": true]), from: rawB)
         try expectEqual(try AuditStore(path: rawResPaths.database, readOnly: true).strictValue("agyUnconfirmedReceipts"), "[]", "Stale snapshot must not resurrect a raw-only agy record that already exited")
+    }
 
+    private func checkAgyEarlyIdleStop(_ fixture: AgyGuardFixture) async throws {
         // 32) R16 P1-3: Idle `Stop(fullyIdle: true)` BEFORE first `updateDiscovery` MUST NOT graduate restored
         //     unconfirmed receipts for that conversation (unseen sibling PIDs may exist)!
         let preStopDir = URL(fileURLWithPath: "/tmp/aa-s3-\(UUID().uuidString.prefix(8))")
@@ -2615,14 +2812,16 @@ extension ApprovalTests {
         ])
         try Data(ApprovalEngine.agyCleanSealDigest(storeID: preStopSID, writeNonce: preStopNonce, completed: "[]", unconfirmed: preStopUnconfirmedJSON, guards: "{}").utf8)
             .write(to: preStopDir.appendingPathComponent("agy-hook-guard-clean"))
-        let preStopEngine = try ApprovalEngine(paths: preStopPaths, processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let preStopEngine = try ApprovalEngine(paths: preStopPaths, processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { preStopEngine.stop() }
         preStopEngine.agyCompletedStepBound = { _ in nil }
         try preStopEngine.start(poll: false) // NOTE: NO updateDiscovery() yet!
-        _ = preStopEngine.handleAgyHook(try decodeHook("Stop", conversation: preStopConv, extra: ["fullyIdle": true]), from: guardAgent)
+        _ = preStopEngine.handleAgyHook(try decodeHook("Stop", conversation: preStopConv, extra: ["fullyIdle": true]), from: fixture.agent)
         try await Task.sleep(for: .milliseconds(100))
         try expectEqual(try AuditStore(path: preStopPaths.database, readOnly: true).strictValue("agyUnconfirmedReceipts"), preStopUnconfirmedJSON, "Idle Stop before first discovery must never graduate restored unconfirmed receipts")
+    }
 
+    private func checkAgyNestedConversationSwitch(_ fixture: AgyGuardFixture) throws {
         // 33) R16 P1-4: Nested PID with stale hook on convA switched to convB in newer `agyIDs` MUST invalidate
         //     the stale hook so `agyKnownConversation` returns convB and blocks idle Stop graduation of convB!
         let nestedSwitchDir = URL(fileURLWithPath: "/tmp/aa-s4-\(UUID().uuidString.prefix(8))")
@@ -2648,7 +2847,7 @@ extension ApprovalTests {
         """)
         let nsParent = nsRecs[0], nsChild = nsRecs[1]
         let nsManaged = ProcessDiscovery.sessions(nsRecs)
-        let nsEngine = try ApprovalEngine(paths: nsPaths, processReader: { nsRecs }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let nsEngine = try ApprovalEngine(paths: nsPaths, processReader: { nsRecs }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { nsEngine.stop() }
         nsEngine.agyCompletedStepBound = { _ in nil }
         try nsEngine.start(poll: false)
@@ -2659,7 +2858,9 @@ extension ApprovalTests {
         // Parent's idle Stop on nsConvB MUST see nested child on nsConvB and hold receipt graduation!
         _ = nsEngine.handleAgyHook(try decodeHook("Stop", conversation: nsConvB, extra: ["fullyIdle": true]), from: nsParent)
         try expectEqual(try AuditStore(path: nsPaths.database, readOnly: true).strictValue("agyUnconfirmedReceipts"), nsUnconfirmedJSON, "Newer open-file conversation ID on nested PID must override stale hook ID and hold sibling Stop graduation")
+    }
 
+    private func checkAgyTransientSealReadFailure(_ fixture: AgyGuardFixture) throws {
         // 34) R16 P1-5: Transient read failure on `agy-hook-guard-clean` (`chmod 000`) MUST preserve the clean seal
         //     file untouched while durably marking failure so restart fails closed after `chmod 600`!
         let unreadableSealDir = URL(fileURLWithPath: "/tmp/aa-s5-\(UUID().uuidString.prefix(8))")
@@ -2668,27 +2869,29 @@ extension ApprovalTests {
             _ = chmod(unreadableSealURL.path, 0o600)
             try? FileManager.default.removeItem(at: unreadableSealDir)
         }
-        let usEngine = try ApprovalEngine(paths: AppPaths(directory: unreadableSealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
-        usEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try usEngine.setAutomatic(guardID, enabled: true)
+        let usEngine = try ApprovalEngine(paths: AppPaths(directory: unreadableSealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
+        usEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try usEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(usEngine)
         try usEngine.start(poll: false)
         let origSealText = try String(contentsOf: unreadableSealURL, encoding: .utf8)
         try expectEqual(chmod(unreadableSealURL.path, 0o000), 0)
-        let usDeny = usEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let usDeny = usEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-unreadable-seal", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(usDeny, "deny")
         usEngine.stop()
         try expectEqual(chmod(unreadableSealURL.path, 0o600), 0)
         try expectEqual(try String(contentsOf: unreadableSealURL, encoding: .utf8), origSealText, "Unreadable seal failure must preserve original seal file")
-        let usRestart = try ApprovalEngine(paths: AppPaths(directory: unreadableSealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let usRestart = try ApprovalEngine(paths: AppPaths(directory: unreadableSealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { usRestart.stop() }
-        usRestart.updateDiscovery(guardSessions, records: guardRecords)
-        try usRestart.setAutomatic(guardID, enabled: true)
+        usRestart.updateDiscovery(fixture.sessions, records: fixture.records)
+        try usRestart.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(usRestart)
-        try expectEqual(usRestart.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Restart after transient clean-seal read failure must fail closed")
+        try expectEqual(usRestart.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Restart after transient clean-seal read failure must fail closed")
+    }
 
+    private func checkAgyEngineDatabaseStartup(_ fixture: AgyGuardFixture) async throws {
         // 35) R17 P2-1 + R16 P2-2: `AuditStore(engineDatabasePath:)` creates brand-new DBs via private staging +
         //     atomic `link(2)` and opens already-initialized WAL DBs with 0 writes (succeeding even while another
         //     connection holds `BEGIN IMMEDIATE`); AND pre-start detached retry respects `.agy-owner.lock`!
@@ -2713,20 +2916,20 @@ extension ApprovalTests {
         // 35b) Pre-start detached retry MUST respect `.agy-owner.lock` when a live started engine owns the directory!
         let preRetryOwnerDir = URL(fileURLWithPath: "/tmp/aa-s6b-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: preRetryOwnerDir) }
-        let preRetryEngine = try ApprovalEngine(paths: AppPaths(directory: preRetryOwnerDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let preRetryEngine = try ApprovalEngine(paths: AppPaths(directory: preRetryOwnerDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { preRetryEngine.stop() }
         preRetryEngine.agyPersistenceRetryDelay = 0.03
-        preRetryEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try preRetryEngine.setAutomatic(guardID, enabled: true)
+        preRetryEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try preRetryEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(preRetryEngine)
         // NOTE: preRetryEngine has NOT called `start()`! Hold SQLite lock to trigger detached retry, then let Engine 2 acquire `.agy-owner.lock`:
         var prSQLite: OpaquePointer?
         try expectEqual(sqlite3_open(AppPaths(directory: preRetryOwnerDir).database, &prSQLite), SQLITE_OK)
         defer { if let db = prSQLite { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil); sqlite3_close(db) } }
         try expectEqual(sqlite3_exec(prSQLite, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
-        _ = preRetryEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        _ = preRetryEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-pre-retry-owner", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)
+        ]), from: fixture.agent)
         let prOwnerLockFD = open(preRetryOwnerDir.appendingPathComponent(".agy-owner.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         try expect(prOwnerLockFD >= 0)
         try expectEqual(flock(prOwnerLockFD, LOCK_EX | LOCK_NB), 0)
@@ -2735,14 +2938,16 @@ extension ApprovalTests {
         sqlite3_close(prSQLite); prSQLite = nil
         try await waitForRecovery({ preRetryEngine.snapshot.health.agyHoldReason?.contains("갱신") == true }, "Pre-start detached retry must fail closed when another owner holds .agy-owner.lock")
         try expectEqual(try AuditStore(path: AppPaths(directory: preRetryOwnerDir).database, readOnly: true).strictValue("agyHookGuards"), "{}", "Pre-start detached retry must never write to DB while another owner holds .agy-owner.lock")
+    }
 
+    private func checkAgyPersistenceLockBusy(_ fixture: AgyGuardFixture) throws {
         // 36) R16 P2-3: Post-init `.agy-persistence.lock` busy MUST NOT unlink a newer external clean seal!
         let extBusySealDir = URL(fileURLWithPath: "/tmp/aa-s7-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: extBusySealDir) }
-        let ebsEngine = try ApprovalEngine(paths: AppPaths(directory: extBusySealDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let ebsEngine = try ApprovalEngine(paths: AppPaths(directory: extBusySealDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { ebsEngine.stop() }
-        ebsEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try ebsEngine.setAutomatic(guardID, enabled: true)
+        ebsEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try ebsEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(ebsEngine)
         try ebsEngine.start(poll: false)
         let ebsLockFD = open(extBusySealDir.appendingPathComponent(".agy-persistence.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
@@ -2750,15 +2955,17 @@ extension ApprovalTests {
         try expectEqual(flock(ebsLockFD, LOCK_EX | LOCK_NB), 0)
         let extInjectedSeal = "external-generation-seal-digest-0123456789abcdef"
         try Data(extInjectedSeal.utf8).write(to: extBusySealDir.appendingPathComponent("agy-hook-guard-clean"))
-        let ebsDeny = ebsEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: conv1, extra: [
+        let ebsDeny = ebsEngine.handleAgyHook(try decodeHook("PreToolUse", conversation: fixture.conv1, extra: [
             "toolCall": ["id": "call-ebs", "name": "run_command", "args": ["CommandLine": "sudo shutdown -h now"]]
-        ]), from: guardAgent)["decision"] as? String
+        ]), from: fixture.agent)["decision"] as? String
         try expectEqual(ebsDeny, "deny")
         _ = flock(ebsLockFD, LOCK_UN)
         _ = Darwin.close(ebsLockFD)
         try expectEqual(try String(contentsOf: extBusySealDir.appendingPathComponent("agy-hook-guard-clean"), encoding: .utf8), extInjectedSeal, "File-lock contention branch must preserve a newer external clean seal instead of unlinking it")
         try expect(FileManager.default.fileExists(atPath: extBusySealDir.appendingPathComponent("agy-hook-guard-unsaved").path), "External seal detected during file-lock contention must still leave durable unsaved marker")
+    }
 
+    private func checkAgyOwnerLockPermissions(_ fixture: AgyGuardFixture) throws {
         // 37) R16 P2-4: Unwritable `.agy-owner.lock` (`chmod 000`) MUST NOT prevent non-agy `start()` while
         //     keeping `agy` strictly fail-closed!
         let badOwnerDir = URL(fileURLWithPath: "/tmp/aa-s8-\(UUID().uuidString.prefix(8))")
@@ -2770,27 +2977,14 @@ extension ApprovalTests {
         try AppPaths(directory: badOwnerDir).prepare()
         try Data().write(to: badOwnerLockURL)
         try expectEqual(chmod(badOwnerLockURL.path, 0o000), 0)
-        let badOwnerEngine = try ApprovalEngine(paths: AppPaths(directory: badOwnerDir), processReader: { guardRecords }, screenAdapters: [.iterm: noopITermAdapter], nativeKeyboardActivity: vscKeyboard.activity)
+        let badOwnerEngine = try ApprovalEngine(paths: AppPaths(directory: badOwnerDir), processReader: { fixture.records }, screenAdapters: [.iterm: fixture.adapter], nativeKeyboardActivity: fixture.keyboard.activity)
         defer { badOwnerEngine.stop() }
-        badOwnerEngine.updateDiscovery(guardSessions, records: guardRecords)
-        try badOwnerEngine.setAutomatic(guardID, enabled: true)
+        badOwnerEngine.updateDiscovery(fixture.sessions, records: fixture.records)
+        try badOwnerEngine.setAutomatic(fixture.sessionID, enabled: true)
         configureAgy(badOwnerEngine)
         // start() MUST succeed for non-agy app availability even though `.agy-owner.lock` is chmod 000!
         try badOwnerEngine.start(poll: false)
-        try expectEqual(badOwnerEngine.agyPermission(safePwdHook, from: guardAgent)["decision"] as? String, "ask", "Unwritable .agy-owner.lock must isolate failure to agy (fail-closed) without blocking app startup")
-
-        try await checkAgyR18Hardening(
-            guardRecords: guardRecords,
-            guardSessions: guardSessions,
-            guardAgent: guardAgent,
-            guardID: guardID,
-            conv1: conv1,
-            safePwdHook: safePwdHook,
-            noopITermAdapter: noopITermAdapter,
-            vscKeyboard: vscKeyboard,
-            decodeHook: { try decodeHook($0, conversation: $1, extra: $2) },
-            configureAgy: { configureAgy($0, clean: $1) }
-        )
+        try expectEqual(badOwnerEngine.agyPermission(fixture.safePwdHook, from: fixture.agent)["decision"] as? String, "ask", "Unwritable .agy-owner.lock must isolate failure to agy (fail-closed) without blocking app startup")
     }
 
     private func checkAgyR18Hardening(
@@ -3959,6 +4153,50 @@ extension ApprovalTests {
         try await waitForRecovery({probe.inputs.count == 2},"A newly requested identical Computer Use permission must not inherit the preceding reservation")
         try expect(frames.targets.allSatisfy {$0.tty == sessions[0].tty},"Follow-up observation stays on the exact original tab")
     }
+    func testApprovalFollowupRecoversFromBusyRead() async throws {
+        let probe = ApprovalRecoveryProbe(), frames = DeliveredFrameProbe("Working\nesc to interrupt")
+        let (engine, sessions, directory) = try recoveryEngine(probe, host: .terminal, validation: { targets in
+            let frame = frames.read(targets)
+            switch frames.targets.count {
+            case 1: throw AutomationIPC.Failure.busy
+            case 2: throw AutomationIPC.ReadNotStarted(.busy)
+            default: return frame
+            }
+        })
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let id = sessions[0].id, generation = "busy-transition"
+        engine.receiveScreen(sessionID: id, raw: computerUsePermission, generation: generation)
+        try await waitForRecovery({ engine.snapshot.sessions.first?.phase == .working },
+            "A busy first observation must not discard the remaining read budget")
+        try expectEqual(frames.targets.count, 3)
+        try expectEqual(probe.inputs.count, 1, "Retry the read only")
+        engine.receiveScreen(sessionID: id, raw: computerUsePermission, generation: generation)
+        try await waitForRecovery({ probe.inputs.count == 2 }, "A confirmed work transition separates identical requests")
+    }
+
+    func testApprovalFollowupAuditsUnconfirmedDeliveryOnce() async throws {
+        let probe = ApprovalRecoveryProbe(), frames = DeliveredFrameProbe(computerUsePermission)
+        let (engine, sessions, directory) = try recoveryEngine(probe, host: .terminal, validation: { targets in
+            _ = frames.read(targets)
+            throw AutomationIPC.Failure.busy
+        })
+        defer { engine.stop(); try? FileManager.default.removeItem(at: directory) }
+        let id = sessions[0].id, generation = "unconfirmed"
+        engine.receiveScreen(sessionID: id, raw: computerUsePermission, generation: generation)
+        try await waitForRecovery({ probe.inputs.count == 1 }, "Initial delivery")
+        try await Task.sleep(for: .seconds(4))
+        engine.receiveScreen(sessionID: id, raw: computerUsePermission, generation: generation)
+        try await Task.sleep(for: .milliseconds(4250))
+        engine.receiveScreen(sessionID: id, raw: computerUsePermission, generation: generation)
+        try await Task.sleep(for: .milliseconds(100))
+        try expectEqual(frames.targets.count, 4)
+        try expectEqual(probe.inputs.count, 1, "Busy reads must never trigger a repeat write")
+        try expect(engine.snapshot.sessions.first?.pendingInTerminal == true)
+        let audit = engine.snapshot.events.filter { $0.source == "승인 결과 확인" }
+        try expectEqual(audit.count, 1)
+        try expect(audit[0].outcome.contains("같은 요청") && audit[0].request == nil && audit[0].answer == nil)
+    }
+
     func testComputerUseFollowupNeverReplaysWithoutResolution() async throws {
         for raw in [computerUsePermission,"", "Done\n› Draft text\nGPT-6.1-Sol max · ~/fixture · Ready · Context 35% left\n⚠ 1 warning · f2 to view"] {
             let probe=ApprovalRecoveryProbe(),frames=DeliveredFrameProbe(raw)
@@ -5042,6 +5280,48 @@ extension ApprovalTests {
         let legacyChildResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: childOverlayPrompt) }.value
         try expectEqual(legacyChildResult?.threadID, childA)
         try expectEqual(legacyChildResult?.serverCommand, payloadCmd)
+    }
+
+    func testStaticApprovalRecoversPartialProcessSnapshot() async throws {
+        final class Reader: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            func next(_ first: [ProcessRecord], _ live: [ProcessRecord]) -> [ProcessRecord] {
+                lock.withLock { count += 1; return count == 1 ? first : live }
+            }
+        }
+        for (agent, group) in [(AgentKind.codex, 0), (.claude, 82058), (.codex, 82057)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-static-approval-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let probe = ApprovalRecoveryProbe(), reader = Reader()
+            let row = "82057 1 ttys897 82057 82057 Mon Sep 21 09:00:00 2026 /usr/local/bin/\(agent.rawValue)"
+            let records = ProcessDiscovery.parse(row)
+            let replaced = group == 82057
+            let first = group == 0 ? [] : ProcessDiscovery.parse(replaced
+                ? row.replacingOccurrences(of: "09:00:00", with: "09:00:01")
+                : row.replacingOccurrences(of: "82057 82057", with: "82057 \(group)"))
+            var session = AgentSession(id: records[0].key, agent: agent, pid: records[0].pid, started: records[0].started,
+                tty: "/dev/" + records[0].tty, cwd: "/tmp/approval-fixture", terminal: .terminal)
+            session.channel = .terminalScreen
+            let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() },
+                approve: { target, raw, _ in try probe.approve(target, raw) }, reveal: { _ in nil })
+            let engine = try ApprovalEngine(paths: AppPaths(directory: directory), processReader: { reader.next(first, records) },
+                screenAdapters: [.terminal: adapter], nativeKeyboardActivity: .inactive)
+            defer { engine.stop() }
+            engine.updateDiscovery([session], records: records)
+            try engine.setAutomatic(session.id, enabled: true)
+            engine.receiveScreen(sessionID: session.id, raw: recoveryPrompt("echo fixture", agent: agent), generation: "static")
+            try await Task.sleep(for: .milliseconds(120))
+            try expect(probe.inputs.isEmpty, "A partial or mismatched process must not receive input")
+            if replaced {
+                try await Task.sleep(for: .milliseconds(650))
+                try expectEqual(reader.lock.withLock { reader.count }, 1, "A reused PID is not a temporary miss")
+                try expect(probe.inputs.isEmpty)
+            } else {
+                try await waitForRecovery({ probe.inputs.count == 1 }, "Revalidate the original CLI without waiting for another screen")
+                try expectEqual(reader.lock.withLock { reader.count }, 2)
+            }
+        }
     }
 
     func testTransientGuardFailureAndNonTerminalHostRescheduleApproval() async throws {

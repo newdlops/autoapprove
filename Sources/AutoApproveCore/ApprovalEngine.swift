@@ -866,6 +866,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var retryAfter: Date?
         var dispatchID: UUID?
         var reviewDetail: String?
+        var autoApproveItemID: String?
     }
 
     public init(paths: AppPaths = AppPaths(), terminalReader: (@Sendable ([String]) throws -> TerminalSnapshot)? = nil, questionTransport: CodexReplyTransport = .live, claudeRegistryReader: @escaping @Sendable ([ProcessRecord]) -> [ClaudeSessionRegistration] = { ClaudeSessionRegistry.read(records: $0) }, processReader: (@Sendable () throws -> [ProcessRecord])? = nil, screenAdapters: [ScreenHost: ScreenHostAdapter] = [:], powerControl: PowerControl = .live, managedPTY: ManagedPTYManager = ManagedPTYManager(), terminalWindowCapture: TerminalWindowCapture? = nil, itermWindowCapture: TerminalWindowCapture? = nil, orcaSnapshotReader: (@Sendable (String) async throws -> OrcaTerminalSnapshot)? = nil, requestTerminalKeyboardPermission: (@MainActor @Sendable () -> Void)? = nil, bridgeOwnerBundle: (@MainActor @Sendable (Int32) -> String?)? = nil, terminalInputAvailable: (@Sendable () -> Bool)? = nil,
@@ -8838,7 +8839,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     if !succeeded { retryUnsentApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, delivery: .screenChanged) }
                     if succeeded {
                         finalizeAgyReservation(sessionID: action.sessionID, dispatchID: action.dispatchID, delivered: true)
-                        watchDeliveredApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation, requestIdentity: action.requestIdentity)
+                        watchDeliveredApproval(action.sessionID, dispatchID: action.dispatchID, generation: action.generation,
+                            requestIdentity: action.requestIdentity, dispatchedAt: action.event.date)
                     }
                     var event = action.event
                     event.outcome = succeeded ? "승인 입력 전달" : "입력 미전달 · 새 화면 확인"
@@ -11214,17 +11216,84 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessions[id]?.activityDetail = detail
     }
 
-    private func watchDeliveredApproval(_ id: String, dispatchID: UUID, generation: String, requestIdentity: String) {
+    private func autoApproveThread(for session: AgentSession, home: String) async -> String? {
+        guard groupStatusIdentities[session.id]?.matches(session, home: home) != false,
+              groupMCPIdentity(for: session, home: nil).map({ $0.home == home }) != false else { return nil }
+        let mcp = groupMCPIdentity(for: session, home: nil)?.conversationID?.uuidString.lowercased()
+        let id: String
+        switch fencedCodexThreadBinding(for: session) {
+        case .bound(let thread):
+            guard mcp == nil || mcp == thread else { return nil }
+            id = thread
+        case .unbound:
+            // A daemon-backed tab can have a verified live conversation without
+            // a saved approval binding. Never open /status or guess by folder.
+            if let mcp { id = mcp }
+            else {
+                guard let row = try? await readSessionGroupSessions(runtimeID: session.id, reconcile: false).first,
+                      !row.providerIdentityAmbiguous, row.providerHome == home,
+                      let thread = row.conversationID else { return nil }
+                id = thread.lowercased()
+            }
+        case .conflicted: return nil
+        }
+        guard let uuid = UUID(uuidString: id), invalidatedGroupConversationIDs[session.id]?.contains(uuid) != true else { return nil }
+        return id
+    }
+
+    /// A second MCP request can replace the first without a single working
+    /// frame. Only retire the first receipt after the owning server proves the
+    /// transition. The normal scheduler still checks the current screen, policy,
+    /// user input and original foreground process before any new dispatch.
+    private func observeNextAutoApproveCall(_ original: AgentSession, dispatchID: UUID, generation: String,
+                                            requestIdentity: String, dispatchedAt: Date, deliveredAt: Date,
+                                            epoch: UInt64) async {
+        let id = original.id
+        guard original.agent == .codex, let verify = codexQueue.nextAutoApproveCall,
+              usesLiveDiagnosticTargets || !codexQueue.isLiveFencedApprovalCheck,
+              let state = screens[id], state.dispatchID == dispatchID,
+              let permission = AutoApproveToolPermission(state.prompt),
+              !CodexChildApprovalNavigation.requiresNavigation(state.raw) else { return }
+        let dialog = state.prompt.identity
+        func stillPending() -> Bool {
+            guard !Task.isCancelled, automationRuntime.epoch(id) == epoch, !remoteInputStopped, !snapshot.paused,
+                  !automationNeedsFreshScreen.contains(id), !hasOSPermissionWait(id), !automaticInputBusy(id),
+                  let session = sessions[id], session.automatic, session.phase == .approval, !session.pendingInTerminal,
+                  session.agent == .codex, session.pid == original.pid, session.started == original.started, session.tty == original.tty,
+                  session.cwd == original.cwd, session.channel == original.channel, session.screenHandle == original.screenHandle,
+                  session.bridgeID == original.bridgeID, session.terminalID == original.terminalID,
+                  let current = screens[id], current.isCurrent, current.attempted, current.dispatchID == dispatchID,
+                  current.generation == generation, current.reviewDetail == nil, current.prompt.identity == dialog,
+                  current.prompt.requestIdentity == requestIdentity, !CodexChildApprovalNavigation.requiresNavigation(current.raw),
+                  let observed = screenObservedAt[id], observed > deliveredAt, Date().timeIntervalSince(observed) < 2,
+                  groupHookRisk[id] == nil, screenApprovalRisk(current.prompt, agent: .codex, cwd: session.cwd) == nil else { return false }
+            return true
+        }
+        let delay = max(0, 1.5 - Date().timeIntervalSince(deliveredAt))
+        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        guard stillPending(), var target = try? await questionTransport.queueHome(original), target.queueAvailable,
+              let session = sessions[id], let thread = await autoApproveThread(for: session, home: target.home),
+              target.threadID.isEmpty || target.threadID.lowercased() == thread, stillPending() else { return }
+        target.threadID = thread
+        guard let next = try? await verify(target, original.cwd, permission, dispatchedAt),
+              !next.isEmpty, next != state.autoApproveItemID, let live = sessions[id],
+              await autoApproveThread(for: live, home: target.home) == thread, stillPending(),
+              let latest = screens[id] else { return }
+        screens[id] = ScreenState(raw: latest.raw, prompt: latest.prompt, generation: generation,
+            autoApproveItemID: next)
+        scheduleScreenApproval(id)
+    }
+
+    private func watchDeliveredApproval(_ id: String, dispatchID: UUID, generation: String, requestIdentity: String,
+                                        dispatchedAt: Date) {
         let deliveredAt = Date()
-        let original=sessions[id],validation=original.flatMap {session in
-            session.terminal == .terminal ? screenAdapters[.terminal]?.validationScreens:nil
-        },reader=singleProcessReader
+        let original = sessions[id], adapter = screenAdapters[.terminal], reader = singleProcessReader
         automationRuntime.launch(id) { [weak self] epoch in
-            // A repeated Computer Use permission can have exactly the same text
+            // Repeated tool permissions can have exactly the same text
             // after a brief real turn. Normal 1–2 s polling can miss that turn.
             // Observe only after a definite write, on the same original tab,
             // with a strict four-read/1.25 s start budget. No input is replayed.
-            if let original,let validation {
+            if let original, original.terminal == .terminal, let adapter, let validation = adapter.validationScreens {
                 let target=ScreenTarget(tty:original.tty,handle:original.screenHandle,sourcePID:original.pid,sourceStarted:original.started)
                 for delay:UInt64 in [0,60_000_000,140_000_000,300_000_000] {
                     do {if delay>0 {try await Task.sleep(nanoseconds:delay)}} catch {return}
@@ -11233,30 +11302,46 @@ private struct ScreenAnalysisStorageKey: Hashable {
                           self.screens[id]?.dispatchID==dispatchID,self.screens[id]?.generation==generation,
                           self.screens[id]?.prompt.requestIdentity==requestIdentity else {return}
                     guard Date().timeIntervalSince(deliveredAt)<1.25 else {break}
-                    let readStartedAt=Date()
-                    let observed:(String,ScreenAnalysis)?
+                    let observed: (Date, String, ScreenAnalysis)?
                     do {
-                        observed=try await Task.detached(priority:.userInitiated) {() throws -> (String,ScreenAnalysis)? in
-                            let live=try reader(original.pid)
-                            guard live.contains(where:{$0.pid==original.pid && $0.started==original.started && $0.agent==original.agent && "/dev/"+$0.tty==original.tty}) else {return nil}
-                            let snapshot=try validation([target]),frames=snapshot.screens.filter {$0.tty==target.tty}
-                            guard frames.count==1 else {return nil}
-                            let raw=frames[0].contents
-                            return (raw,ScreenAnalysis(raw:raw,agent:original.agent))
-                        }.value
-                    } catch {break}
+                        // Queue behind an in-flight monitor or input instead of dropping
+                        // all subsequent observations on the first occupied host slot.
+                        observed = try await adapter.isolatedRead(.terminal) {
+                            guard Date().timeIntervalSince(deliveredAt) < 1.25 else { return nil }
+                            let live = try reader(original.pid)
+                            guard live.contains(where: { $0.pid == original.pid && $0.started == original.started &&
+                                $0.agent == original.agent && "/dev/" + $0.tty == original.tty && $0.isForeground }) else { return nil }
+                            let started = Date()
+                            guard started.timeIntervalSince(deliveredAt) < 1.25 else { return nil }
+                            let snapshot = try validation([target])
+                            guard snapshot.failures.isEmpty, snapshot.screens.count == 1,
+                                  let frame = snapshot.screens.first, frame.tty == target.tty else { return nil }
+                            return (started, frame.contents, ScreenAnalysis(raw: frame.contents, agent: original.agent))
+                        }
+                    } catch {
+                        let reason = (error as? AutomationIPC.ReadNotStarted)?.reason ?? (error as? AutomationIPC.Failure)
+                        if reason == .busy || reason == .timeout || TerminalAppleEvents.isTransientReadFailure(error) { continue }
+                        break
+                    }
                     guard !Task.isCancelled,self.automationRuntime.epoch(id)==epoch,!self.remoteInputStopped,
                           !self.snapshot.paused,self.sessions[id]?.automatic == true,
                           self.sessions[id]?.pid==original.pid,self.sessions[id]?.started==original.started,
                           self.sessions[id]?.tty==original.tty,self.sessions[id]?.channel==original.channel,
-                          self.screens[id]?.dispatchID==dispatchID,self.screens[id]?.generation==generation else {return}
-                    if let observed,observed.1.prompt==nil,observed.1.activity.phase == .working,
-                       (self.remoteObservedScreens[id]?.observedAt ?? .distantPast)<=readStartedAt {
-                        self.receiveScreen(sessionID:id,raw:observed.0,generation:generation,source:original.channel,at:readStartedAt,
-                            precomputed:observed.1,screenContentsUnchanged:false)
-                        break
+                          self.sessions[id]?.screenHandle == original.screenHandle,
+                          self.screens[id]?.dispatchID==dispatchID,self.screens[id]?.generation==generation,
+                          self.screens[id]?.prompt.requestIdentity == requestIdentity else {return}
+                    if let (started, raw, analysis) = observed, analysis.prompt == nil,
+                       analysis.request == nil, analysis.fencedCodexPrompt == nil, analysis.activity.phase == .working,
+                       (self.remoteObservedScreens[id]?.observedAt ?? .distantPast) <= started {
+                        self.receiveScreen(sessionID:id,raw:raw,generation:generation,source:original.channel,at:started,
+                            precomputed:analysis,screenContentsUnchanged:false)
+                        return
                     }
                 }
+            }
+            if let original {
+                await self?.observeNextAutoApproveCall(original, dispatchID: dispatchID, generation: generation,
+                    requestIdentity: requestIdentity, dispatchedAt: dispatchedAt, deliveredAt: deliveredAt, epoch: epoch)
             }
             let remaining=max(0,8-Date().timeIntervalSince(deliveredAt))
             do {try await Task.sleep(nanoseconds:UInt64(remaining*1_000_000_000))} catch {return}
@@ -11265,10 +11350,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let hasRecentObservation = state.isCurrent && self.screenObservedAt[id].map {
                 $0 > deliveredAt && Date().timeIntervalSince($0) < 6
             } == true
-            self.requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: requestIdentity,
-                detail: hasRecentObservation
-                    ? "승인 입력을 전달했지만 같은 요청이 계속 표시됩니다. 터미널에서 입력 상태를 확인해주세요."
-                    : "승인 입력을 전달한 뒤 최신 화면을 확인하지 못했습니다. 원래 터미널에서 처리 결과를 확인해주세요.")
+            let detail = hasRecentObservation
+                ? "승인 입력을 전달했지만 같은 요청이 계속 표시됩니다. 터미널에서 입력 상태를 확인해주세요."
+                : "승인 입력을 전달한 뒤 최신 화면을 확인하지 못했습니다. 원래 터미널에서 처리 결과를 확인해주세요."
+            self.requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: requestIdentity, detail: detail)
+            self.log(AuditEvent(sessionID: id, summary: "승인 입력 후 처리 결과 확인 필요", outcome: detail, source: "승인 결과 확인"))
             self.publish()
         }
     }
@@ -11930,6 +12016,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
             }
+            let process = live?.first { $0.pid == session.pid }
+            let matchesOriginal = process.map {
+                $0.started == session.started && $0.agent == session.agent && "/dev/" + $0.tty == session.tty
+            } == true
             guard !Task.isCancelled, self.automationRuntime.epoch(id) == epoch, !self.automationNeedsFreshScreen.contains(id),
                   !self.hasOSPermissionWait(id),self.revision == scheduledRevision, !self.snapshot.paused, !self.automaticInputBusy(id), self.sessions[id]?.automatic == true,
                   let liveSession = self.sessions[id],
@@ -11944,12 +12034,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   current.prompt.requestIdentity == state.prompt.requestIdentity,
                   (!current.prompt.serverVerifiedFence || self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity) != nil),
                   self.groupHookRisk[id] == nil, self.screenApprovalRisk(current.prompt,agent:session.agent,cwd:session.cwd) == nil,
-                  live?.contains(where: { $0.pid == session.pid && $0.started == session.started && $0.agent == session.agent
-                      && "/dev/" + $0.tty == session.tty && $0.isForeground }) == true else {
+                  matchesOriginal, process?.isForeground == true else {
                 if !Task.isCancelled, self.automationRuntime.epoch(id) == epoch,
                    !self.remoteInputStopped, !self.snapshot.paused, !self.hasOSPermissionWait(id),
                    let currentSession = self.sessions[id], currentSession.phase != .ended,
                    currentSession.automatic, currentSession.channel == session.channel,
+                   currentSession.bridgeID == session.bridgeID, currentSession.terminalID == session.terminalID,
+                   currentSession.screenHandle == session.screenHandle,
                    (session.agent != .agy || (currentSession.cwd == session.cwd && self.agyScreenChannel(for: currentSession) == effectiveChannel && self.agyHostSupportsAtomicPermit(effectiveChannel, for: currentSession))),
                    let current = self.screens[id], current.isCurrent, !current.attempted,
                    current.scheduledID == scheduledID,
@@ -11965,7 +12056,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         self.requestApprovalScreen(currentSession)
                     } else if self.automaticInputBusy(id) {
                         self.requestApprovalScreen(currentSession)
-                    } else if self.revision != scheduledRevision || live == nil {
+                    } else if process == nil || (matchesOriginal && (process?.isForeground == false || self.revision != scheduledRevision)) {
+                        // A partial process snapshot or temporary foreground job can
+                        // outlast the last redraw. No write has started. Revalidate
+                        // from scratch, never retry against a reused PID or a new tab.
                         let attempts = (self.screens[id]?.transientRetryCount ?? 0) + 1
                         self.screens[id]?.transientRetryCount = attempts
                         let backoff = min(16.0, 0.5 * pow(2.0, Double(min(attempts - 1, 5))))
@@ -12139,7 +12233,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         await self.refreshRejectedApproval(session,target:target,generation:state.generation,
                             requestIdentity:current.prompt.requestIdentity,epoch:epoch,read:adapter.validationScreens ?? adapter.screens)
                     }
-                    if delivery == .sent { self.watchDeliveredApproval(id, dispatchID: scheduledID, generation: state.generation, requestIdentity: state.prompt.requestIdentity) }
+                    if delivery == .sent {
+                        self.watchDeliveredApproval(id, dispatchID: scheduledID, generation: state.generation,
+                            requestIdentity: state.prompt.requestIdentity, dispatchedAt: event.date)
+                    }
                     if let navigation = navigatedChild, navigation.delivery == .sent {
                         let result: String
                         if navigation.confirmedFromOverlay { result = "승인 입력 전달" }
