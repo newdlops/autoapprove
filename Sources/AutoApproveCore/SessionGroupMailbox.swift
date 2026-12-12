@@ -32,11 +32,43 @@ public struct SessionGroupMessage: Equatable {
     var containsOriginalReport = false
 
     var urgentPermission: Bool { category == .permissionRequest && priority == .urgent && kind == .choiceQuestion }
+    var plainMessage: Bool { kind == .message && category == .message && sourceKey == nil && editedBy == nil }
 
     public var isExpired: Bool { lastResult == "expired" }
 
     static let promptPrefix = "[AutoApprove 그룹 전달 "
     private static let directInputBytes = 4096
+    private static let batchMarker = "] [일반 메시지 묶음] "
+
+    /// Only the contiguous prefix can share a turn. Encode each body as data, including
+    /// newlines and any relay headers quoted by the sender. Never truncate a message.
+    static func codexBatch(_ candidates: [Self], group: SessionGroup) throws -> (count: Int, prompt: String)? {
+        guard candidates.count > 1, let first = candidates.first, group.id == first.groupID,
+              group.members.contains(where: { $0.id == first.recipientID && $0.agent == .codex }) else { return nil }
+        let prefix = promptPrefix + first.id.uuidString + batchMarker + "groupID " + group.id.uuidString + " · 수신 순서대로 처리할 그룹 메시지 · ["
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let dueThrough = max(Date(), first.nextAttemptAt)
+        var rows: [String] = [], bytes = prefix.utf8.count + 1
+        for item in candidates {
+            guard item.plainMessage, item.priority == .normal, item.attempts == 0,
+                  item.groupID == first.groupID, item.recipientID == first.recipientID,
+                  item.lastResult == nil || (item.lastResult == "not_started" && item.nextAttemptAt <= dueThrough),
+                  let sender = group.members.first(where: { $0.id == item.senderID }) else { break }
+            let data = try encoder.encode(["messageID": item.id.uuidString, "senderMemberID": sender.id.uuidString,
+                                          "sender": String(SessionGroupOrchestration.oneLine(sender.title).prefix(100)), "text": item.text])
+            bytes += data.count + (rows.isEmpty ? 0 : 1)
+            guard bytes <= directInputBytes else { break }
+            rows.append(String(decoding: data, as: UTF8.self))
+        }
+        guard rows.count > 1 else { return nil }
+        return (rows.count, prefix + rows.joined(separator: ",") + "]")
+    }
+
+    static func batchHead(_ prompt: String) -> UUID? {
+        guard let id = terminalMessageID(prompt), prompt.hasPrefix(promptPrefix + id.uuidString + batchMarker) else { return nil }
+        return id
+    }
 
     /// Every kind is typed with its body, so one turn delivers it and the observed
     /// prompt commits it. No kind relies on an agent ACK followed by reminders.
@@ -304,6 +336,7 @@ public final class SessionGroupMailbox {
                 CREATE TABLE IF NOT EXISTS group_submissions (
                     message_id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, submitted REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS group_submissions_time ON group_submissions(submitted);
                 CREATE TABLE IF NOT EXISTS group_codex_queue (
                     message_id TEXT PRIMARY KEY, runtime TEXT NOT NULL, home TEXT NOT NULL,
                     conversation TEXT NOT NULL, receipt TEXT
@@ -1074,6 +1107,30 @@ public final class SessionGroupMailbox {
         return String(cString:value)
     }
 
+    /// The server accepts one queue item per prompt. Its reservation also protects
+    /// the other messages from being retyped while a receipt is outstanding.
+    func submissionHead(_ id: UUID) throws -> UUID {
+        let q = try statement("SELECT prompt FROM group_submissions WHERE message_id=?", [id.uuidString])
+        defer { sqlite3_finalize(q) }
+        let status = sqlite3_step(q)
+        if status == SQLITE_DONE { return id }
+        guard status == SQLITE_ROW, let value = sqlite3_column_text(q, 0) else {
+            throw AppError.message("그룹 메시지 제출 기록을 확인하지 못했습니다.")
+        }
+        return SessionGroupMessage.batchHead(String(cString: value)) ?? id
+    }
+
+    /// The other IDs come only from our atomic submission, never the text of a user message.
+    func submittedTogether(with head: SessionGroupMessage, prompt: String) throws -> [SessionGroupMessage] {
+        guard SessionGroupMessage.batchHead(prompt) == head.id else { return [] }
+        return try rows("""
+            WHERE group_id=?1 AND recipient_id=?2 AND id<>?3 AND kind='message' AND id IN (
+                SELECT s.message_id FROM group_submissions h JOIN group_submissions s
+                ON s.submitted=h.submitted AND s.conversation=h.conversation AND s.prompt=h.prompt
+                WHERE h.message_id=?3 AND h.prompt=?4)
+            """, [head.groupID.uuidString, head.recipientID.uuidString, head.id.uuidString, prompt])
+    }
+
     func confirmedPrompt(_ id: UUID, conversation: String, prompt: String) throws -> Bool {
         let query = try statement("""
             SELECT s.prompt, EXISTS(SELECT 1 FROM group_submit_enters e WHERE e.message_id=s.message_id AND e.submitted=s.submitted)
@@ -1282,12 +1339,45 @@ extension SessionGroupMailbox {
     }
 
     package func claimDelivery(_ selected: SessionGroupMessage, retryAt: Date) throws -> SessionGroupMessage? {
+        try claimDelivery(selected, retryAt: retryAt, group: nil)?.head
+    }
+
+    struct Delivery {
+        let head: SessionGroupMessage
+        let others: [SessionGroupMessage]
+        let prompt: String?
+        var messages: [SessionGroupMessage] { [head] + others }
+    }
+
+    func claimDelivery(_ selected: SessionGroupMessage, retryAt: Date, group: SessionGroup?) throws -> Delivery? {
         try transaction {
-            guard let current = try deliveryQueue(group: selected.groupID, recipient: selected.recipientID, limit: 1).first,
+            let queue = try deliveryQueue(group: selected.groupID, recipient: selected.recipientID, limit: group == nil ? 1 : 8)
+            guard let current = queue.first,
                   current.id == selected.id, current.attempts == selected.attempts,
                   current.lastResult == selected.lastResult, current.nextAttemptAt == selected.nextAttemptAt else { return nil }
-            try noteAttempt(current.id, result: "direct_attempting", retryAt: retryAt, increment: true)
-            return current
+            let batch = try group.flatMap { try SessionGroupMessage.codexBatch(queue, group: $0) }
+            let delivery = Delivery(head: current, others: Array(queue.prefix(batch?.count ?? 1).dropFirst()), prompt: batch?.prompt)
+            for item in delivery.messages {
+                try noteAttempt(item.id, result: "direct_attempting", retryAt: retryAt, increment: true)
+            }
+            return delivery
+        }
+    }
+
+    func finishDelivery(_ delivery: Delivery, result: String, error: String? = nil, retryAt: Date) throws {
+        try transaction {
+            for item in delivery.messages {
+                // An explicit ACK can arrive between claim and preflight. Preserve
+                // the ACK but undo our unstarted attempt even on that row.
+                if result == "not_started" {
+                    try update("""
+                        UPDATE messages SET attempts=?,last_result=NULLIF(?,''),last_error=NULLIF(?,''),next_attempt=?
+                        WHERE id=? AND acknowledged IS NOT NULL AND last_result='direct_attempting'
+                        """, [String(item.attempts), item.lastResult ?? "", item.lastError ?? "",
+                              String(item.nextAttemptAt.timeIntervalSince1970), item.id.uuidString])
+                }
+                try noteAttempt(item.id, result: result, error: error, retryAt: retryAt, increment: result == "not_started" ? -1 : 0)
+            }
         }
     }
 

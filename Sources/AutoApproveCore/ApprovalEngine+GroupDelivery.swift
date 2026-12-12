@@ -174,8 +174,9 @@ extension ApprovalEngine {
             heads = try box.heads()
         }
         var eligible: [UUID: [UUID: String]] = [:]
+        let groups = try SessionGroupStore(directory: paths.directory).load()
         if !idle.isEmpty {
-            for group in try SessionGroupStore(directory: paths.directory).load() {
+            for group in groups {
                 for member in group.members {
                     let runtime = SessionGroupMatching.match(member, in: observed)?.id ?? member.runtimeID
                     if let runtime, idle[runtime] != nil { eligible[group.id, default: [:]][member.id] = runtime }
@@ -190,10 +191,15 @@ extension ApprovalEngine {
             defer { activeGroupMailboxMessages.remove(selected.id) }
             if selected.urgentPermission { try? await interruptForUrgentPermission(selected, observed: observed) }
             let receiptDue = Date().addingTimeInterval(groupMailboxReceiptGrace)
-            guard let message = try box.claimDelivery(selected, retryAt: receiptDue) else { continue }
+            let group = selected.plainMessage && selected.priority == .normal ? groups.first { $0.id == selected.groupID } : nil
+            guard let delivery = try box.claimDelivery(selected, retryAt: receiptDue, group: group) else { continue }
+            let message = delivery.head
+            let others = delivery.others.map(\.id)
+            activeGroupMailboxMessages.formUnion(others)
+            defer { activeGroupMailboxMessages.subtract(others) }
             var retryAt: Date?
             do {
-                try await sendGroupMailboxNotice(message, observed: observed)
+                try await sendGroupMailboxNotice(delivery, observed: observed)
             } catch {
                 let http = error as? RemoteHTTPError
                 let ipc = error as? AutomationIPC.Failure
@@ -205,15 +211,15 @@ extension ApprovalEngine {
                     let held = !shortRetry && recipientWakesLoop(message, observed: observed)
                     let delay = held ? groupMailboxHeldFallback : min(10, max(3, groupMailboxPollInterval))
                     let due = Date().addingTimeInterval(delay)
-                    try box.noteAttempt(message.id, result: "not_started", error: error.localizedDescription, retryAt: due, increment: -1)
+                    try box.finishDelivery(delivery, result: "not_started", error: error.localizedDescription, retryAt: due)
                     retryAt = due
                 } else {
-                    try box.noteAttempt(message.id, result: "direct_unknown", error: error.localizedDescription, retryAt: receiptDue)
+                    try box.finishDelivery(delivery, result: "direct_unknown", error: error.localizedDescription, retryAt: receiptDue)
                 }
                 settleMailboxWake()
                 continue
             }
-            try box.noteAttempt(message.id, result: "direct_submitted", retryAt: receiptDue)
+            try box.finishDelivery(delivery, result: "direct_submitted", retryAt: receiptDue)
             settleMailboxWake()
 
             func settleMailboxWake() {
@@ -366,7 +372,12 @@ extension ApprovalEngine {
 
     private func groupReceiptEvidence(_ messageID: UUID, live: SessionGroupLiveSession, session: AgentSession) async -> GroupReceiptEvidence {
         // A later, unrelated turn cannot prove that a server-queued input was lost.
-        if session.agent == .codex, (try? groupMailbox().hasCodexQueueReservation(messageID)) != false { return .unknown }
+        let submissionID: UUID
+        if session.agent == .codex {
+            guard let box = try? groupMailbox(), let head = try? box.submissionHead(messageID),
+                  (try? box.hasCodexQueueReservation(head)) == false else { return .unknown }
+            submissionID = head
+        } else { submissionID = messageID }
         if session.agent == .agy {
             guard let conversation = live.conversationID,
                   let turn = await Task.detached(priority: .utility, operation: {
@@ -419,7 +430,7 @@ extension ApprovalEngine {
         case .codex:
             guard let entry = codexTurns[session.id], let submitted = try? box.submittedAt(messageID),
                   entry.1 > submitted.addingTimeInterval(groupMailboxPollInterval) else { return .unknown }
-            if entry.0.userPrompt.flatMap(SessionGroupMessage.terminalMessageID) == messageID { return .unknown }
+            if entry.0.userPrompt.flatMap(SessionGroupMessage.terminalMessageID) == submissionID { return .unknown }
             return .lost
         default: return .unknown
         }
@@ -455,12 +466,19 @@ extension ApprovalEngine {
     }
 
     func sendGroupMailboxNotice(_ message: SessionGroupMessage, observed: [SessionGroupLiveSession],
+                                manualQuestion: Bool) async throws {
+        try await sendGroupMailboxNotice(.init(head: message, others: [], prompt: nil), observed: observed, manualQuestion: manualQuestion)
+    }
+
+    private func sendGroupMailboxNotice(_ delivery: SessionGroupMailbox.Delivery, observed: [SessionGroupLiveSession],
                                         manualQuestion: Bool = false) async throws {
+        let message = delivery.head
         guard try clearAllowsDelivery(message) else { throw RemoteHTTPError(409, "그룹 초기화 중이어서 메시지를 수신함에 보관합니다.", diagnostics: ["delivery": "not_started"]) }
         guard let group = try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == message.groupID }) else {
             throw RemoteHTTPError(409, "메시지의 원래 그룹이 없습니다.", diagnostics: ["delivery": "not_started"])
         }
-        guard group.members.contains(where: { $0.id == message.senderID }) else {
+        let messages = delivery.messages
+        guard messages.allSatisfy({ item in group.members.contains { $0.id == item.senderID } }) else {
             throw RemoteHTTPError(409, "보낸 구성원이 그룹에 없어 전달을 보류했습니다.", diagnostics: ["delivery": "not_started"])
         }
         guard let recipient = group.members.first(where: { $0.id == message.recipientID }) else {
@@ -499,6 +517,13 @@ extension ApprovalEngine {
             try groupMailbox().noteAttempt(message.id, result: "superseded", retryAt: Date())
             throw RemoteHTTPError(409, "우선 회신을 요청한 대화가 교체되었습니다.", diagnostics: ["delivery": "not_started"])
         }
+        let workingQueue = current.agent == .codex && message.plainMessage && current.phase == .working &&
+            !backgroundComposerReady(live) && !manualQuestion
+        if let prompt = delivery.prompt {
+            guard current.agent == .codex, try SessionGroupMessage.codexBatch(messages, group: group)?.prompt == prompt else {
+                throw RemoteHTTPError(409, "그룹 구성이 변경되어 전달을 다시 확인합니다.", diagnostics: ["delivery":"not_started"])
+            }
+        }
         func ready() async throws {
             let inputHasPriority = await userInputHasPriority(current.id, backgroundOnly: true)
             func hold(_ reason: String) -> RemoteHTTPError {
@@ -513,13 +538,17 @@ extension ApprovalEngine {
             guard !automaticInputBusy(now.id), !inputHasPriority else { throw hold("수신 탭에서 진행 중인 입력이 끝나기를 기다립니다.") }
             let screenDraft = now.agent == .claude && now.phase == .input && now.detail == "CLI 입력창에 내용이 있습니다. 터미널에서 확인해주세요." && live.claudeRegisteredStatus == "idle"
             guard now.phase != .approval, now.phase != .input || screenDraft, !now.pendingInTerminal else { throw hold("수신 탭의 질문 또는 승인 처리를 기다립니다.") }
+            if workingQueue {
+                guard now.phase == .working, now.osPermissionWaiting != true else { throw hold("수신 탭의 상태가 변경되었습니다.") }
+                return
+            }
             if message.deliversBody, now.phase == .working, !backgroundComposerReady(live) {
                 _ = try? await remoteTerminal(sessionID:now.id,realtime:true,textOnly:true, requireFresh: true)
             }
             guard !message.deliversBody || now.phase != .working || backgroundComposerReady(live) && (live.claudeRegisteredStatus.map(ClaudeSessionRegistration.acceptsPrompt) ?? true) else { throw hold("수신 탭의 작업이 끝나기를 기다립니다.") }
         }
         try await ready()
-        let prompt = message.terminalPrompt(senderTitle: group.members.first { $0.id == message.senderID }?.title ?? "", recipientAgent: current.agent)
+        let prompt = delivery.prompt ?? message.terminalPrompt(senderTitle: group.members.first { $0.id == message.senderID }?.title ?? "", recipientAgent: current.agent)
         let box = try groupMailbox()
         guard try !box.hasCodexQueueReservation(message.id) else {
             throw RemoteHTTPError(409, "원래 Codex 대화의 접수 결과를 기다리고 있습니다.", diagnostics: ["delivery":"unknown"])
@@ -536,25 +565,31 @@ extension ApprovalEngine {
                 empty = await ClaudeTerminalSuggestion.matches(screen: frame.screen, tty: current.tty)
             }
             let busyCodex = message.deliversBody && current.agent == .codex &&
-                ActivityDetector.detect(frame.screen, agent: .codex).phase != .idle
+                (ActivityDetector.detect(frame.screen, agent: .codex).phase != (workingQueue ? .working : .idle) ||
+                    (workingQueue && PromptDetector.detect(frame.screen, agent: .codex) != nil))
             guard empty, !busyCodex, frame.inputReason == nil, !RemoteMessageReadiness.hasMenu(frame.screen, agent: current.agent) else {
                 let reason = Self.composerHoldReason(frame.screen, agent: current.agent, inputReason: frame.inputReason)
                 throw RemoteHTTPError(409, "대상의 빈 입력창을 확인하지 못해 메시지를 보관하고 있습니다. 사유: \(reason).", diagnostics: ["delivery": "not_started"])
             }
             try await ready()
             let box = try self.groupMailbox()
-            let latest = try manualQuestion ? box.unansweredQuestion(message.id, in: message.groupID) : box.message(message.id)
-            guard let latest, manualQuestion || latest.acknowledgedAt == nil,
-                  latest.acknowledgedAt != nil || Date().timeIntervalSince(latest.createdAt) < TimeInterval(self.groupMessageTTLMinutes * 60),
-                  latest.lastResult == (message.deliversBody ? "direct_attempting" : "attempting") else {
-                throw RemoteHTTPError(409, "메시지가 이미 처리되었습니다.", diagnostics: ["delivery": "not_started"])
-            }
-            if !manualQuestion, !latest.urgentPermission, try box.hasUrgentPermission(group:message.groupID, recipient:message.recipientID) {
-                throw RemoteHTTPError(409, "긴급 권한 요청을 먼저 전달합니다.", diagnostics:["delivery":"not_started", "retryable":"true"])
-            }
-            if message.deliversBody {
+            try self.validateMessageQueue(group.id, revision: clearRevision)
+            try box.transaction {
+                let submitted = Date()
                 let conversation = live.conversationID ?? live.id
-                try box.recordSubmission(message.id, conversation: conversation, prompt: prompt)
+                if !manualQuestion, !message.urgentPermission, try box.hasUrgentPermission(group:message.groupID, recipient:message.recipientID) {
+                    throw RemoteHTTPError(409, "긴급 권한 요청을 먼저 전달합니다.", diagnostics:["delivery":"not_started", "retryable":"true"])
+                }
+                for item in messages {
+                    let latest = try manualQuestion ? box.unansweredQuestion(item.id, in: item.groupID) : box.message(item.id)
+                    guard let latest, manualQuestion || latest.acknowledgedAt == nil,
+                          latest.acknowledgedAt != nil || submitted.timeIntervalSince(latest.createdAt) < TimeInterval(self.groupMessageTTLMinutes * 60),
+                          latest.lastResult == (item.deliversBody ? "direct_attempting" : "attempting") else {
+                        throw RemoteHTTPError(409, "메시지가 이미 처리되었습니다.",
+                                              diagnostics: ["delivery": "not_started", "retryable": "true"])
+                    }
+                    if item.deliversBody { try box.recordSubmission(item.id, conversation: conversation, prompt: prompt, at: submitted) }
+                }
             }
             if [.report, .choiceQuestion].contains(message.kind), message.sourceKey != nil,
                group.canDirect(message.recipientID, worker: message.senderID) {
@@ -568,47 +603,55 @@ extension ApprovalEngine {
                     self.groupMailboxDelegations[message.id] = (current.id, prompt, Date(), context)
                 }
             }
-            try self.validateMessageQueue(group.id, revision: clearRevision)
             return frame.screen
         }
-        do {
-            try await sendGroupLine(current, text: prompt, groupTarget: live, manualQuestion: manualQuestion, preflight: preflight)
-        } catch let error as RemoteHTTPError where current.agent == .codex && current.terminal == .terminal &&
-                error.diagnostics?["delivery"] == "not_started" && error.diagnostics?["reason"] == "terminal_focus" {
-            let destination: CodexReplyTarget
+        // A working tab never gets keys. Only an empty, verified server queue may
+        // accept one follow-up. Other providers still wait for the idle signal.
+        if !workingQueue {
             do {
-                guard let thread = live.conversationID, let home = live.providerHome else { throw GroupJobProvider.stale() }
-                destination = try await questionTransport.prepareQueue(current, thread)
-                guard destination.queueAvailable, destination.threadID == thread, destination.home == home else {
-                    throw AppError.message("원래 대화의 Codex 대기열 연결을 확인해주세요.")
-                }
-                try await codexQueue.validate(destination, current.cwd)
-                let refreshed = try await readSessionGroupSessions(reconcile: false)
-                guard let endpoint = SessionGroupMatching.match(recipient, in: refreshed),
-                      endpoint.id == live.id, endpoint.conversationID == thread, endpoint.providerHome == home else { throw GroupJobProvider.stale() }
-                _ = try await preflight()
-                try validateCodexQueueSession(current, threadID: thread)
-                try Task.checkCancellation()
-                guard !sendingMessages.contains(current.id), !remoteInputSessions.contains(current.id),
-                      !changingGoals.contains(current.id), !codexAccountInputHeld(current.id) else { throw GroupJobProvider.stale() }
-                try box.reserveCodexQueue(message.id, runtime: current.id, destination: destination)
-            } catch { throw Self.beforeTerminalWrite(error) }
-            submittingGroupQueue[message.id] = group.id
-            sendingMessages.insert(current.id)
-            defer {
-                submittingGroupQueue.removeValue(forKey: message.id)
-                sendingMessages.remove(current.id)
+                try await sendGroupLine(current, text: prompt, groupTarget: live, manualQuestion: manualQuestion, preflight: preflight)
+                return
+            } catch let error as RemoteHTTPError where current.agent == .codex && current.terminal == .terminal &&
+                    error.diagnostics?["delivery"] == "not_started" && error.diagnostics?["reason"] == "terminal_focus" {
+                // The original conversation can also accept the message without changing focus.
             }
-            let receipt: String
-            do { receipt = try await codexQueue.enqueueMailbox(destination, prompt, message.id) }
-            catch let failure as RemoteHTTPError where failure.diagnostics?["delivery"] == "not_started" {
-                try box.forgetCodexQueue(message.id)
-                throw failure
-            } catch {
-                throw RemoteHTTPError(409, "원래 Codex 대화의 접수 결과를 기다리고 있습니다.", diagnostics: ["delivery":"unknown"])
-            }
-            try box.confirmCodexQueue(message.id, receipt: receipt)
         }
+        let destination: CodexReplyTarget
+        do {
+            guard let thread = live.conversationID, let home = live.providerHome else { throw GroupJobProvider.stale() }
+            destination = try await questionTransport.prepareQueue(current, thread)
+            guard destination.queueAvailable, destination.threadID == thread, destination.home == home else {
+                throw AppError.message("원래 대화의 Codex 대기열 연결을 확인해주세요.")
+            }
+            try await codexQueue.validate(destination, current.cwd)
+            let refreshed = try await readSessionGroupSessions(reconcile: false)
+            guard let endpoint = SessionGroupMatching.match(recipient, in: refreshed),
+                  endpoint.id == live.id, endpoint.conversationID == thread, endpoint.providerHome == home else { throw GroupJobProvider.stale() }
+            if workingQueue, !(try await codexQueue.list(destination)).isEmpty {
+                throw RemoteHTTPError(409, "수신 탭의 기존 Codex 대기 입력이 처리되기를 기다립니다.")
+            }
+            _ = try await preflight()
+            try validateCodexQueueSession(current, threadID: thread)
+            try Task.checkCancellation()
+            guard !sendingMessages.contains(current.id), !remoteInputSessions.contains(current.id),
+                  !groupStatusQueries.contains(current.id), !changingGoals.contains(current.id), !codexAccountInputHeld(current.id) else { throw GroupJobProvider.stale() }
+            try box.reserveCodexQueue(message.id, runtime: current.id, destination: destination)
+        } catch { throw Self.beforeTerminalWrite(error) }
+        submittingGroupQueue[message.id] = group.id
+        sendingMessages.insert(current.id)
+        defer {
+            submittingGroupQueue.removeValue(forKey: message.id)
+            sendingMessages.remove(current.id)
+        }
+        let receipt: String
+        do { receipt = try await codexQueue.enqueueMailbox(destination, prompt, message.id) }
+        catch let failure as RemoteHTTPError where failure.diagnostics?["delivery"] == "not_started" {
+            try box.forgetCodexQueue(message.id)
+            throw failure
+        } catch {
+            throw RemoteHTTPError(409, "원래 Codex 대화의 접수 결과를 기다리고 있습니다.", diagnostics: ["delivery":"unknown"])
+        }
+        try box.confirmCodexQueue(message.id, receipt: receipt)
     }
 
     func groupOrchestration() throws -> SessionGroupOrchestration {
@@ -1196,6 +1239,11 @@ extension ApprovalEngine {
                 guard try box.claimTurn(id, turn: turn) else { return }
                 try box.confirmDelivery(request)
                 try box.forgetCodexQueue(id)
+                for item in try box.submittedTogether(with: request, prompt: prompt) {
+                    guard try box.claimTurn(item.id, turn: turn) else { continue }
+                    try box.confirmDelivery(item)
+                    if response == nil { try box.notePromptReceipt(item.id) }
+                }
                 // An observed report or choice question counts as received, exactly like an ACK.
                 if [.report, .choiceQuestion].contains(request.kind) { receipts.append(id) }
                 let isReference = request.isReferencePrompt(prompt)

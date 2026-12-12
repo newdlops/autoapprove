@@ -8,6 +8,59 @@ import AutoApproveCore
 import CSQLite
 
 extension ApprovalTests {
+#if DEBUG
+    func testCodexMailboxBatchLimits() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mailbox-order-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let box = try SessionGroupMailbox(directory: directory)
+        let members = ["one", "two", "recipient"].map {
+            SessionGroupMember(agent: .codex, title: $0, cwd: "/fixture", conversationID: UUID().uuidString)
+        }
+        let group = SessionGroup(name: "fixture", members: members)
+        func add(_ text: String, sender: Int = 0, kind: SessionGroupMessage.Kind = .message,
+                 priority: SessionGroupMessage.Priority = .normal) throws -> SessionGroupMessage {
+            try box.enqueue(groupID: group.id, senderID: members[sender].id, recipientID: members[2].id,
+                            kind: kind, text: text, priority: priority)
+        }
+        func take() throws -> SessionGroupMailbox.Delivery {
+            guard let head = try box.heads().first, let delivery = try box.claimDelivery(head, retryAt: .distantFuture, group: group) else {
+                throw AppError.message("Missing delivery")
+            }
+            try box.finishDelivery(delivery, result: "direct_submitted", retryAt: .distantFuture)
+            return delivery
+        }
+        let messages = try (0..<20).map { try add("row \($0)", sender: $0 % 2) }
+        let urgent = try add("urgent", priority: .urgent)
+        try expectNil(try box.claimDelivery(messages[0], retryAt: .distantFuture, group: group))
+        try expectEqual(try take().messages.map(\.id), [urgent.id])
+        var delivered: [UUID] = []
+        for size in [8, 8, 4] {
+            let batch = try take()
+            try expectEqual(batch.messages.count, size)
+            try expectEqual(batch.prompt.flatMap(SessionGroupMessage.batchHead), batch.head.id)
+            try expect((batch.prompt?.utf8.count ?? Int.max) <= 4096)
+            delivered += batch.messages.map(\.id)
+        }
+        try expectEqual(delivered, messages.map(\.id))
+        let short = try add("short")
+        let long = try add(String(repeating: "긴", count: 1270))
+        let before = try add("first")
+        let question = try add("question", kind: .question)
+        let after = try add("second")
+        for item in [short, long, before, question, after] {
+            let delivery = try take()
+            try expectNil(delivery.prompt)
+            try expectEqual(delivery.messages.map(\.id), [item.id])
+        }
+        let first = try add("one"), second = try add("two")
+        var other = group
+        other.members[2].agent = .claude
+        try expectNil(try SessionGroupMessage.codexBatch([first, second], group: other))
+        other.members[2].agent = .agy
+        try expectNil(try SessionGroupMessage.codexBatch([first, second], group: other))
+    }
+#endif
+
     @MainActor func testGroupMailboxAdmissionAndRecovery() async throws {
         let directory = URL(fileURLWithPath: "/private/tmp/aa-mail-wake-" + UUID().uuidString.prefix(8))
         defer { try? FileManager.default.removeItem(at: directory) }

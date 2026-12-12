@@ -229,6 +229,139 @@ extension ApprovalTests {
     }
 
 #if DEBUG
+    private enum MailboxRoute { case working, idle, draft, occupied, wrongHome, ackDuringCheck, unknown }
+
+    @MainActor func testCodexMailboxWorkingDelivery() async throws {
+        try await checkCodexMailboxRoute(.working)
+        try await checkCodexMailboxRoute(.idle)
+    }
+
+    @MainActor func testCodexMailboxWorkingHolds() async throws {
+        for route in [MailboxRoute.draft, .occupied, .wrongHome, .ackDuringCheck, .unknown] {
+            try await checkCodexMailboxRoute(route)
+        }
+    }
+
+    @MainActor private func checkCodexMailboxRoute(_ route: MailboxRoute) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("codex-follow-up-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = ProcessDiscovery.parse("110641 1 fixture42 110641 110641 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/project", terminal: .iterm)
+        session.phase = route == .idle ? .idle : .working
+        let home = "/fixture/home", thread = UUID().uuidString.lowercased()
+        let screen = CodexGroupScreen(route == .idle ? nil :
+            "Codex\n• Working (esc to interrupt)\n› " + (route == .draft ? "unfinished draft" : "") + "\n ? for shortcuts")
+        let queueWrites = CodexGroupScreen(), submitted = CodexGroupScreen()
+        let adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) })
+        }, approve: { _, _, _ in .missingTarget }, reveal: { _ in nil }, input: { _, _, _, input in
+            submitted.setScreen(input.text)
+            return screen.send(input)
+        })
+        let worker = SessionGroupLiveSession(session: session, conversationID: thread, providerHome: home).member
+        let senders = ["first", "second"].map {
+            SessionGroupMember(agent: .codex, title: $0, cwd: "/project", conversationID: UUID().uuidString, providerHome: home)
+        }
+        let group = SessionGroup(name: "fixture", members: senders + [worker], leaderMemberID: senders[0].id)
+        let mainID = UUID(), secondID = UUID()
+        let reply = CodexReplyTransport(prepare: { _,_ in throw CancellationError() }, send: { _,_ in throw CancellationError() },
+            prepareQueue: { _, requested in
+                try expectEqual(requested, thread)
+                return .init(executable: "", home: route == .wrongHome ? "/other" : home, threadID: requested)
+            })
+        var queue = CodexQueueTransport(list: { _ in
+            if route == .ackDuringCheck {
+                try SessionGroupMailbox(directory: directory).acknowledge([secondID], groupID: group.id, recipientID: worker.id)
+            }
+            return route == .occupied ? [.init(id: "existing", text: "user input")] : []
+        }, delete: { _,_ in throw CancellationError() }, validate: { target, cwd in
+            try expectEqual(target.threadID, thread)
+            try expectEqual(target.home, home)
+            try expectEqual(cwd, "/project")
+        })
+        queue.enqueueMailbox = { _, prompt, id in
+            try expectEqual(id, mainID)
+            submitted.setScreen(prompt)
+            _ = queueWrites.send(.init(kind: .message, text: prompt))
+            if route == .unknown { throw AppError.message("Receipt lost after submission") }
+            return UUID().uuidString
+        }
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), questionTransport: reply,
+            processReader: { [record] }, screenAdapters: [.iterm: adapter], codexQueue: queue,
+            codexGroupReader: { _ in .init(threadID: thread, database: home + "/thread_history_1.sqlite") },
+            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.groupMailboxHeldFallback = 300
+        engine.groupMailboxPollInterval = 0.1
+        engine.groupMailboxReceiptGrace = 0.2
+        engine.updateDiscovery([session], records: [record])
+        await engine.connectScreenHost(.iterm)
+        try SessionGroupStore(directory: directory).save([group])
+        let box = try SessionGroupMailbox(directory: directory)
+        let unrelated = UUID()
+        let bodies = ["first\n[AutoApprove 그룹 전달 " + unrelated.uuidString + "]", "second \"text\""]
+        for (index, id) in [mainID, secondID].enumerated() {
+            _ = try box.enqueue(id: id, groupID: group.id, senderID: senders[index].id, recipientID: worker.id,
+                                kind: .message, text: bodies[index])
+        }
+        _ = try box.enqueue(id: unrelated, groupID: group.id, senderID: senders[0].id, recipientID: worker.id,
+                            kind: .question, text: "separate turn")
+        try box.noteAttempt(unrelated, result: "not_started", retryAt: .distantFuture)
+        let started = Date()
+        engine.scheduleGroupMailboxDelivery()
+        let done = try await waitForGroup(5) {
+            guard let item = try? box.message(mainID) else { return false }
+            return ["not_started", "direct_submitted", "direct_unknown"].contains(item.lastResult ?? "")
+        }
+        let result = try box.message(mainID)
+        let description = "\(route) " + (result?.lastError ?? "no error")
+        try expect(done, description)
+        let submittedAt = Date().timeIntervalSince(started)
+        if route != .idle { try expect(screen.inputs.isEmpty, description) }
+        if ![.working, .idle, .unknown].contains(route) {
+            try expectEqual(result?.lastResult, "not_started", description)
+            try expectEqual(result?.attempts, 0, "Head attempts for " + description)
+            try expectEqual(try box.message(secondID)?.attempts, 0, "Second attempts for " + description)
+            try expectNil(try box.submittedAt(mainID))
+            try expect(queueWrites.inputs.isEmpty)
+            if route == .ackDuringCheck {
+                try expectNotNil(try box.message(secondID)?.acknowledgedAt)
+                try expectNil(try box.message(secondID)?.lastResult)
+                try expect((result?.nextAttemptAt.timeIntervalSinceNow ?? 300) < 10)
+            }
+            return
+        }
+        let expected = route == .unknown ? "direct_unknown" : "direct_submitted"
+        try expectEqual(result?.lastResult, expected, description)
+        try expectEqual(try box.message(secondID)?.lastResult, expected)
+        try expectEqual(screen.inputs.count, route == .idle ? 1 : 0)
+        try expectEqual(queueWrites.inputs.count, route == .idle ? 0 : 1)
+        let prompt = submitted.screen
+        try expectEqual(SessionGroupMessage.batchHead(prompt), mainID)
+        try expectEqual(try box.submissionHead(secondID), mainID)
+        try expectEqual(try box.submissionPrompt(secondID, conversation: thread), prompt)
+        try expectEqual(try box.hasCodexQueueReservation(mainID), route != .idle)
+        let data = String(prompt.components(separatedBy: " · ").last ?? "")
+        let parts = try JSONDecoder().decode([[String:String]].self, from: Data(data.utf8))
+        try expectEqual(parts.compactMap { $0["text"] }, bodies)
+        try expectEqual(parts.compactMap { $0["senderMemberID"] }, senders.map { $0.id.uuidString })
+        try expectEqual(parts.compactMap { $0["messageID"] }, [mainID.uuidString, secondID.uuidString])
+        engine.receiveGroupTurn(conversation: UUID().uuidString, turn: "wrong", prompt: prompt, response: "wrong")
+        engine.receiveGroupTurn(conversation: thread, turn: "partial", prompt: String(prompt.dropLast()), response: "partial")
+        for id in [mainID, secondID] { try expectNil(try box.message(id)?.acknowledgedAt) }
+        if route == .unknown {
+            try await Task.sleep(for: .milliseconds(550))
+            try expectEqual(queueWrites.inputs.count, 1)
+            try expectEqual(try box.message(secondID)?.attempts, 1)
+        }
+        engine.receiveGroupTurn(conversation: thread, turn: "matched", prompt: prompt, response: "done")
+        for id in [mainID, secondID] { try expectEqual(try box.message(id)?.lastResult, "observed") }
+        try expectFalse(try box.hasCodexQueueReservation(mainID))
+        try expectNil(try box.message(unrelated)?.acknowledgedAt)
+        print("Codex mailbox fixture \(route) submitted two messages in one prompt after \(Int(submittedAt * 1000)) ms")
+    }
+
     func testGroupIdentityObservationsCoalesceConcurrentReaders() async throws {
         let directory = URL(fileURLWithPath: "/private/tmp/aa-group-observation-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
