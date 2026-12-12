@@ -28,7 +28,8 @@ try {
   execFileSync('/usr/bin/xcrun', ['swiftc', '-package-name', 'autoapprove', '-parse-as-library', '-module-cache-path',
     path.resolve('.build/cache/ServerDiscovery'), '-I', build + '/Modules', '-I', path.resolve('Sources/CSQLite'),
     '-lsqlite3', ...await coreLinkArguments(build), ...await coreSwiftObjects(build),
-    'Tests/fixtures/codex-resumed-settings.swift', '-o', root + '/check'], {stdio: 'inherit', timeout: 120000});
+    'Sources/AutoApproveApp/WindowViewUpdates.swift', 'Tests/fixtures/codex-resumed-settings.swift',
+    '-o', root + '/check'], {stdio: 'inherit', timeout: 120000});
   server = spawn(cli, ['app-server', '--listen', 'unix://' + socket], {cwd: root, env, stdio: 'ignore'});
   const deadline = Date.now() + 15000;
   while (!(await stat(socket).catch(() => null))?.isSocket()) {

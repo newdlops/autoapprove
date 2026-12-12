@@ -18,11 +18,8 @@ import AutoApproveCore
         let request = UUID()
         modelRequest = request
         let observed: [SessionGroupLiveSession]
-        if let sessions { observed = sessions }
-        else {
-            do { observed = try await engine.modelDisplaySessions() }
-            catch { return }
-        }
+        do { observed = try await engine.modelDisplaySessions(sessions) }
+        catch { return }
         var values = await engine.displayModelSettings(observed)
         guard !Task.isCancelled, request == modelRequest else { return }
         for session in engine.snapshot.sessions where session.phase == .ended && values[session.id] == nil {
@@ -90,13 +87,13 @@ import AutoApproveCore
 
     func displayValue(_ id: String) -> SessionGroupModelSettings? {
         guard let screen = modelEngine?.recentScreenModel(id) else { return settings[id] }
-        guard var stored = settings[id] else { return screen }
-        let preferScreen = screen.source == "codex_terminal_footer" &&
-            (screen.recordedAt ?? .distantPast) >= (stored.recordedAt ?? .distantPast)
-        if preferScreen || stored.model == nil { stored.model = screen.model }
-        if preferScreen || stored.reasoningEffort == nil { stored.reasoningEffort = screen.reasoningEffort }
-        if (preferScreen || stored.serviceTier == nil), let speed = screen.serviceTier { stored.serviceTier = speed }
-        return stored
+        return settings[id]?.mergingDisplay(screen) ?? screen
+    }
+
+    static func currentSetting(_ values: [String?], expectedCount: Int) -> String? {
+        guard expectedCount > 0, values.count == expectedCount, !values.contains(nil) else { return nil }
+        let known = Set(values.compactMap { $0 })
+        return known.count == 1 ? known.first : "여러 값"
     }
 
     func speedTitle(_ sessionID: String) -> String? {

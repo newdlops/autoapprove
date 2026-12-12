@@ -481,7 +481,96 @@ extension ApprovalEngine {
         return await sessionModelSettings(targets)
     }
 
-    public func modelDisplaySessions() async throws -> [SessionGroupLiveSession] {
+    /// Resolve only the display snapshot. A title observed by a window is not
+    /// a group binding, a saved profile or permission to send input.
+    public func modelDisplaySessions(_ supplied: [SessionGroupLiveSession]? = nil) async throws -> [SessionGroupLiveSession] {
+        var result: [SessionGroupLiveSession]
+        if let supplied { result = supplied }
+        else { result = try await observedModelSessions() }
+        let epoch = observationEpoch
+        let started = Date()
+        let byTTY = Dictionary(grouping: sessions.values.filter { $0.phase != .ended && $0.agent != .shell }, by: \.tty)
+        let recordsByPID = ProcessDiscovery.index(records)
+        let arguments = processArgumentsReader
+        let verify = remoteProcessVerifier
+        for host in [ScreenHost.terminal, .iterm] {
+            guard let adapter = screenAdapters[host] else { continue }
+            let candidates = result.filter { live in
+                let session = live.session
+                return session.agent == .codex && session.terminal == host.kind && live.conversationID == nil &&
+                    !live.providerIdentityAmbiguous && live.providerHome != nil && byTTY[session.tty]?.count == 1 &&
+                    recordsByPID[session.pid]?.key == session.id && remoteCanRead(session)
+            }
+            guard !candidates.isEmpty else { continue }
+            let targets = candidates.map { live in
+                ScreenTarget(tty: live.session.tty, handle: live.session.screenHandle,
+                             sourcePID: live.session.pid, sourceStarted: live.session.started)
+            }
+            // Two host reads per refresh, even for a window with many background tabs.
+            func frames() async -> [String: TerminalScreen] {
+                guard let snapshot = try? await adapter.isolatedRead(host, {
+                    try (adapter.identityScreens ?? adapter.screens)(targets)
+                }), !snapshot.failures.contains(where: { $0.tty == nil }) else { return [:] }
+                let failed = Set(snapshot.failures.compactMap(\.tty))
+                return Dictionary(grouping: snapshot.screens, by: \.tty).compactMapValues {
+                    $0.count == 1 && !failed.contains($0[0].tty) ? $0[0] : nil
+                }
+            }
+            let first = await frames()
+            try Task.checkCancellation()
+            let matches = await Task.detached(priority: .utility) {
+                let connections = CodexThreadSettingsConnection(timeout: 3)
+                var loaded: [String: [String]] = [:]
+                var matches: [String: (id: String, name: String)] = [:]
+                for live in candidates {
+                    let session = live.session, cwd = session.cwd
+                    guard let frame = first[session.tty], let home = live.providerHome,
+                          let title = CodexGroupNamedConversation.title(in: frame, cwd: cwd),
+                          let name = CodexProfileConversationBinding.terminalName(title, cwd: cwd),
+                          let record = recordsByPID[session.pid], (try? verify(session)) == true,
+                          CodexServerLocation.connectedHome(pid: session.pid, hints: [home]) == home,
+                          let server = connections.server(home: home), let peer = try? server.peerProcessID(),
+                          CodexServerLocation.connectedHome(pid: session.pid, hints: [home], peerPID: peer) == home else { continue }
+                    let resumed = arguments(record).flatMap(SessionRestartCommand.codexResumeID(arguments:))
+                    guard let id = CodexGroupNamedConversation.lookup(title: title, cwd: cwd, home: home, resumed: resumed, loadedIDs: {
+                        if let ids = loaded[home] { return ids }
+                        let ids = try CodexSubagentApprovals.loadedThreadIDs(server)
+                        loaded[home] = ids
+                        return ids
+                    }), CodexGroupNamedConversation.compatible(frame, id: id),
+                    let row = connections.read(home: home, id: id), row["id"] as? String == id,
+                    CodexQueueTransport.isLoadedRoot(row, cwd: cwd) else { continue }
+                    matches[live.id] = (id, name)
+                }
+                return matches
+            }.value
+            guard !matches.isEmpty else { continue }
+            let last = await frames()
+            try Task.checkCancellation()
+            guard epoch == observationEpoch, !remoteInputStopped else { throw CancellationError() }
+            let issued = (groupClearOperations ?? []).flatMap(\.targets).filter { $0.phase == "issued" }
+            for i in result.indices {
+                let session = result[i].session
+                guard let match = matches[session.id], let uuid = UUID(uuidString: match.id),
+                      let current = sessions[session.id], remoteCanRead(current), current.tty == session.tty,
+                      current.pid == session.pid, current.started == session.started, current.agent == .codex,
+                      current.codexApprovalBinding.map({ UUID(uuidString: $0.threadID) == uuid }) ?? true,
+                      current.cwd == session.cwd, current.terminal == host.kind, current.screenHandle == session.screenHandle,
+                      (groupConversationStarts[session.id]?.since ?? .distantPast) <= started,
+                      invalidatedGroupConversationIDs[session.id]?.contains(uuid) != true,
+                      !issued.contains(where: {
+                          $0.identifies(current) && $0.providerHome == result[i].providerHome && UUID(uuidString: $0.beforeID) == uuid
+                      }),
+                      let frame = last[session.tty], CodexGroupNamedConversation.compatible(frame, id: match.id),
+                      let title = CodexGroupNamedConversation.title(in: frame, cwd: session.cwd),
+                      CodexProfileConversationBinding.terminalName(title, cwd: session.cwd) == match.name else { continue }
+                result[i].conversationID = match.id
+            }
+        }
+        return result
+    }
+
+    private func observedModelSessions() async throws -> [SessionGroupLiveSession] {
         let current = sessions.values.filter { $0.agent != .shell && $0.phase != .ended && $0.pid > 0 && !isBackgroundGroupSession($0) }
         func matches(_ observed: [SessionGroupLiveSession]) -> Bool {
             guard observed.count == current.count else { return false }
@@ -564,12 +653,7 @@ extension ApprovalEngine {
             guard let current = sessions[session.id], current.phase != .ended, current.tty == session.tty,
                   let frame = groupStatusScreen(current),
                   let displayed = SessionGroupModelSettings.terminalDisplay(frame.raw, agent: current.agent, at: frame.observedAt) else { continue }
-            if var value = values[session.id] {
-                if value.model == nil { value.model = displayed.model }
-                if value.reasoningEffort == nil { value.reasoningEffort = displayed.reasoningEffort }
-                if value.serviceTier == nil { value.serviceTier = displayed.serviceTier }
-                values[session.id] = value
-            } else { values[session.id] = displayed }
+            values[session.id] = values[session.id]?.mergingDisplay(displayed) ?? displayed
         }
         return values
     }

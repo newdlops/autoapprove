@@ -454,6 +454,18 @@ extension ApprovalTests {
             ["id": thread, "cwd": "/project", "model": "gpt-6.1-sol", "reasoningEffort": "ultra"]
         })
         try expectEqual(liveReader.read(live)?.reasoningEffort, "ultra")
+        let changed = SessionGroupModelSettingsReader(threadReader: { _, thread in
+            ["id": thread, "cwd": "/project", "model": "other-model", "updatedAt": 1.0]
+        }).read(live)
+        try expectEqual(changed?.model, "other-model")
+        try expectNil(changed?.reasoningEffort)
+        try expectNil(changed?.serviceTier)
+        var footer = SessionGroupModelSettings(model: "gpt-6.1-sol", reasoningEffort: "low",
+                                               source: "codex_terminal_footer", recordedAt: .distantFuture)
+        footer.serviceTier = "priority"
+        try expectEqual(changed?.mergingDisplay(footer), changed)
+        try expectEqual(liveReader.read(live)?.mergingDisplay(footer).reasoningEffort, "ultra")
+        try expectEqual(groupReader.read(live)?.mergingDisplay(footer).reasoningEffort, "low")
         let inherited = SessionGroupModelSettingsReader(threadReader: { _, thread in
             ["id": thread, "cwd": "/project", "model": "gpt-6.1-sol", "reasoningEffort": NSNull()]
         })

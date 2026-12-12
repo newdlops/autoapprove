@@ -90,4 +90,10 @@ package enum CodexGroupNamedConversation {
               let title = frame.title, CodexProfileConversationBinding.terminalName(title, cwd: cwd) != nil else { return nil }
         return title
     }
+
+    static func compatible(_ frame: TerminalScreen, id: String) -> Bool {
+        if let visible = CodexStatusIdentity.visibleModalSessionID(frame.contents) { return visible == UUID(uuidString: id) }
+        let cards = CodexStatusIdentity.cards(frame.contents)
+        return cards.isEmpty || Set(cards.keys) == [id.lowercased()]
+    }
 }

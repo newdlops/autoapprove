@@ -13,6 +13,21 @@ public struct SessionGroupModelSettings: Equatable, Sendable {
         self.model = Self.token(model); self.reasoningEffort = Self.token(reasoningEffort)
         self.source = source; self.recordedAt = recordedAt
     }
+
+    /// A repaint time is not a settings change. A stale footer can still be
+    /// visible after thread/settings/update has returned the new model.
+    public func mergingDisplay(_ screen: Self) -> Self {
+        let footer = screen.source == "codex_terminal_footer"
+        let preferFooter = footer && source != "codex_thread_read" &&
+            (screen.recordedAt ?? .distantPast) >= (recordedAt ?? .distantPast)
+        if footer, let model, model != screen.model { return preferFooter ? screen : self }
+        var result = self
+        if preferFooter || model == nil { result.model = screen.model }
+        if preferFooter || reasoningEffort == nil { result.reasoningEffort = screen.reasoningEffort }
+        if (preferFooter || serviceTier == nil), let tier = screen.serviceTier { result.serviceTier = tier }
+        return result
+    }
+
     /// Reads only the CLI's banner or composer footer. The result is for display, never for routing a command.
     static func terminalDisplay(_ raw: String, agent: AgentKind, at date: Date) -> Self? {
         let lines = PromptDetector.normalizedLines(String(raw.suffix(8192))).map {
@@ -151,7 +166,9 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
                     var value = SessionGroupModelSettings(model: row["model"] as? String, reasoningEffort: row["reasoningEffort"] as? String,
                         source: "codex_thread_read", recordedAt: (row["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)))
                     if (includeTier && row["serviceTier"] == nil) || row["model"] == nil || row["reasoningEffort"] == nil {
-                        let saved = codex(home: home, id: id)
+                        let saved = codex(home: home, id: id).flatMap { prior in
+                            value.model == nil || prior.model == nil || value.model == prior.model ? prior : nil
+                        }
                         if row["model"] == nil { value.model = saved?.model }
                         if row["reasoningEffort"] == nil { value.reasoningEffort = saved?.reasoningEffort }
                         value.serviceTier = row["serviceTier"] as? String ?? saved?.serviceTier

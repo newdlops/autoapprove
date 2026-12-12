@@ -166,14 +166,9 @@ extension ApprovalEngine {
                 try CodexSubagentApprovals.loadedThreadIDs(CodexQueueConnection(home: home))
             }
         }).value else { return nil }
-        func compatible(_ frame: TerminalScreen) -> Bool {
-            if let visible = CodexStatusIdentity.visibleModalSessionID(frame.contents) { return visible == UUID(uuidString: id) }
-            let cards = CodexStatusIdentity.cards(frame.contents)
-            return cards.isEmpty || Set(cards.keys) == [id.lowercased()]
-        }
         server.threadID = id
-        guard compatible(first), (try? await codexQueue.validate(server, original.cwd)) != nil,
-              let last = await readFrame(), compatible(last),
+        guard CodexGroupNamedConversation.compatible(first, id: id), (try? await codexQueue.validate(server, original.cwd)) != nil,
+              let last = await readFrame(), CodexGroupNamedConversation.compatible(last, id: id),
               let lastTitle = CodexGroupNamedConversation.title(in: last, cwd: original.cwd),
               CodexProfileConversationBinding.terminalName(lastTitle, cwd: original.cwd) == name else { return nil }
         return (id, home, name)

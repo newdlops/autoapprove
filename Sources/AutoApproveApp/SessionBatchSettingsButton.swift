@@ -91,6 +91,10 @@ struct SessionRestartModelPicker: View {
         let others = values.dropFirst().map(Set.init)
         return first.filter { value in others.allSatisfy { $0.contains(value) } }
     }
+    private func currentCodexValue(_ read: (CodexSessionModelOptions) -> String?) -> String? {
+        guard !loading else { return nil }
+        return WindowViewUpdates.currentSetting(options.values.map(read), expectedCount: count(.codex))
+    }
     private var modelIDs: [String] { common(options.values.map { $0.models.map(\.id) }).sorted() }
     private var selectedModels: [CodexSessionModelOptions.Model?] {
         options.values.map { session in session.models.first { $0.id == (model.isEmpty ? session.currentModel : model) } }
@@ -115,8 +119,8 @@ struct SessionRestartModelPicker: View {
             Form {
                 if count(.codex) > 0 {
                     Section("Codex · \(options.count)개 연결") {
-                        picker("모델", value: $model, choices: modelIDs, current: options.count == 1 ? options.values.first?.currentModel : nil)
-                        picker("추론 수준", value: $effort, choices: effortIDs, current: options.count == 1 ? options.values.first?.currentEffort : nil)
+                        picker("모델", value: $model, choices: modelIDs, current: currentCodexValue(\.currentModel))
+                        picker("추론 수준", value: $effort, choices: effortIDs, current: currentCodexValue(\.currentEffort))
                         if sessions.count > 1 { speedControl(.codex) }
                     }.disabled(options.isEmpty)
                 }
@@ -205,7 +209,7 @@ struct SessionRestartModelPicker: View {
     @ViewBuilder private func speedControl(_ agent: AgentKind) -> some View {
         switch agent {
         case .codex:
-            let current = options.count == 1 ? options.values.first?.currentSpeed?.title ?? currentSpeedTitle : currentSpeedTitle
+            let current = currentCodexValue { $0.currentSpeed?.title } ?? (sessions.count == 1 ? currentSpeedTitle : nil)
             picker("처리 속도", value: $speed, choices: speedIDs, current: current, speedTitles: true)
         case .claude:
             picker("처리 속도", value: $claudeSpeed, choices: ["default", "priority"], current: currentSpeedTitle, speedTitles: true)

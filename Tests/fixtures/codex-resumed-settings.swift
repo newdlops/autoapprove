@@ -69,8 +69,17 @@ import Foundation
         engine.processArgumentsReader = { _ in ["codex", "resume", id] }
         engine.updateDiscovery([session], records: records)
         await engine.connectScreenHost(.terminal)
+        let raw = try await engine.readSessionGroupSessions(reconcile: false)
+        let window = WindowViewUpdates()
+        let member = SessionGroupLiveSession(session: session, conversationID: id, providerHome: home).member
+        await window.refreshModels(engine)
+        guard raw.count == 1, raw.first?.conversationID == nil, engine.groupStatusIdentities.isEmpty,
+              window.displayValue(session.id)?.source == "codex_thread_read" else {
+            throw AppError.message("Expected read-only display lookup on a tab without a footer")
+        }
         let options = try await engine.codexModelOptions(session.id)
         guard options.threadID == id, let original = options.currentModel,
+              window.displayValue(session.id)?.model == original, window.modelLabel(member).contains(original),
               let other = options.models.first(where: { $0.id != original && !$0.efforts.isEmpty }), let effort = other.efforts.first else {
             throw AppError.message("No alternative model on the selected thread")
         }
@@ -79,6 +88,30 @@ import Foundation
         guard updated.currentModel == other.id, updated.currentEffort == effort, updated.threadID == id else {
             throw AppError.message("Model or reasoning effort did not change")
         }
+        await window.refreshModels(engine, sessions: raw)
+        engine.recordScreenModel("› draft\n\(original) low fast · /project", session: session, host: .terminal, at: Date())
+        guard let footer = engine.recentScreenModel(session.id), footer.model == original,
+              window.displayValue(session.id)?.model == other.id, window.displayValue(session.id)?.reasoningEffort == effort,
+              window.compactModelLabel(session).hasPrefix(other.id + " · "), window.modelLabel(session).hasPrefix(other.id + " · "),
+              window.modelLabel(member).hasPrefix(other.id + " · "), engine.groupStatusIdentities.isEmpty else {
+            throw AppError.message("Stale footer displaced current list, detail or group settings")
+        }
+        let live = SessionGroupModelSettings(model: other.id, reasoningEffort: nil, source: "codex_thread_read")
+        let matching = SessionGroupModelSettings(model: other.id, reasoningEffort: effort, source: "codex_terminal_footer")
+        guard live.mergingDisplay(footer) == live, live.mergingDisplay(matching).reasoningEffort == effort,
+              WindowViewUpdates.currentSetting([original], expectedCount: 1) == original,
+              WindowViewUpdates.currentSetting([original, original], expectedCount: 2) == original,
+              WindowViewUpdates.currentSetting([original, other.id], expectedCount: 2) == "여러 값",
+              WindowViewUpdates.currentSetting([original, nil], expectedCount: 2) == nil,
+              WindowViewUpdates.currentSetting([original], expectedCount: 2) == nil,
+              WindowViewUpdates.currentSetting([], expectedCount: 0) == nil else {
+            throw AppError.message("Incorrect missing field or batch selection fallback")
+        }
+        engine.invalidatedGroupConversationIDs[session.id] = [UUID(uuidString: id)!]
+        guard try await engine.modelDisplaySessions(raw).first?.conversationID == nil else {
+            throw AppError.message("Invalidated conversation revived for display")
+        }
+        engine.invalidatedGroupConversationIDs[session.id] = nil
         func model(_ id: String) throws -> String {
             let result = try connection.request("thread/read", ["threadId": id, "includeTurns": false])
             guard let row = result["thread"] as? JSONObject, row["id"] as? String == id, let model = row["model"] as? String else {
@@ -88,6 +121,9 @@ import Foundation
         }
         let second = try makeThread("second")
         let secondBefore = try model(second)
+        guard try await engine.modelDisplaySessions(raw).first?.conversationID == nil else {
+            throw AppError.message("Guessed a conversation for an ambiguous tab")
+        }
         var rejected = false
         do {
             _ = try await engine.applyCodexModelSettings(session.id, expected: updated, model: original, effort: nil, speed: nil)
@@ -96,5 +132,6 @@ import Foundation
             throw AppError.message("Ambiguous abbreviated title accepted")
         }
         print("PASS unlinked client discovery, stale PID/TTY/home rejection, resumed model and effort update, ambiguous tab refusal")
+        print("PASS model display without footer, stale repaint, list/detail/group, batch values and invalidated ID")
     }
 }
