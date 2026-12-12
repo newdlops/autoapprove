@@ -8,19 +8,25 @@ public enum CodexServerLocation {
     /// argv[0] may be just "codex" for a normal PATH launch. Resolve the
     /// executable from the kernel, never from cwd or an unrelated PATH entry.
     static func executable(_ record:ProcessRecord) -> String? {
-        func sameOriginal() -> Bool {
-            (try? ProcessDiscovery.read(pid:record.pid))?.contains {
-                $0.key==record.key && $0.tty==record.tty && $0.executable==record.executable && $0.agent == .codex
-            } == true
-        }
-        guard sameOriginal(), let path = observedExecutable(record), sameOriginal() else { return nil }
-        return path
+        resolveExecutable(record, snapshotOnly: false)
     }
 
     /// Read-only diagnostics already have a process snapshot. Recheck its binding
     /// against the kernel without rereading argv or discovering its parent chain.
     package static func observedExecutable(_ record: ProcessRecord) -> String? {
+        resolveExecutable(record, snapshotOnly: true)
+    }
+
+    /// An updater can unlink a running TUI's binary. Only connected account
+    /// discovery supplies a replacement command. Never reuse it for a relaunch.
+    static func resolveExecutable(_ record: ProcessRecord, snapshotOnly: Bool,
+                                  whenUnlinked: () -> String? = { nil }) -> String? {
         guard record.pid > 0, record.agent == .codex else { return nil }
+        func sameOriginal() -> Bool {
+            snapshotOnly || (try? ProcessDiscovery.read(pid:record.pid))?.contains {
+                $0.key==record.key && $0.tty==record.tty && $0.executable==record.executable && $0.agent == .codex
+            } == true
+        }
         func info() -> proc_bsdinfo? {
             var value = proc_bsdinfo()
             let size = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -31,18 +37,30 @@ public enum CodexServerLocation {
                   NativeTerminalDevice.name(Int32(bitPattern: value.e_tdev)) == record.tty else { return nil }
             return value
         }
-        guard let before = info() else { return nil }
+        func isCodex(_ info: proc_bsdinfo) -> Bool {
+            withUnsafeBytes(of: info.pbi_comm) { $0.prefix(while: { $0 != 0 }).elementsEqual("codex".utf8) }
+        }
+        guard sameOriginal(), let before = info() else { return nil }
         var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(record.pid, &buffer, UInt32(buffer.count)) > 0,
-              let end = buffer.firstIndex(of: 0), end > 0 else { return nil }
-        let path = String(decoding: buffer[..<end], as: UTF8.self)
-        var binary = stat(), identity = record
-        identity.executable = path
-        guard path.hasPrefix("/"), identity.agent == .codex, stat(path, &binary) == 0,
-              binary.st_mode & S_IFMT == S_IFREG, [getuid(), 0].contains(binary.st_uid),
-              FileManager.default.isExecutableFile(atPath: path), let after = info(),
+        var path: String?
+        errno = 0
+        if proc_pidpath(record.pid, &buffer, UInt32(buffer.count)) > 0 {
+            guard let end = buffer.firstIndex(of: 0), end > 0 else { return nil }
+            var identity = record
+            identity.executable = String(decoding: buffer[..<end], as: UTF8.self)
+            guard identity.executable.hasPrefix("/"), identity.agent == .codex else { return nil }
+            var binary = stat()
+            if stat(identity.executable, &binary) == 0 {
+                guard binary.st_mode & S_IFMT == S_IFREG, [getuid(), 0].contains(binary.st_uid),
+                      FileManager.default.isExecutableFile(atPath: identity.executable) else { return nil }
+                path = identity.executable
+            } else if errno != ENOENT { return nil }
+        } else if errno != ENOENT { return nil }
+        let unlinked = path == nil
+        if unlinked, isCodex(before) { path = whenUnlinked() }
+        guard let path, let after = info(), !unlinked || isCodex(after),
               before.pbi_start_tvsec == after.pbi_start_tvsec,
-              before.pbi_start_tvusec == after.pbi_start_tvusec else { return nil }
+              before.pbi_start_tvusec == after.pbi_start_tvusec, sameOriginal() else { return nil }
         return path
     }
     public static func connectedHome(pid: Int32, hints: [String], peerPID: Int32? = nil) -> String? {

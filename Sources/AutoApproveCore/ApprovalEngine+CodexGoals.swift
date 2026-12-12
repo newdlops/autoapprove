@@ -134,14 +134,18 @@ extension ApprovalEngine {
         guard server.queueAvailable else { throw AppError.message("이 대화의 설정을 변경하려면 세션 상세에서 Codex 서버에 연결해주세요.") }
         if let known = observed.conversationID ?? session.codexApprovalBinding?.threadID {
             server.threadID = known
-        } else if let named = await groupNamedConversation(session), named.home == server.home {
+        } else if let named = await groupNamedConversation(session, checkResumeTitle: true), named.home == server.home {
             server.threadID = named.id
         } else {
             try validateSession()
             server.threadID = try await statusConversationID(session, backgroundOnly: true, markRepeatedCard: true)
         }
         let target = server
-        guard UUID(uuidString: target.threadID) != nil else { throw AppError.message("설정을 변경할 현재 대화 ID를 확인하지 못했습니다.") }
+        guard let uuid = UUID(uuidString: target.threadID),
+              invalidatedGroupConversationIDs[id]?.contains(uuid) != true,
+              observed.providerHome == nil || observed.providerHome == target.home else {
+            throw AppError.message("설정을 변경할 현재 대화 ID를 확인하지 못했습니다.")
+        }
         try validateSession()
         let result = try await Task.detached(priority: .userInitiated) {
             let connection = try CodexQueueConnection(home: target.home, requestScopedDeadline: true)

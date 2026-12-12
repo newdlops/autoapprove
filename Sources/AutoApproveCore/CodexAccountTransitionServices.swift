@@ -7,39 +7,58 @@ extension CodexAccountTransitionTarget {
     /// Mutating account transitions still validate their executable afresh.
     static func diagnosticTargets(records: [ProcessRecord], environments: [Int32: [String: String]]) async throws -> [Self] {
         try await Task.detached(priority: .utility) {
-            var grouped: [String: Self] = [:]
-            let byPID = ProcessDiscovery.index(records)
-            for row in records where row.agent == .codex && row.tty != "??" && !row.tty.isEmpty {
-                try Task.checkCancellation()
-                guard !ProcessDiscovery.ancestors(of: row.parent, byPID: byPID).contains(where: { $0.agent != nil && $0.tty == row.tty }),
-                      let executable = CodexServerLocation.observedExecutable(row) else { continue }
-                let hints = [environments[row.pid]?["CODEX_HOME"], NSHomeDirectory() + "/.codex"].compactMap { $0 }
-                guard let home = CodexServerLocation.connectedHome(pid: row.pid, hints: hints) else { continue }
-                let witness = CodexAccountTransitionWitness(pid: row.pid, started: row.started, tty: "/dev/" + row.tty, threadID: nil)
-                grouped[home, default: Self(home: home, executable: executable)].witnesses.append(witness)
-            }
-            return grouped.values.sorted { $0.home < $1.home }
+            try connectedTargets(records, environments: environments)
         }.value
     }
 
     public static func discover(_ records: [ProcessRecord]) async throws -> [Self] {
         try await Task.detached(priority: .utility) {
-            let sessions = ProcessDiscovery.sessions(records).filter { $0.agent == .codex && $0.tty.hasPrefix("/dev/") }
-            var grouped: [String: Self] = [:]
-            for session in sessions {
-                try Task.checkCancellation()
-                guard let record = records.first(where: { $0.key == session.id }),
-                      let executable=CodexServerLocation.executable(record) else { continue }
-                let hints = [ProcessEnvironment.read(record)?["CODEX_HOME"], NSHomeDirectory() + "/.codex"].compactMap { $0 }
-                guard let home = CodexServerLocation.connectedHome(pid: record.pid, hints: hints) else { continue }
-                let witness = CodexAccountTransitionWitness(pid: record.pid, started: record.started, tty: session.tty, threadID: nil)
-                if grouped[home] == nil { grouped[home] = Self(home: home, executable: executable) }
-                grouped[home]?.witnesses.append(witness)
-            }
-            return grouped.values.map { target in
-                var copy = target; copy.witnesses.sort { $0.pid < $1.pid }; return copy
-            }.sorted { $0.home < $1.home }
+            try connectedTargets(records, environments: nil)
         }.value
+    }
+
+    /// Resolve at most one replacement per home per snapshot. A path from
+    /// another tab, PATH or argv cannot establish a missing client's identity.
+    private struct ManagedCommand {
+        let executable: String
+        let peer: Int32
+        init?(home: String) {
+            guard let selected = try? CodexManagedPackageSelection.selectedExecutable(home: home) else { return nil }
+            executable = URL(fileURLWithPath: selected).resolvingSymlinksInPath().path
+            guard (try? CodexOfficialExecutable.verifyForInspection(executable)) != nil,
+                  let connection = try? CodexQueueConnection(home: home, timeout: 1.6),
+                  let identity = try? CodexOfficialExecutable.verifyServer(connection),
+                  let pid = Int32(exactly: identity.pid), let reported = connection.initializedHome,
+                  (try? CodexAccountTransitionTarget.canonicalHome(reported)) == home else { return nil }
+            peer = pid
+        }
+    }
+
+    private static func connectedTargets(_ records: [ProcessRecord], environments: [Int32: [String: String]]?) throws -> [Self] {
+        var grouped: [String: Self] = [:]
+        var attempted = Set<String>()
+        var replacements: [String: ManagedCommand] = [:]
+        let byPID = ProcessDiscovery.index(records)
+        for row in records where row.agent == .codex && row.tty != "??" && !row.tty.isEmpty {
+            try Task.checkCancellation()
+            guard !ProcessDiscovery.ancestors(of: row.parent, byPID: byPID).contains(where: { $0.agent != nil && $0.tty == row.tty }) else { continue }
+            let environment = environments == nil ? ProcessEnvironment.read(row, names: ["CODEX_HOME"]) : environments?[row.pid]
+            let hints = [environment?["CODEX_HOME"], NSHomeDirectory() + "/.codex"].compactMap { $0 }
+            guard let home = CodexServerLocation.connectedHome(pid: row.pid, hints: hints) else { continue }
+            let command = CodexServerLocation.resolveExecutable(row, snapshotOnly: environments != nil) {
+                if attempted.insert(home).inserted { replacements[home] = ManagedCommand(home: home) }
+                guard let replacement = replacements[home],
+                      CodexServerLocation.connectedHome(pid: row.pid, hints: hints, peerPID: replacement.peer) == home else { return nil }
+                return replacement.executable
+            }
+            guard let command else { continue }
+            let witness = CodexAccountTransitionWitness(pid: row.pid, started: row.started, tty: "/dev/" + row.tty, threadID: nil)
+            grouped[home, default: Self(home: home, executable: command)].witnesses.append(witness)
+        }
+        try Task.checkCancellation()
+        return grouped.values.map { target in
+            var copy = target; copy.witnesses.sort { $0.pid < $1.pid }; return copy
+        }.sorted { $0.home < $1.home }
     }
 }
 
