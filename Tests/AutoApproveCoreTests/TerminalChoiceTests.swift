@@ -34,6 +34,48 @@ private final class ChoiceProbe: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testTerminalChoiceFocusCollisionStopsAtFive() async throws {
+        let identity = TTYInputIdentity(pid: 43, processGroup: 43, uid: getuid(), effectiveUID: geteuid(),
+            device: 43, startSeconds: 1700000000, startMicroseconds: 1)
+        let record = ProcessDiscovery.parse("43 1 ttys098 43 43 " + identity.processStart + " codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+            tty: "/dev/ttys098", cwd: "/tmp", terminal: .terminal)
+        session.channel = .terminalScreen
+        let probe = ChoiceProbe()
+        let raw = "Question 1/1 (1 unanswered)\nShow the test result?\n  1. Yes\n     Display the result.\n› 2. No\n     Skip this time.\n  3. None of the above\n     Optionally, add details in notes (tab)\n\ntab to add notes | enter to submit answer | esc to interrupt"
+        probe.screen = raw
+        var adapter = ScreenHostAdapter(screens: { _ in .init(screens: [.init(tty: "/dev/ttys098", contents: probe.screen)]) },
+            approve: { _,_,_ in throw AppError.message("Unexpected permission") }, reveal: { _ in nil },
+            input: { _,_,_,_ in throw AppError.message("Unexpected foreground input") })
+        adapter.backgroundInput = { _, expected, _, input in
+            _ = try probe.write(input)
+            if expected == raw { throw RemoteHTTPError(409, "Typing", diagnostics: ["delivery": "not_started", "reason": "terminal_focus"]) }
+            return .sent
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [record] },
+            screenAdapters: [.terminal: adapter], terminalInputAvailable: { false },
+            terminalInputIdentity: { _ in identity }, nativeKeyboardActivity: .inactive)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: root) }
+        engine.automaticConfirmationDelay = 0
+        engine.updateDiscovery([session], records: [record])
+        try engine.setAutomatic(session.id, enabled: true)
+        let start = Date()
+        await engine.connectScreenHost(.terminal)
+        let deadline = start.addingTimeInterval(25)
+        while probe.sent.count < 5 && Date() < deadline { try await Task.sleep(for: .milliseconds(100)) }
+        try expectEqual(probe.sent.count, 5)
+        try expect(Date().timeIntervalSince(start) >= 14.9, "A zero confirmation delay must not create a tight retry loop")
+        for _ in 0..<4 { await engine.refreshScreenHost(.terminal) }
+        try await Task.sleep(for: .milliseconds(200))
+        try expectEqual(probe.sent.count, 5, "Duplicate frames cannot renew the retry budget")
+        probe.screen = raw.replacingOccurrences(of: "Show the test result?", with: "Display the next report?")
+        await engine.refreshScreenHost(.terminal)
+        let next = Date().addingTimeInterval(3)
+        while probe.sent.count == 5 && Date() < next { try await Task.sleep(for: .milliseconds(50)) }
+        try expectEqual(probe.sent.count, 6, "A new question can be answered independently")
+    }
+
     @MainActor func testBackgroundScreenOnlyConfirmation() async throws {
         let identity = TTYInputIdentity(pid: 42, processGroup: 42, uid: getuid(), effectiveUID: geteuid(),
             device: 42, startSeconds: 1700000000, startMicroseconds: 1)

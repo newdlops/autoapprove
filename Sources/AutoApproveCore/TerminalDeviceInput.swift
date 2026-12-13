@@ -90,6 +90,7 @@ public enum TerminalDeviceInput {
           if (!tab.processes().some(name => String(name).toLowerCase().includes(target.agent))) return 'agentMissing';
           \(focusGuard)
           if (String(tab.tty()) !== target.tty || normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
+          \(uniqueTab || checkTargetTyping ? "if (inputHeld(target.tty)) return 'focusHeld';" : "")
           app.doScript(target.text, {in: tab});
           return 'sent';
         })();

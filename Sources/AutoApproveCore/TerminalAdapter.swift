@@ -484,10 +484,11 @@ enum AutomationScript {
           }
           const isFront = w.frontmost();
           const isMin = w.miniaturized();
-          const tabs = w.tabs();
-          if (typeof isFront !== 'boolean' || typeof isMin !== 'boolean' || !Array.isArray(tabs)) return true;
+          if (typeof isFront !== 'boolean' || typeof isMin !== 'boolean') return true;
           if (!isMin) allMinimized = false;
           if (!isFront || isMin) continue;
+          const tabs = w.tabs();
+          if (!Array.isArray(tabs)) return true;
           if (tabs.length > 0) visibleFront.push(w);
           else nonDocumentFront++;
         }
@@ -733,6 +734,7 @@ public enum TerminalAdapter {
           if (!jobs.includes('claude') && !jobs.includes(target.processName)) return 'agentMissing';
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
           if (normalize(tab.contents()) !== normalize(target.expected)) return 'screenChanged';
+          if (inputHeld(target.tty)) return 'inputHeld';
           app.doScript(target.text, {in: tab});
           return 'sent';
         })();
@@ -1110,6 +1112,8 @@ public enum TerminalAdapter {
           if (inputHeld(target.tty)) return 'inputHeld';
           if (tab.tty() !== target.tty || activeDialog(tab.contents()) !== normalize(target.dialog)) return 'screenChanged';
           if (!agyForegroundMatches()) return 'agentMissing';
+          // The user may have started typing while Terminal read the dialog.
+          if (inputHeld(target.tty)) return 'inputHeld';
           \(AutomationScript.consumeApprovalPermit)
           app.doScript('', {in:tab});
           return 'sent';

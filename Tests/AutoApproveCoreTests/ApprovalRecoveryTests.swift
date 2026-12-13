@@ -25,11 +25,17 @@ private final class ApprovalRecoveryProbe: @unchecked Sendable {
     var rejectFirst = false
     var deferFirst = false
     var throwFirst = false
+    var alternateRefusals = false
     var requiredFrame:String?
     var readsAtAcceptance:(@Sendable()->Int)?
     private var acceptedReads:[Int]=[]
     func approve(_ target: ScreenTarget, _ raw: String) throws -> TerminalDelivery {
-        lock.lock(); calls.append((target, raw)); let first = calls.count == 1; lock.unlock()
+        lock.lock(); calls.append((target, raw)); let attempt = calls.count; lock.unlock()
+        let first = attempt == 1
+        if alternateRefusals && attempt <= 5 {
+            if attempt.isMultiple(of: 2) { throw AutomationIPC.InputNotStarted(.busy) }
+            return .inputHeld
+        }
         if first && target.tty == blockedTTY { _ = gate.wait(timeout: .now() + 5) }
         if first && deferFirst { throw AutomationIPC.InputNotStarted(.busy) }
         if first && throwFirst { throw AppError.message("Fixture lost delivery receipt") }
@@ -3821,7 +3827,11 @@ extension ApprovalTests {
                 context.setObject(screen, forKeyedSubscript: "raw" as NSString)
                 context.setObject(index == 0 ? "\u{1b}[A" : "", forKeyedSubscript: "expected" as NSString)
                 context.evaluateScript("""
-                    const tab = {tty:()=>'/dev/fixture', contents:()=>raw, processes:()=>['codex']};
+                    let focusOnRead = 0;
+                    const tab = {tty:()=>'/dev/fixture', contents:()=>{
+                      if (focusOnRead > 0 && --focusOnRead === 0) selectedTTY = '/dev/fixture';
+                      return raw;
+                    }, processes:()=>['codex']};
                     let matches = [tab], writes = 0, active = false, selectedTTY = '/dev/other';
                     const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
                     const windows = () => {
@@ -3840,6 +3850,9 @@ extension ApprovalTests {
                 try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "sent")
                 context.evaluateScript("selectedTTY = '/dev/fixture'")
                 try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "focusHeld")
+                context.evaluateScript("selectedTTY = '/dev/other'; focusOnRead = 2")
+                try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "focusHeld", "The target became active on the last screen read")
+                try expectEqual(context.evaluateScript("focusOnRead")?.toInt32(), 0)
                 context.evaluateScript("active = false")
                 context.evaluateScript("matches = [tab, tab]")
                 try expectEqual(context.evaluateTerminalFixture(script)?.toString(), "missingTarget")
@@ -4709,6 +4722,11 @@ extension ApprovalTests {
         try await waitForRecovery({ probe.inputs.count == 1 }, "Typing in the selected tab should hold only its approval")
         try expectEqual(probe.inputs.map { $0.0.tty }, [sessions[1].tty])
         try expectEqual(engine.snapshot.sessions.first(where: { $0.id == sessions[0].id })?.phase, .approval)
+        let sibling = sessions[1]
+        engine.receiveScreen(sessionID: sibling.id, raw: "Working\nesc to interrupt", generation: "same-tabs")
+        engine.receiveScreen(sessionID: sibling.id, raw: recoveryPrompt("pwd", agent: sibling.agent), generation: "same-tabs")
+        try await waitForRecovery({ probe.inputs.count == 2 }, "Typing in another tab must not hide a genuine work boundary")
+        try expectEqual(probe.inputs.map { $0.0.tty }, [sibling.tty, sibling.tty])
     }
 
     func testUncertainApprovalDoesNotRetryAfterReflow() async throws {
@@ -4970,6 +4988,17 @@ extension ApprovalTests {
         keyboard.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
         pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-cap")
         try await waitForRecovery({ pauseEngine.screens[session.id]?.prompt.serverVerifiedFence == true }, "Fenced prompt should promote before capacity stop")
+        pauseEngine.screens[session.id]?.dispatchDeferrals = 2
+        pauseEngine.clearFencedCodexVerification(session.id)
+        try expectEqual(pauseEngine.screens[session.id]?.isCurrent, false)
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-cap")
+        try await waitForRecovery({ pauseEngine.screens[session.id]?.isCurrent == true }, "Revalidate the original server item")
+        try expectEqual(pauseEngine.screens[session.id]?.dispatchDeferrals, 2, "Verification expiry cannot replenish the same item's budget")
+        pauseEngine.clearFencedCodexVerification(session.id)
+        verifier.item = ["id": "item-next", "type": "commandExecution", "status": "inProgress", "command": payloadCmd]
+        pauseEngine.receiveScreen(sessionID: session.id, raw: payloadFence, generation: "fenced-cap")
+        try await waitForRecovery({ pauseEngine.screens[session.id]?.isCurrent == true }, "A different server item can reuse the same command")
+        try expectEqual(pauseEngine.screens[session.id]?.dispatchDeferrals, 0)
         let capacityStopScreen = "■ You've hit your usage limit. Try again in 5 minutes.\n› \n"
         pauseEngine.receiveScreen(sessionID: session.id, raw: capacityStopScreen, generation: "fenced-cap")
         try expectNil(pauseEngine.screens[session.id], "Capacity stop must clear promoted fenced screen")
@@ -5369,12 +5398,24 @@ extension ApprovalTests {
         js.setObject(dialog, forKeyedSubscript: "dialog" as NSString)
         // Case 1: windows[0] is minimized while windows[1] is frontmost on /dev/other -> allowed ("sent").
         js.evaluateScript("""
-        var writes = [], mode = 'minimized_other';
+        var writes = [], mode = 'minimized_other', idle = 0, backgroundTabReads = 0;
         const ObjC = {import: () => {}};
-        const $ = {CGEventSourceSecondsSinceLastEventType: () => 0, CGEventSourceFlagsState: () => 0};
-        const targetTab = {tty: () => '/dev/fixture', contents: () => dialog, processes: () => ['codex']};
+        const $ = {CGEventSourceSecondsSinceLastEventType: () => idle, CGEventSourceFlagsState: () => 0};
+        const targetTab = {tty: () => '/dev/fixture', contents: () => {
+          if (mode === 'typing_during_read') idle = 0;
+          return dialog;
+        }, processes: () => ['codex']};
         const otherTab = {tty: () => '/dev/other', contents: () => 'idle', processes: () => ['zsh']};
         function makeWindows() {
+          if (mode === 'typing_during_read') {
+            const front = {frontmost: () => true, miniaturized: () => false, tabs: () => [targetTab], selectedTab: () => targetTab};
+            const back = {frontmost: () => false, miniaturized: () => false, tabs: () => { backgroundTabReads++; return [otherTab]; }};
+            // Resolve the original tab through the bulk address query, independently of the typing guard.
+            return Object.assign(() => [front, back], {
+              0: front, id: () => [1, 2], tabs: {tty: () => [['/dev/fixture'], ['/dev/other']]},
+              byId: id => ({tabs: {whose: query => () => id === 1 && query.tty === '/dev/fixture' ? [targetTab] : []}})
+            });
+          }
           if (mode === 'minimized_other') {
             const minWin = {frontmost: () => false, miniaturized: () => true, tabs: () => [targetTab], selectedTab: () => targetTab};
             const visWin = {frontmost: () => true, miniaturized: () => false, tabs: () => [otherTab], selectedTab: () => otherTab};
@@ -5473,9 +5514,108 @@ extension ApprovalTests {
         js.evaluateScript("mode = 'ambiguous_front'")
         try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld")
         try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 3)
+        js.evaluateScript("mode = 'typing_during_read'; idle = 10")
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "inputHeld", "Typing started while reading the unchanged dialog")
+        try expectEqual(js.evaluateScript("idle")?.toInt32(), 0)
+        try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 3, "No Return may be sent after typing begins")
+        try expectEqual(js.evaluateScript("backgroundTabReads")?.toInt32(), 0, "The typing guard should only inspect tabs in front windows")
     }
 
 #if DEBUG
+    func testTerminalSelectionChangesDuringContinuousTyping() async throws {
+        final class Selection: @unchecked Sendable {
+            let lock = NSLock()
+            var reads = 0
+            func read() -> String {
+                lock.withLock {
+                    reads += 1
+                    return reads == 1 ? "/dev/ttys891" : "/dev/other"
+                }
+            }
+        }
+        let tab = Selection(), probe = ApprovalRecoveryProbe()
+        let keyboard = NativeKeyboardActivity(idleSeconds: { 0 }, frontmostBundle: { ScreenHost.terminal.bundleID },
+            inputTargetTTY: { _ in tab.read() })
+        let (engine, sessions, dir) = try recoveryEngine(probe, nativeKeyboardActivity: keyboard, host: .terminal)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: dir) }
+        let start = Date()
+        engine.receiveScreen(sessionID: sessions[0].id, raw: recoveryPrompt("echo switch"), generation: "switch")
+        while probe.inputs.isEmpty && Date().timeIntervalSince(start) < 12 { try await Task.sleep(for: .milliseconds(50)) }
+        try expectEqual(probe.inputs.count, 1, "A held tab eventually resumes when typing moves to another tab")
+        try expect(Date().timeIntervalSince(start) >= 7.9, "Do not probe Terminal every second during continuous typing")
+        try expectEqual(tab.lock.withLock { tab.reads }, 3, "One initial hold and the two normal preflight checks after a switch")
+    }
+
+    func testTerminalTypingParksUntilQuietAcrossRepaints() async throws {
+        final class SelectedTab: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            func read() -> String { lock.withLock { count += 1 }; return "/dev/ttys891" }
+        }
+        let tab = SelectedTab(), activity = NativeTypingActivity(), probe = ApprovalRecoveryProbe()
+        activity.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
+        var keyboard = activity.activity
+        keyboard.inputTargetTTY = { _ in tab.read() }
+        let (engine, sessions, dir) = try recoveryEngine(probe, nativeKeyboardActivity: keyboard, host: .terminal)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: dir) }
+        let id = sessions[0].id, prompt = recoveryPrompt("echo typing"), generation = "typing-repaint"
+        func show(_ text: String) { engine.receiveScreen(sessionID: id, raw: text, generation: generation) }
+        show(prompt)
+        try await waitForRecovery({ engine.screens[id]?.retryAfter != nil }, "The selected Terminal tab must yield")
+        for _ in 0..<12 {
+            show("Working\nesc to interrupt")
+            show(prompt)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(1050))
+        try expectEqual(tab.lock.withLock { tab.count }, 1, "Stale timers and repaints must not query the selected tab while typing")
+        try expectEqual(probe.inputs.count, 0)
+        try expectEqual(engine.screens[id]?.validationFailures, 0)
+        try expectEqual(engine.screens[id]?.dispatchDeferrals, 0)
+        activity.set(idle: 2, bundle: ScreenHost.terminal.bundleID)
+        try await waitForRecovery({ probe.inputs.count == 1 }, "A quiet unchanged dialog resumes automatically")
+        activity.set(idle: 0, bundle: ScreenHost.terminal.bundleID)
+        show("Working\nesc to interrupt")
+        show(prompt)
+        activity.set(idle: 2, bundle: ScreenHost.terminal.bundleID)
+        try await Task.sleep(for: .milliseconds(1100))
+        try expectEqual(probe.inputs.count, 1, "A transient working frame during typing cannot rearm a sent prompt")
+        show("Working\nesc to interrupt")
+        show(prompt)
+        try await waitForRecovery({ probe.inputs.count == 2 }, "Work observed when quiet releases the previous receipt")
+    }
+
+    func testTerminalRefusedDispatchesStopAtFive() async throws {
+        let probe = ApprovalRecoveryProbe()
+        probe.alternateRefusals = true
+        let (engine, sessions, dir) = try recoveryEngine(probe, nativeKeyboardActivity: .inactive, host: .terminal)
+        defer { engine.stop(); try? FileManager.default.removeItem(at: dir) }
+        let id = sessions[0].id, prompt = recoveryPrompt("echo collisions"), generation = "collision-test"
+        func show(_ text: String) { engine.receiveScreen(sessionID: id, raw: text, generation: generation) }
+        show(prompt)
+        for count in 1...5 {
+            try await waitForRecovery({ engine.screens[id]?.dispatchDeferrals == count }, "Each definite refusal consumes one attempt")
+            try expectEqual(probe.inputs.count, count)
+            show("Done\n› Draft 한글\nGPT-6.1-Sol max · ~/fixture · Ready · Context 35% left\n⚠ 1 warning · f2 to view")
+            try expectEqual(engine.screens[id]?.dispatchDeferrals, count)
+            try expectEqual(engine.screens[id]?.validationFailures, 0)
+            if count < 5 {
+                let delay = engine.screens[id]?.retryAfter?.timeIntervalSinceNow ?? 0
+                try expect(delay >= min(8, 1.5 * pow(2, Double(count - 1))) - 0.5, "Back off before retrying")
+                // Advance only the fixture's deadline after invalidating the old timer.
+                engine.screens[id]?.retryAfter = .distantPast
+            }
+            show(prompt)
+        }
+        for _ in 0..<10 { show(prompt) }
+        try await Task.sleep(for: .milliseconds(100))
+        try expectEqual(probe.inputs.count, 5)
+        try expect(engine.screens[id]?.reviewDetail != nil && engine.screens[id]?.scheduledID == nil)
+        try expectEqual(engine.sessions[id]?.pendingInTerminal, true)
+        show(recoveryPrompt("echo next"))
+        try await waitForRecovery({ probe.inputs.count == 6 }, "The next genuinely different command is independent")
+    }
+
     func testWakeReschedulesParkedScreenApproval() async throws {
         let probe = ApprovalRecoveryProbe()
         let directory = URL(fileURLWithPath: "/tmp/aa-wake-" + String(UUID().uuidString.prefix(8)))

@@ -530,6 +530,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var terminalChoiceTasks: [String: TerminalChoiceTask] = [:]
     var manuallyChangedTerminalChoices: [String: String] = [:]
     private var answeredTerminalChoices: [String: String] = [:]
+    private var terminalChoiceFailures: [String: (menu: String, count: Int)] = [:]
+    private var heldTerminalInputs: [String: (generation: String, recheck: ContinuousClock.Instant)] = [:]
+    private static let maxUnsentAttempts = 5
     private var questionAutomationStopped = false
     private struct AutomaticQuestionReply {
         var token: UUID
@@ -863,9 +866,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var isCurrent = true
         var scheduledID: UUID?
         var validationFailures = 0
+        var dispatchDeferrals = 0
+        var hasDeliveryHistory: Bool { attempted || validationFailures > 0 || dispatchDeferrals > 0 }
         var transientRetryCount = 0
         var retryAfter: Date?
         var dispatchID: UUID?
+        var workFocusCheck: UUID?
         var reviewDetail: String?
         var autoApproveItemID: String?
     }
@@ -1507,6 +1513,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for id in Array(automaticQuestionReplies.keys) { cancelAutomaticQuestionReply(id) }
         for pending in terminalChoiceTasks.values { pending.task.cancel() }; terminalChoiceTasks.removeAll()
         manuallyChangedTerminalChoices.removeAll()
+        terminalChoiceFailures.removeAll()
+        heldTerminalInputs.removeAll()
         answeredTerminalChoices.removeAll()
         monitoring.stop()
         server?.stop(); server = nil
@@ -8956,6 +8964,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         cancelTerminalChoice(id)
         if sessions[id] == nil || sessions[id]?.phase == .ended {
             manuallyChangedTerminalChoices.removeValue(forKey: id); answeredTerminalChoices.removeValue(forKey: id)
+            terminalChoiceFailures.removeValue(forKey: id)
+            heldTerminalInputs.removeValue(forKey: id)
         }
         remoteMonitorFrames.removeValue(forKey: id)
         // A failed background monitor clears approval observations, not the
@@ -8968,7 +8978,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         remoteTerminalChanges[id]?.notify()
         if sessions[id] == nil || sessions[id]?.phase == .ended { remoteOrcaBindings.removeValue(forKey: id); remoteTerminalChanges.removeValue(forKey:id) }
-        if preserveSummary, screens[id]?.attempted == true {
+        if preserveSummary, screens[id]?.hasDeliveryHistory == true {
             screens[id]?.isCurrent = false
             screens[id]?.scheduledID = nil
         } else {
@@ -9341,20 +9351,27 @@ private struct ScreenAnalysisStorageKey: Hashable {
             sessions[sessionID]?.channel = source
         } else if !session.channel.isScreen { return }
         screenObservedAt[sessionID] = now
+        let resolved = analysis.request == nil && (analysis.activity.phase == .working || analysis.activity.phase == .idle)
+        let inputActive = session.terminal == .terminal && resolved &&
+            (screens[sessionID]?.hasDeliveryHistory == true || terminalChoiceFailures[sessionID] != nil) &&
+            userInputHasPriority(sessionID)
         reconcileTerminalChoice(sessionID, choice: analysis.automaticChoice, generation: generation,
-            resolved: analysis.request == nil && (analysis.activity.phase == .working || analysis.activity.phase == .idle))
+            resolved: resolved && !inputActive)
         guard let prompt else {
             sessions[sessionID]?.systemCommandRisk = nil
             let request = analysis.request
             let observation = analysis.activity
-            let dispatched = screens[sessionID].map {$0.generation == generation && $0.attempted} == true
-            // An incomplete repaint is not evidence that a dispatched request finished.
-            // Keep its reservation, but never dispatch from this unverified frame.
-            if dispatched && observation.phase != .working ||
+            let guarded = screens[sessionID].map { $0.generation == generation && $0.hasDeliveryHistory } == true
+            // A draft or repaint during typing cannot retire a dispatch receipt
+            // or replenish the retry budget. Never dispatch from this frame.
+            if guarded && (observation.phase != .working || inputActive) ||
                 screens[sessionID]?.generation == generation && request?.phase != .input &&
                 (observation.phase == .unknown || request?.phase == .approval) {
                 screens[sessionID]?.isCurrent = false
                 screens[sessionID]?.scheduledID = nil
+                if inputActive, guarded, observation.phase == .working {
+                    confirmBackgroundWork(session, generation: generation)
+                }
             } else {
                 screens.removeValue(forKey: sessionID)
             }
@@ -9388,7 +9405,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // answered permission is a new request. Only real work or a stable
             // empty composer can retire its single-use dispatch reservation.
             if activity.phase == .working || (activity.phase == .idle && !userInputHasPriority(sessionID)) { retireScreenGuard(sessionID) }
-            if dispatched,activity.phase == .idle,!userInputHasPriority(sessionID) {screens.removeValue(forKey:sessionID)}
+            if guarded,activity.phase == .idle,!userInputHasPriority(sessionID) {screens.removeValue(forKey:sessionID)}
             if childApprovalReceipts[sessionID] != nil, !automaticInputBusy(sessionID),
                activity.phase == .working || (activity.phase == .idle && !userInputHasPriority(sessionID)) {
                 clearChildApprovalReceipt(sessionID)
@@ -9447,9 +9464,37 @@ private struct ScreenAnalysisStorageKey: Hashable {
         scheduleScreenApproval(sessionID)
     }
 
+    // During typing, a "working" repaint may be transient in the selected
+    // tab. A different tab can still be starting a genuine new command.
+    // Resolve that ambiguity at most once per receipt, off the UI thread.
+    private func confirmBackgroundWork(_ session: AgentSession, generation: String) {
+        let id = session.id, keyboard = nativeKeyboardActivity
+        guard let state = screens[id], state.workFocusCheck == nil,
+              state.reviewDetail == nil, !state.prompt.serverVerifiedFence, session.agent != .agy,
+              !remoteUserInputHasPriority(id), keyboard.hasPriority(terminal: .terminal) else { return }
+        let token = UUID()
+        screens[id]?.workFocusCheck = token
+        automationRuntime.launch(id) { [weak self] epoch in
+            guard self?.screens[id]?.workFocusCheck == token else { return }
+            let selected = await Task.detached(priority: .userInitiated) { keyboard.inputTargetTTY(.terminal) }.value
+            guard let self, !Task.isCancelled, self.automationRuntime.epoch(id) == epoch,
+                  let selected, selected.hasPrefix("/dev/"), selected != session.tty,
+                  keyboard.hasPriority(terminal: .terminal), !self.remoteUserInputHasPriority(id),
+                  self.sessions[id]?.tty == session.tty, self.sessions[id]?.started == session.started,
+                  let current = self.screens[id], current.workFocusCheck == token,
+                  current.generation == generation, current.dispatchID == state.dispatchID,
+                  current.reviewDetail == nil, current.prompt.requestIdentity == state.prompt.requestIdentity else { return }
+            guard current.isCurrent else { self.screens.removeValue(forKey: id); return }
+            // The identical next prompt may already have arrived during the
+            // lookup. Its process, keyboard and exact dialog are checked anew.
+            self.screens[id] = ScreenState(raw: current.raw, prompt: current.prompt, generation: generation)
+            self.scheduleScreenApproval(id)
+        }
+    }
+
     private func invalidatePromotedFencedScreen(_ id: String) {
         guard screens[id]?.prompt.serverVerifiedFence == true else { return }
-        if screens[id]?.attempted == true {
+        if screens[id]?.hasDeliveryHistory == true {
             screens[id]?.isCurrent = false
             screens[id]?.scheduledID = nil
         } else {
@@ -9670,6 +9715,23 @@ private struct ScreenAnalysisStorageKey: Hashable {
         terminalChoiceTasks.removeValue(forKey: id)?.task.cancel()
     }
 
+    // Once a tab yields, poll local activity only. During uninterrupted
+    // typing, allow a sparse focus check in case the user changed tabs.
+    private func approvalInputHasPriority(_ id: String, generation: String, backgroundOnly: Bool) async -> Bool {
+        guard backgroundOnly, sessions[id]?.terminal == .terminal else {
+            return await userInputHasPriority(id, backgroundOnly: backgroundOnly)
+        }
+        if let hold = heldTerminalInputs[id], hold.generation == generation {
+            if ContinuousClock.now < hold.recheck && userInputHasPriority(id) { return true }
+            heldTerminalInputs.removeValue(forKey: id)
+        }
+        let held = await userInputHasPriority(id, backgroundOnly: true)
+        if held, remoteObservedScreens[id]?.generation == generation {
+            heldTerminalInputs[id] = (generation, .now + .seconds(8))
+        }
+        return held
+    }
+
     private func reconcileTerminalChoice(_ id: String, choice: TerminalChoiceQuestion?, generation: String, resolved: Bool) {
         // Keep the existing on-disk key so an update cannot replay an answered model menu.
         let savedKey = "retainedModelMenu:" + id
@@ -9678,6 +9740,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             cancelTerminalChoice(id)
             if resolved {
                 manuallyChangedTerminalChoices.removeValue(forKey: id)
+                terminalChoiceFailures.removeValue(forKey: id)
                 if answeredTerminalChoices[id]?.isEmpty == false {
                     do { try store.set(savedKey, ""); answeredTerminalChoices[id] = "" } catch {}
                 }
@@ -9688,6 +9751,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let menuIdentity = PromptDetector.fingerprint(generation + "\n" + ([choice.question] + choice.options).map {
             $0.precomposedStringWithCanonicalMapping.filter { !$0.isWhitespace }
         }.joined(separator: "\n"))
+        if terminalChoiceFailures[id]?.menu != menuIdentity { terminalChoiceFailures.removeValue(forKey: id) }
+        let failures = terminalChoiceFailures[id]?.count ?? 0
         if let previous = manuallyChangedTerminalChoices[id], previous != identity { manuallyChangedTerminalChoices.removeValue(forKey: id) }
         if let pending = terminalChoiceTasks[id] {
             if pending.questionID == choice.id, pending.generation == generation, pending.revision == revision { return }
@@ -9697,6 +9762,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard !remoteInputStopped, !snapshot.paused, effectiveAutomatic(id),
               !hasOSPermissionWait(id),!automationNeedsFreshScreen.contains(id),
               answeredTerminalChoices[id] != menuIdentity,
+              failures < Self.maxUnsentAttempts,
               manuallyChangedTerminalChoices[id] != identity,
               !automaticInputBusy(id),
               let session = sessions[id], session.phase != .ended, session.channel.isScreen,
@@ -9707,7 +9773,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let background = session.terminal == .terminal && choice.backgroundSelection(for: choice.command(for: index)) != nil
             && screenAdapters[.terminal]?.backgroundInput != nil
         let source = choice.numericSubmission == true ? "터미널 질문 자동 응답" : "현재 모델 자동 유지"
-        let token = UUID(), scheduledRevision = revision, delay = confirmationDelay
+        let token = UUID(), scheduledRevision = revision
+        let delay = failures == 0 ? confirmationDelay : max(confirmationDelay, min(8, pow(2, Double(failures - 1))))
         let task = Task { [weak self] in
             guard let self else { return }
             var retry = false
@@ -9715,7 +9782,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if self.terminalChoiceTasks[id]?.token == token {
                     self.terminalChoiceTasks.removeValue(forKey: id)
                     if retry && !Task.isCancelled {
-                        self.reconcileTerminalChoice(id, choice: choice, generation: generation, resolved: false)
+                        self.terminalChoiceFailures[id] = (menuIdentity, failures + 1)
+                        if failures + 1 >= Self.maxUnsentAttempts {
+                            self.sessions[id]?.pendingInTerminal = true
+                            self.sessions[id]?.activityDetail = "자동 응답을 5회 전달하지 못했습니다. 터미널에서 확인해주세요."
+                            self.publish()
+                        } else {
+                            self.reconcileTerminalChoice(id, choice: choice, generation: generation, resolved: false)
+                        }
                     }
                 }
             }
@@ -9733,10 +9807,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                           current.bridgeID == session.bridgeID, current.terminalID == session.terminalID else { throw CancellationError() }
                 }
                 try authorize()
-                while await self.userInputHasPriority(id, backgroundOnly: background) {
-                    try authorize()
+                while await self.approvalInputHasPriority(id, generation: generation, backgroundOnly: background) {
                     try await Task.sleep(for: .seconds(1))
+                    try authorize()
                 }
+                try authorize()
                 let release = try await self.reserveQuestionWriter(id)
                 defer { release() }
                 try authorize()
@@ -11166,12 +11241,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func retryUnsentApproval(_ id: String, dispatchID: UUID, generation: String, delivery: TerminalDelivery?) {
-        let failure: String?
+        let failure: String
         switch delivery {
         case .missingTarget: failure = "원래 탭을 찾을 수 없습니다."
         case .agentMissing: failure = "원래 CLI 프로세스를 확인할 수 없습니다."
         case .screenChanged: failure = "승인창 원문이 일치하지 않습니다."
-        case .inputHeld, nil: failure = nil
+        case .inputHeld: failure = "원래 탭에서 사용자 입력이 감지되었습니다."
+        case nil: failure = "터미널 연결이 사용 중입니다."
         case .sent: return
         }
         guard let state = screens[id], state.generation == generation, state.dispatchID == dispatchID else {
@@ -11184,24 +11260,30 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             return
         }
-        if let failure {
-            screens[id]?.validationFailures += 1
-            if state.validationFailures + 1 >= 5 {
-                finalizeAgyReservation(sessionID: id, dispatchID: dispatchID, delivered: false)
-                requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: state.prompt.requestIdentity,
-                    detail: "승인 입력을 5회 전달하지 못했습니다. " + failure + " 터미널에서 확인해주세요.")
-                return
-            }
+        // Host contention is independent of a dialog mismatch. Neither budget
+        // is spent while simply waiting for the user to finish typing.
+        let busy = delivery == .inputHeld || delivery == nil
+        let previous = busy ? state.dispatchDeferrals : state.validationFailures
+        if busy { screens[id]?.dispatchDeferrals += 1 }
+        else { screens[id]?.validationFailures += 1 }
+        if previous + 1 >= Self.maxUnsentAttempts {
+            finalizeAgyReservation(sessionID: id, dispatchID: dispatchID, delivered: false)
+            requireApprovalReview(id, dispatchID: dispatchID, generation: generation, requestIdentity: state.prompt.requestIdentity,
+                detail: "승인 입력을 5회 전달하지 못했습니다. " + failure + " 터미널에서 확인해주세요.")
+            return
         }
         _ = releaseAgyReservation(sessionID: id, dispatchID: dispatchID)
         screens[id]?.dispatchID = nil
-        let delay = failure == nil ? 1.5 : min(4, 0.25 * pow(2, Double(min(state.validationFailures, 4))))
+        if delivery == .inputHeld, sessions[id]?.terminal == .terminal {
+            heldTerminalInputs[id] = (generation, .now + .seconds(8))
+        }
+        let delay = min(busy ? 8.0 : 4.0, (busy ? 1.5 : 0.25) * pow(2, Double(previous)))
         screens[id]?.retryAfter = Date().addingTimeInterval(delay)
         screens[id]?.attempted = false
         screens[id]?.reviewDetail = nil
         if state.isCurrent {
             sessions[id]?.pendingInTerminal = false
-            sessions[id]?.activityDetail = failure ?? (delivery == .inputHeld ? "원래 탭의 사용자 입력이 끝나기를 기다리고 있습니다." : "터미널 연결이 비면 다시 시도합니다.")
+            sessions[id]?.activityDetail = failure
         }
     }
 
@@ -11970,10 +12052,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let delay = retryAfter.timeIntervalSinceNow
                 if delay > 0 { do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return } }
             }
-            guard !Task.isCancelled, let self else { return }
+            guard let self else { return }
+            @MainActor func stillScheduled() -> Bool {
+                guard !Task.isCancelled, self.automationRuntime.epoch(id) == epoch,
+                      let pending = self.screens[id], pending.scheduledID == scheduledID,
+                      pending.isCurrent, !pending.attempted, pending.generation == state.generation,
+                      pending.prompt.requestIdentity == state.prompt.requestIdentity else { return false }
+                return true
+            }
+            guard stillScheduled() else { return }
             let checkTargetTab = effectiveChannel == .terminalScreen
-            let inputHeld = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
-            guard !Task.isCancelled, !inputHeld else {
+            let inputHeld = await self.approvalInputHasPriority(id, generation: state.generation, backgroundOnly: checkTargetTab)
+            guard stillScheduled() else { return }
+            if inputHeld {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
             }
@@ -12008,8 +12099,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                       state.prompt.verifiedServerCommandCWD == expectedCWD else { return }
                 verifiedAgyContext = (original, parsed, pending)
             }
+            guard stillScheduled() else { return }
             let live = try? await Task.detached(priority: .userInitiated) { try reader(session.tty, session.pid) }.value
-            let heldAfterRead = await self.userInputHasPriority(id, backgroundOnly: checkTargetTab)
+            guard stillScheduled() else { return }
+            let heldAfterRead = await self.approvalInputHasPriority(id, generation: state.generation, backgroundOnly: checkTargetTab)
             if heldAfterRead {
                 self.rescheduleHeldScreenApproval(id, scheduledID: scheduledID)
                 return
@@ -12227,7 +12320,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     } else if delivery != .sent {
                         self.retryUnsentApproval(id, dispatchID: scheduledID, generation: state.generation, delivery: delivery)
                     }
-                    if delivery == .screenChanged {
+                    if delivery == .screenChanged, self.screens[id]?.attempted == false {
                         await self.refreshRejectedApproval(session,target:target,generation:state.generation,
                             requestIdentity:current.prompt.requestIdentity,epoch:epoch,read:adapter.validationScreens ?? adapter.screens)
                     }
@@ -12242,7 +12335,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         event.outcome = navigation.nextRequestVisible ? result + " · 다음 승인창 확인" : result
                         self.requestApprovalScreen(session)
                     } else if delivery == .inputHeld {
-                        event.outcome = "승인 입력 미전달 · 원래 탭의 사용자 입력 대기"
+                        event.outcome = self.screens[id]?.dispatchID == scheduledID
+                            ? (self.screens[id]?.reviewDetail ?? "승인 입력 미전달") : "승인 입력 미전달 · 원래 탭의 사용자 입력 대기"
                     } else {
                         event.outcome = delivery == .sent ? "승인 입력 전달" : "입력 미전달 · 새 화면 확인 (\(delivery.rawValue))"
                     }
@@ -12250,7 +12344,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 } catch is AutomationIPC.InputNotStarted {
                     if childDialog, self.screens[id]?.dispatchID == scheduledID { self.clearChildApprovalReceipt(id) }
                     self.retryUnsentApproval(id,dispatchID:scheduledID,generation:state.generation,delivery:nil)
-                    event.outcome = "승인 입력 미전달 · 연결이 비면 자동 재시도"
+                    event.outcome = self.screens[id]?.dispatchID == scheduledID
+                        ? (self.screens[id]?.reviewDetail ?? "승인 입력 미전달") : "승인 입력 미전달 · 연결이 비면 자동 재시도"
                     self.log(event)
                 } catch {
                     self.finalizeAgyReservation(sessionID: id, dispatchID: scheduledID, delivered: false)
