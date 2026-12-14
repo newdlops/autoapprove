@@ -334,6 +334,8 @@ public struct ScreenHostAdapter: Sendable {
     public var typeLine: (@Sendable (ScreenTarget, String) throws -> TerminalDelivery)?
     /// A direct terminal write. Must never activate a window or fall back to keyboard events.
     public var backgroundInput: (@Sendable (ScreenTarget, String, AgentKind, RemoteTerminalInput) throws -> TerminalDelivery)?
+    /// Only for an engine-owned Codex status modal. Never sends keyboard events.
+    var backgroundStatusInput: (@Sendable (ScreenTarget, String, AgentKind, RemoteTerminalInput) throws -> TerminalDelivery)?
     /// Whether an exact-screen arrow and Escape can reach this tab without selecting it.
     var canNavigateStatusModal: (@Sendable (String) -> Bool)?
     public var replacementShell: (@Sendable (ScreenTarget) throws -> ProcessRecord)?
@@ -395,6 +397,7 @@ public struct ScreenHostAdapter: Sendable {
             adapter.supportsDirectChildApproval = true
             adapter.terminalIsInBackground = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID }
             adapter.backgroundInput = { try TerminalDeviceInput.deliverBackground(target: $0, screen: $1, agent: $2, input: $3) }
+            adapter.backgroundStatusInput = { try TerminalDeviceInput.deliverBackgroundStatus(target: $0, screen: $1, agent: $2, input: $3) }
             adapter.canNavigateStatusModal = { tty in
                 let environment = TerminalKeyboard.Environment.live
                 guard environment.trusted(), environment.postingAllowed(), environment.frontmost(),

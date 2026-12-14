@@ -414,12 +414,20 @@ extension ApprovalEngine {
             }
         }
         if let reason = remoteInputReason(session) { throw RemoteHTTPError(409, reason) }
-        guard !restartingTerminal(id), !remoteInputSessions.contains(id), (kind == .eraseLine ? automaticAuthorization != nil && backgroundOnly && observed.frame.keys.contains("backspace") : observed.frame.keys.contains(kind.rawValue)) else { throw RemoteHTTPError(409, "다른 입력이 진행 중이거나 지원하지 않는 키입니다. 화면을 확인해주세요.") }
+        // No public key capability is added. Only a pending internal /status
+        // query may navigate the modal it opened through the exact-tab writer.
+        let statusModalKey = codexStatusQuery && backgroundOnly && automaticAuthorization != nil &&
+            session.terminal == .terminal && session.agent == .codex && !relay &&
+            groupStatusQueries.contains(id) && sendingMessages.contains(id) &&
+            (kind == .left || kind == .escape) && observed.frame.keys.contains("submit") &&
+            CodexStatusIdentity.modalPage(observed.raw) != nil
+        guard !restartingTerminal(id), !remoteInputSessions.contains(id), statusModalKey ||
+              (kind == .eraseLine ? automaticAuthorization != nil && backgroundOnly && observed.frame.keys.contains("backspace") : observed.frame.keys.contains(kind.rawValue)) else { throw RemoteHTTPError(409, "다른 입력이 진행 중이거나 지원하지 않는 키입니다. 화면을 확인해주세요.") }
         if !relay && automaticInputBusy(id) { throw RemoteHTTPError(409, "Mac에서 승인 또는 이어서 진행 입력을 전달하고 있습니다. 잠시 뒤 화면을 확인해주세요.") }
         let input = RemoteTerminalInput(kind: kind, text: object["text"] as? String ?? "", relay: relay); try input.validate()
         // This capability is private; callers cannot enable it through JSON. It
         // permits only the read-only slash command in a visibly empty Codex composer.
-        if codexStatusQuery {
+        if codexStatusQuery && !statusModalKey {
             guard [.message, .submit].contains(kind), ["/status", "/pwd"].contains(input.text),
                   codexGroupStatusEligible(session), CodexStatusIdentity.canQuery(observed.raw) else {
                 throw RemoteHTTPError(409, "Codex 입력 상태가 바뀌어 세션 ID 조회를 보류했습니다.")
@@ -541,7 +549,12 @@ extension ApprovalEngine {
                 let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: job,
                     sourcePID: session.pid, sourceStarted: session.started, sourceIdentity: remoteStreams[id]?.identity)
                 let write: @Sendable (ScreenTarget, String, AgentKind, RemoteTerminalInput) throws -> TerminalDelivery
-                if backgroundOnly, host == .terminal {
+                if statusModalKey {
+                    guard let navigate = adapter.backgroundStatusInput else {
+                        throw RemoteHTTPError(409, "상태 창을 확인할 수 없습니다.", diagnostics: ["delivery": "not_started"])
+                    }
+                    write = navigate
+                } else if backgroundOnly, host == .terminal {
                     guard let background = adapter.backgroundInput else {
                         throw RemoteHTTPError(409, "포커스 없는 터미널 전달을 사용할 수 없습니다.", diagnostics: ["delivery": "not_started"])
                     }
@@ -555,7 +568,7 @@ extension ApprovalEngine {
                     : input
                 let send: @Sendable () throws -> TerminalDelivery = { try write(target, observed.raw, session.agent, adapterInput) }
                 let result: TerminalDelivery
-                if host == .terminal && ((!backgroundOnly && kind != .choice) || [.eraseLine, .escape].contains(kind)) {
+                if host == .terminal && !statusModalKey && ((!backgroundOnly && kind != .choice) || [.eraseLine, .escape].contains(kind)) {
                     result = try await adapter.dispatchKeyboardInput(host, send)
                 } else {
                     result = try await adapter.dispatchInput(host, send)

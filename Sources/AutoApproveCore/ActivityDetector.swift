@@ -26,6 +26,7 @@ private enum ActivityPattern {
     static let compactShellCount = try! NSRegularExpression(pattern: #" · [1-9][0-9]{0,2} shells?(?: ·|$)"#)
     static let usageSummary = try! NSRegularExpression(pattern: #"^[^|\r\n]{1,200}\|[^|\r\n]{1,200}\|\s*[A-Z][A-Za-z]{1,32} [0-9]+(?:\.[0-9]+){0,2}(?:\s*\|\s*ctx (?:100|[0-9]{1,2})%(?:\s*\|\s*(?:5h (?:100|[0-9]{1,2})%\s+)?7d (?:100|[0-9]{1,2})%)?)?\s*$"#)
     static let warnings = try! NSRegularExpression(pattern: #"^⚠\s*[1-9][0-9]{0,2} warnings? · f2 to view$"#)
+    static let compactAgentWarning = try! NSRegularExpression(pattern: #"^← for agents\s+⚠\s*[1-9][0-9]{0,2}(?: warnings? · f2 to view| · f2)$"#)
     static let contextUsage = try! NSRegularExpression(pattern: #"(?i)^(?:Context|weekly|5h) [0-9]{1,3}% (?:left|used)\b"#)
     static let backgroundCount = try! NSRegularExpression(pattern: #"(?i)\b\d{1,4}(?= (?:background (?:tasks?|terminals?|processes?|monitors?)|running tasks?|shells?)\b)"#)
 }
@@ -267,6 +268,9 @@ public enum ActivityDetector {
             // quotas. It remains supplemental to a visible composer and hint.
             return ActivityPattern.usageSummary.matchesScreenText(line)
         case .codex:
+            // Narrow Codex windows drop "? for shortcuts" when a warning
+            // occupies that row. An independent status hint is still required.
+            if line.hasPrefix("←") { return ActivityPattern.compactAgentWarning.matchesScreenText(line) }
             return line.hasPrefix("⚠") && ActivityPattern.warnings.matchesScreenText(line)
         case .agy, .shell: return false
         }

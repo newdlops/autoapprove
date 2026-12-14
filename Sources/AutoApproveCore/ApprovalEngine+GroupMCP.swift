@@ -412,7 +412,7 @@ extension ApprovalEngine {
 
     /// Read a status card or navigate a newly opened Codex status modal.
     package func statusConversationID(_ original: AgentSession,backgroundOnly:Bool = false, markRepeatedCard: Bool = false,
-                                      waitForInput: Bool = true, requireIdle: Bool = false) async throws -> String {
+                                      waitForInput: Bool = true, requireIdle: Bool = false, forGroupClear: Bool = false) async throws -> String {
         if original.agent == .codex, waitForInput {try await waitForGroupStatusInput(original,backgroundOnly:backgroundOnly)}
         let runtime = original.id
         guard !sendingMessages.contains(runtime), groupStatusQueries.insert(runtime).inserted else {
@@ -425,10 +425,14 @@ extension ApprovalEngine {
                 throw RemoteHTTPError(409, "수신 탭이 다른 작업이나 입력을 기다리고 있어 세션 ID 조회를 보류했습니다.", diagnostics: ["delivery": "not_started"])
             }
         }
-        let before = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
+        let backgroundModal = forGroupClear && backgroundOnly && original.agent == .codex && original.terminal == .terminal &&
+            screenAdapters[.terminal]?.backgroundStatusInput != nil
+        let before = backgroundModal ? try await groupClearFrame(original) :
+            try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
         try checkIdle(before)
         if original.agent == .codex {
             if let page = CodexStatusIdentity.modalPage(before.screen) {
+                guard !forGroupClear else { throw AppError.message("이미 열려 있는 상태 창을 닫은 뒤 초기화해주세요.") }
                 if page == .overview, await canNavigateCodexStatus(original) {
                     return try await finishCodexStatusModal(original, frame: before, page: page, restoreOverview: true)
                 }
@@ -437,7 +441,11 @@ extension ApprovalEngine {
                 }
                 return id.uuidString.lowercased()
             }
-            if original.terminal == .terminal, screenAdapters[.terminal]?.canNavigateStatusModal != nil,
+            if backgroundModal {
+                guard before.streamID != nil, remoteStreams[runtime]?.identity != nil else {
+                    throw AppError.message("상태 조회 전 원래 Terminal 탭의 입력 연결을 확인하지 못했습니다.")
+                }
+            } else if original.terminal == .terminal, screenAdapters[.terminal]?.canNavigateStatusModal != nil,
                !(await canNavigateCodexStatus(original)) {
                 throw AppError.message("이 Terminal 탭에서는 상태 창을 닫을 수 없습니다. 해당 탭의 Session status → Session을 표시한 뒤 갱신해주세요.")
             }
@@ -490,7 +498,12 @@ extension ApprovalEngine {
             hasDirectoryBoundary = hasDirectoryBoundary && previous?.1 == .ready
             historyBefore = previous?.0
             guard let current = self.sessions[runtime] else { throw RemoteHTTPError(409, "원래 터미널 연결이 바뀌었습니다.") }
-            if original.terminal == .terminal, self.screenAdapters[.terminal]?.canNavigateStatusModal != nil,
+            if backgroundModal {
+                guard frame.streamID == before.streamID, CodexStatusIdentity.modalPage(frame.screen) == nil,
+                      ActivityDetector.detect(frame.screen, agent: .codex).phase != .working else {
+                    throw RemoteHTTPError(409, "초기화 상태 조회 전에 원래 탭의 입력 상태가 바뀌었습니다.")
+                }
+            } else if original.terminal == .terminal, self.screenAdapters[.terminal]?.canNavigateStatusModal != nil,
                !(await self.canNavigateCodexStatus(original)) { throw AppError.message("상태 창을 닫을 수 있는 원래 Terminal 탭을 확인해주세요.") }
             if let reason = await self.groupStatusBlockReason(current,backgroundOnly:backgroundOnly) { throw RemoteHTTPError(409, reason.message) }
         })
@@ -502,7 +515,7 @@ extension ApprovalEngine {
         if original.agent == .codex {
             let result = try await Task { @MainActor in
                 try await collectStatusConversation(original, stream: before.streamID, baseline: baseline, visibleBefore: visibleBefore,
-                                                    historyBefore: historyBefore, hasDirectoryBoundary: hasDirectoryBoundary)
+                                                    historyBefore: historyBefore, hasDirectoryBoundary: hasDirectoryBoundary, backgroundModal: backgroundModal)
             }.value
             try Task.checkCancellation()
             return result
@@ -512,7 +525,7 @@ extension ApprovalEngine {
     }
 
     private func collectStatusConversation(_ original: AgentSession, stream: String?, baseline: String, visibleBefore: CodexStatusIdentity?,
-                                           historyBefore: CodexStatusIdentity?, hasDirectoryBoundary: Bool) async throws -> String {
+                                           historyBefore: CodexStatusIdentity?, hasDirectoryBoundary: Bool, backgroundModal: Bool = false) async throws -> String {
         let runtime = original.id
         for attempt in 0..<60 {
             try await Task.sleep(for: .milliseconds(200))
@@ -520,11 +533,12 @@ extension ApprovalEngine {
                   current.cwd == original.cwd, current.tty == original.tty, current.phase != .ended else {
                 throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다. 저장하지 않았습니다.")
             }
-            let frame = try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
+            let frame = backgroundModal ? try await groupClearFrame(original) :
+                try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
             if let visibleBefore {
                 guard frame.streamID == stream else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
                 if let page = CodexStatusIdentity.modalPage(frame.screen) {
-                    return try await finishCodexStatusModal(original, frame: frame, page: page)
+                    return try await finishCodexStatusModal(original, frame: frame, page: page, backgroundModal: backgroundModal)
                 }
                 let visibleCards = CodexStatusIdentity.cards(frame.screen)
                 // Moving an older card into the visible region is not a new
@@ -548,24 +562,30 @@ extension ApprovalEngine {
     }
 
     private func finishCodexStatusModal(_ original: AgentSession, frame: RemoteTerminalFrame,
-                                        page: CodexStatusIdentity.ModalPage, restoreOverview: Bool = false) async throws -> String {
+                                        page: CodexStatusIdentity.ModalPage, restoreOverview: Bool = false, backgroundModal: Bool = false) async throws -> String {
         var current = frame
+        func read() async throws -> RemoteTerminalFrame {
+            if backgroundModal { return try await groupClearFrame(original) }
+            return try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
+        }
         func key(_ kind: RemoteTerminalInput.Kind) async throws {
             try await waitForGroupStatusInput(original, backgroundOnly: true)
-            let latest = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
-            guard latest.screen == current.screen, latest.streamID == frame.streamID,
+            let latest = try await read()
+            guard ScreenTextEquality.identical(latest.screen, current.screen), latest.streamID == frame.streamID,
                   CodexStatusIdentity.modalPage(latest.screen) != nil else { throw AppError.message("조회 중 상태 화면이 바뀌었습니다.") }
             _ = try await remoteInput(["sessionID": original.id, "revision": latest.revision, "kind": kind.rawValue],
                                       automaticAuthorization: {
                 guard !self.remoteInputStopped, !self.snapshot.paused, self.groupStatusQueries.contains(original.id),
-                      self.sessions[original.id]?.pid == original.pid, !self.nativeUserInputHasPriority(original.id) else {
+                      let live = self.sessions[original.id], live.pid == original.pid, live.started == original.started,
+                      live.tty == original.tty, live.cwd == original.cwd, live.terminal == original.terminal,
+                      backgroundModal || !self.nativeUserInputHasPriority(original.id) else {
                     throw AppError.message("조회 중 원래 탭이나 입력 상태가 바뀌었습니다.")
                 }
-            }, authorizationSource: "Codex 세션 ID 조회")
+            }, authorizationSource: "Codex 세션 ID 조회", codexStatusQuery: backgroundModal, backgroundOnly: backgroundModal)
         }
         func nextFrame() async throws -> RemoteTerminalFrame {
             try await Task.sleep(for: .milliseconds(100))
-            let latest = try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
+            let latest = try await read()
             guard latest.streamID == frame.streamID else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
             return latest
         }
@@ -573,7 +593,9 @@ extension ApprovalEngine {
             try await key(.left)
             for _ in 0..<12 {
                 current = try await nextFrame()
-                if CodexStatusIdentity.modalPage(current.screen) != .overview { break }
+                let next = CodexStatusIdentity.modalPage(current.screen)
+                if next == nil || CodexStatusIdentity.visibleModalSessionID(current.screen) != nil { break }
+                if !backgroundModal, next != .overview { break }
             }
         }
         let id = CodexStatusIdentity.visibleModalSessionID(current.screen)

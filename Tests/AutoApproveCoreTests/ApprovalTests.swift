@@ -1089,6 +1089,9 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Session groups: background member clear verifies both Codex status modals without focus", tests.testMCPMemberClearBackgroundStatusModal),
+            ("Session groups: background member clear keys require an exact modal and original tab", tests.testBackgroundStatusKeysRequireOriginalModal),
+            ("Session groups: background member clear recognizes compact Codex warnings without accepting drafts", tests.testGroupClearCompactWarningFooter),
             ("Antigravity: single-use screen delivery", tests.testAgySingleUseScreenDelivery),
             ("Antigravity: unclean crash recovery and DB startup", tests.testAgyUncleanCrashRecoveryAndDatabaseStartup),
             ("Screen scheduler: cancellation releases only the owned reservation", tests.testCancelledScreenReservationReleasesOnlyItsToken),

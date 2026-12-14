@@ -41,7 +41,27 @@ public enum TerminalDeviceInput {
             || (codexReady && (["/status", "/pwd"].contains(input.text) || CodexProgressScreen.ready(screen)))
         // Terminal.doScript appends the Return outside this paste.
         let text = claudeCommand && input.text == "/clear" ? input.text : RemoteTerminalInput.bracketedPaste(input.text)
-        return try writeToTab(target: target, screen: screen, agent: agent, text: text, checkTargetTyping: checkTargetTyping,
+        // Require the same unambiguous tab when opening a modal as when closing it.
+        let opensStatus = agent == .codex && input.text == "/status"
+        return try writeToTab(target: target, screen: screen, agent: agent, text: text,
+                              uniqueTab: opensStatus, checkTargetTyping: !opensStatus && checkTargetTyping,
+                              captureIdentity: captureIdentity, run: run)
+    }
+
+    static func deliverBackgroundStatus(target: ScreenTarget, screen: String, agent: AgentKind, input: RemoteTerminalInput,
+        captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity = { try TTYInputIdentity.capture(pid: $0) },
+        run: (@Sendable (String) throws -> String)? = nil) throws -> TerminalDelivery {
+        guard agent == .codex, !input.isRelay, input.text.isEmpty,
+              let page = CodexStatusIdentity.modalPage(screen) else { return .screenChanged }
+        let sequence: String
+        switch input.kind {
+        case .left where page == .overview: sequence = "\u{1b}[D"
+        // Terminal.doScript appends CR. A bare ESC followed by CR can be
+        // interpreted as Alt+Enter. CSI-u encodes Escape unambiguously.
+        case .escape: sequence = "\u{1b}[27u"
+        default: return .screenChanged
+        }
+        return try writeToTab(target: target, screen: screen, agent: agent, text: sequence, uniqueTab: true,
                               captureIdentity: captureIdentity, run: run)
     }
 

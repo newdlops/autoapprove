@@ -2,7 +2,11 @@ import Foundation
 import CSQLite
 import JavaScriptCore
 import TerminalInputSupport
+#if DEBUG
+@testable import AutoApproveCore
+#else
 import AutoApproveCore
+#endif
 
 private func awaitProfileIDs(_ store: TerminalProfileStore, _ profile: UUID, _ ids: [String]) async throws -> TerminalSessionProfile {
     let end = Date().addingTimeInterval(5)
@@ -490,6 +494,190 @@ extension ApprovalTests {
         for forbidden in ["activate","selectedTab=","selectedTab =", "System Events"] {try expectFalse(script.contains(forbidden))}
         return result
     }
+
+#if DEBUG
+    func testGroupClearCompactWarningFooter() throws {
+        for hint in ["← for agents               ⚠ 1 · f2", "← for agents              ⚠ 1 warning · f2 to view"] {
+            let ready = "› Ask Codex to do anything\ngpt-5.4 default · ~\n" + hint
+            try expect(CodexStatusIdentity.canQuery(ready))
+            try expect(CodexGoalScreen.ready(ready))
+            for raw in ["› \n" + hint, ready + " draft", ready.replacingOccurrences(of: "Ask Codex to do anything", with: "my draft"),
+                        "› \ngpt-5.4 high · ~/fixture · Working · Context 35% left\n" + hint] {
+                try expectFalse(CodexGoalScreen.ready(raw))
+            }
+        }
+    }
+
+    func testBackgroundStatusKeysRequireOriginalModal() throws {
+        let identity = TTYInputIdentity(pid: 12345, processGroup: 12345, uid: getuid(), effectiveUID: geteuid(),
+            device: 42, startSeconds: 1700000000, startMicroseconds: 123)
+        let target = ScreenTarget(tty: "/dev/fixture", jobPIDs: [identity.pid], sourcePID: identity.pid,
+                                  sourceStarted: identity.processStart, sourceIdentity: identity)
+        let header = ">_ Session status         v0.177.4\n"
+        let footer = "\n←→  ↑/↓/j/k  c all  esc"
+        let overview = header + "Overview   Configuration        ›\nModel: codex\nToken usage: 0" + footer
+        let id = UUID()
+        let detail = header + "‹  Configuration   Session\nCollaboration mode: Default\nSession:\n" +
+            "\(id.uuidString.prefix(20))\n\(id.uuidString.suffix(16))" + footer
+        try expectEqual(CodexStatusIdentity.visibleModalSessionID(detail), id)
+        let composer = ">_ OpenAI Codex (v0.177.4)\n /project\n› \n ? for shortcuts"
+        let probes: [(String, RemoteTerminalInput.Kind, String)] = [
+            (composer, .submit, "\u{1b}[200~/status\u{1b}[201~"), (overview, .left, "\u{1b}[D"), (detail, .escape, "\u{1b}[27u")
+        ]
+        for (raw, key, bytes) in probes {
+            let run: @Sendable (String) throws -> String = { script in
+                let js = JSContext()!
+                js.setObject(raw, forKeyedSubscript: "raw" as NSString)
+                js.evaluateScript("""
+                let active = false, duplicate = false, writes = [];
+                const ObjC = {import:()=>{}}, $ = {CGEventSourceSecondsSinceLastEventType:()=>0,CGEventSourceFlagsState:()=>0};
+                const tab = {tty:()=>'/dev/fixture', processes:()=>['codex'], contents:()=>raw};
+                const windows = () => [{frontmost:()=>true,miniaturized:()=>false,tabs:()=>[tab],selectedTab:()=>tab}];
+                windows.id = () => [71];
+                windows.tabs = {tty:()=>[duplicate?[tab.tty(),tab.tty()]:[tab.tty()]]};
+                windows.byId = id=>({tabs:{whose:query=>()=>id===71 && query.tty===tab.tty()?[tab]:[]}});
+                function Application(){return {windows, running:()=>true, frontmost:()=>active,
+                  doScript:(text, options)=>{ if (options.in !== tab) throw Error('Wrong tab'); writes.push(text); }};}
+                """)
+                try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+                try expectEqual(js.evaluateScript("writes[0]")?.toString(), bytes)
+                js.evaluateScript("active=true")
+                try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "focusHeld")
+                js.evaluateScript("active=false; duplicate=true")
+                try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "missingTarget")
+                js.evaluateScript("duplicate=false; raw='› draft'")
+                try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "screenChanged")
+                try expectEqual(js.evaluateScript("writes.length")?.toInt32(), 1)
+                try expectNil(js.exception)
+                return "sent"
+            }
+            let sent: TerminalDelivery
+            if key == .submit {
+                sent = try TerminalDeviceInput.deliverBackground(target: target, screen: raw, agent: .codex,
+                    input: .init(kind: key, text: "/status"), captureIdentity: { _ in identity }, run: run)
+            } else {
+                sent = try TerminalDeviceInput.deliverBackgroundStatus(target: target, screen: raw, agent: .codex,
+                    input: .init(kind: key), captureIdentity: { _ in identity }, run: run)
+            }
+            try expectEqual(sent, .sent)
+        }
+        for (raw, key) in [(detail, RemoteTerminalInput.Kind.left), (overview, .enter), (overview, .right), ("› draft", .escape)] {
+            let result = try TerminalDeviceInput.deliverBackgroundStatus(target: target, screen: raw, agent: .codex,
+                input: .init(kind: key), captureIdentity: { _ in identity },
+                run: { _ in throw AppError.message("An unrelated frame or key reached the writer") })
+            try expectEqual(result, .screenChanged)
+        }
+    }
+
+    @MainActor func testMCPMemberClearBackgroundStatusModal() async throws {
+        final class Modal: @unchecked Sendable {
+            let fixture = GroupClearFixture(leader: .claude)
+            private let lock = NSLock()
+            private let header = ">_ Session status            v0.177.4\nOverview   Configuration   Session\n"
+            private let footer = "\n←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close"
+            private var page: String?
+            private var operations: [String] = []
+            private var missingSnapshot = false
+            private var contended = false
+            var trace: [String] { lock.withLock { operations } }
+            var restored: Bool { lock.withLock { page == nil && missingSnapshot && contended } }
+            var workerTTY: String { "/dev/" + fixture.records[1].tty }
+            func read(_ tty: String) throws -> String? {
+                try lock.withLock {
+                    guard tty == workerTTY, let page else { return fixture.screen(tty) }
+                    // A temporarily absent tab produces a 503 instead of an IPC error.
+                    if !missingSnapshot {
+                        missingSnapshot = true
+                        return nil
+                    }
+                    // Lose the first read of the new ID, after /clear and the
+                    // second left arrow. Recover by reading the same page.
+                    if !contended, fixture.counts()[1] == 1, page.contains("Session:") {
+                        contended = true
+                        throw AutomationIPC.ReadNotStarted(.busy)
+                    }
+                    return page
+                }
+            }
+            func foreground<T>() throws -> T {
+                lock.withLock { operations.append("unexpected foreground operation") }
+                throw AppError.message("Foreground access is unavailable")
+            }
+            func write(_ target: ScreenTarget, _ raw: String, _ agent: AgentKind, _ input: RemoteTerminalInput,
+                       navigation: Bool) throws -> TerminalDelivery {
+                try lock.withLock {
+                    let command = input.kind == .submit || input.kind == .message
+                    operations.append(command ? input.text : input.kind.rawValue)
+                    guard target.tty == workerTTY, agent == .codex, target.sourcePID == fixture.records[1].pid,
+                          target.sourceIdentity?.pid == target.sourcePID,
+                          raw == (page ?? fixture.screen(workerTTY)), command != navigation else { return .screenChanged }
+                    if command, page == nil, input.text == "/status" {
+                        page = header + "Model: fixture\nToken usage: 42" + footer
+                    } else if navigation, input.kind == .left, page?.contains("Model:") == true {
+                        page = header + "Thread name: Fixture\nSession: " + fixture.id(1) + footer
+                    } else if navigation, input.kind == .escape, page?.contains("Session:") == true {
+                        page = nil
+                    } else if command, page == nil, input.text == "/clear" {
+                        return try fixture.send(target, input)
+                    } else { return .screenChanged }
+                    return .sent
+                }
+            }
+        }
+        let modal = Modal(), fixture = modal.fixture, records = fixture.records
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-clear-modal-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessions = records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/project", terminal: .terminal) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "EEE MMM d HH:mm:ss yyyy"
+        let worker = records[1], before = fixture.id(1)
+        let identity = TTYInputIdentity(pid: worker.pid, processGroup: worker.pid, uid: getuid(), effectiveUID: geteuid(),
+            device: UInt32(worker.pid), startSeconds: UInt64(formatter.date(from: worker.started)!.timeIntervalSince1970), startMicroseconds: 71)
+        var adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: try targets.compactMap { target in
+                guard let contents = try modal.read(target.tty) else { return nil }
+                return .init(tty: target.tty, contents: contents)
+            })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in try modal.foreground() },
+            input: { _,_,_,_ in try modal.foreground() })
+        adapter.canNavigateStatusModal = { _ in false }
+        adapter.backgroundInput = { try modal.write($0, $1, $2, $3, navigation: false) }
+        adapter.backgroundStatusInput = { try modal.write($0, $1, $2, $3, navigation: true) }
+        fixture.setActiveTTY(sessions[0].tty)
+        let keyboard = NativeKeyboardActivity(idleSeconds: { 0 }, frontmostBundle: { ScreenHost.terminal.bundleID },
+            inputTargetTTY: { _ in fixture.keyboardTTY() })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { rows in
+            rows.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") }
+        }, processReader: { records }, screenAdapters: [.terminal: adapter], terminalInputAvailable: { false },
+            terminalInputIdentity: { $0 == worker.pid ? identity : nil }, codexGroupReader: { _ in nil },
+            codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, profileExecutionSettingsReader: { _ in nil },
+            isolateByDefault: true, nativeKeyboardActivity: keyboard)
+        defer { engine.stop() }
+        engine.groupClearInterval = 0.05
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.terminal)
+        let members = sessions.prefix(2).enumerated().map { index, session in
+            SessionGroupLiveSession(session: session, conversationID: fixture.id(index),
+                                    providerHome: session.agent == .codex ? "/fixture/home" : nil).member
+        }
+        let group = SessionGroup(name: "modal clear", members: members, leaderMemberID: members[0].id)
+        let store = SessionGroupStore(directory: directory)
+        try store.save([group])
+        let args: JSONObject = ["tool": "clear_group_member", "sessionID": sessions[0].id, "owner": UUID().uuidString,
+            "memberID": members[1].id.uuidString, "groupID": group.id.uuidString, "requestID": UUID().uuidString, "waitSeconds": 20]
+        let result = try await engine.mcpAction(args)
+        try expectEqual(result["status"] as? String, "completed", "\(result) \(modal.trace)")
+        let after = fixture.id(1)
+        try expect(before != after)
+        try expectEqual(result["newConversationID"] as? String, after)
+        try expectEqual(try store.load()[0].members[1].conversationID, after)
+        try expectEqual(try await engine.mcpAction(args)["newConversationID"] as? String, after)
+        try expectEqual(fixture.counts(), [0, 1, 0])
+        try expect(modal.restored, "The busy read must recover and the original composer must be restored")
+        try expectEqual(modal.trace, ["/status", "left", "escape", "/clear", "/status", "left", "escape"])
+    }
+#endif
 
     @MainActor func testGroupClearBackgroundWindowsPreserveActiveInput() async throws {
         for leader in [AgentKind.codex,.claude] {
