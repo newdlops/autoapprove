@@ -652,6 +652,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: overdue report notice survives restart", tests.testOverdueGroupAssignmentNotifiesOnce),
             ("Session groups: background job oversight",tests.testBackgroundJobOversight),
             ("Session groups: a task turns on worker automatic approval",tests.testGroupTaskTurnsOnWorkerAutomaticApproval),
+            ("Session groups: member interrupt only sends Escape to a direct worker with a running turn", tests.testGroupMemberInterrupt),
             ("Session groups: a worker choice question reaches the parent and is answered",tests.testGroupWorkerChoiceQuestionReachesParentAndIsAnswered),
             ("Session groups: deletion review binds one decision to original request", tests.testDeletionReviewBindsOneDecisionToOriginalRequest),
             ("Session groups: scoped deletion reaches the parent and writes once", tests.testGroupDeletionReviewRoutesTheOriginalHookAndWritesOnce),
@@ -1089,6 +1090,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Session groups: member interrupt protects Codex and Antigravity composers and targets one tab", tests.testGroupInterruptInput),
             ("Session groups: background member clear verifies both Codex status modals without focus", tests.testMCPMemberClearBackgroundStatusModal),
             ("Session groups: background member clear keys require an exact modal and original tab", tests.testBackgroundStatusKeysRequireOriginalModal),
             ("Session groups: background member clear recognizes compact Codex warnings without accepting drafts", tests.testGroupClearCompactWarningFooter),

@@ -369,9 +369,9 @@ extension ApprovalEngine {
         return try await remoteInput(object, automaticAuthorization: nil)
     }
 
-    func remoteInput(_ object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String = "현재 모델 자동 유지", codexStatusQuery: Bool = false, backgroundOnly: Bool = false, callerConfirmsCommand: Bool = false) async throws -> JSONObject {
+    func remoteInput(_ object: JSONObject, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String = "현재 모델 자동 유지", codexStatusQuery: Bool = false, backgroundOnly: Bool = false, callerConfirmsCommand: Bool = false, memberInterrupt: Bool = false) async throws -> JSONObject {
         var deliveryStarted = false
-        do { return try await performRemoteInput(object, deliveryStarted: &deliveryStarted, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource, codexStatusQuery: codexStatusQuery, backgroundOnly: backgroundOnly, callerConfirmsCommand: callerConfirmsCommand) }
+        do { return try await performRemoteInput(object, deliveryStarted: &deliveryStarted, automaticAuthorization: automaticAuthorization, authorizationSource: authorizationSource, codexStatusQuery: codexStatusQuery, backgroundOnly: backgroundOnly, callerConfirmsCommand: callerConfirmsCommand, memberInterrupt: memberInterrupt) }
         catch {
             var diagnostics = (error as? RemoteHTTPError)?.diagnostics ?? [:]
             if diagnostics["delivery"] == nil { diagnostics["delivery"] = deliveryStarted ? "unknown" : "not_started" }
@@ -379,7 +379,7 @@ extension ApprovalEngine {
         }
     }
 
-    private func performRemoteInput(_ object: JSONObject, deliveryStarted: inout Bool, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String, codexStatusQuery: Bool, backgroundOnly: Bool, callerConfirmsCommand: Bool) async throws -> JSONObject {
+    private func performRemoteInput(_ object: JSONObject, deliveryStarted: inout Bool, automaticAuthorization: (@MainActor () throws -> Void)?, authorizationSource: String, codexStatusQuery: Bool, backgroundOnly: Bool, callerConfirmsCommand: Bool, memberInterrupt: Bool) async throws -> JSONObject {
         try automaticAuthorization?()
         let relay = object["relay"] as? Bool == true
         guard !remoteInputStopped, let id = object["sessionID"] as? String, let token = object["revision"] as? String,
@@ -421,7 +421,15 @@ extension ApprovalEngine {
             groupStatusQueries.contains(id) && sendingMessages.contains(id) &&
             (kind == .left || kind == .escape) && observed.frame.keys.contains("submit") &&
             CodexStatusIdentity.modalPage(observed.raw) != nil
-        guard !restartingTerminal(id), !remoteInputSessions.contains(id), statusModalKey ||
+        if memberInterrupt {
+            guard !codexStatusQuery, backgroundOnly, automaticAuthorization != nil, groupWorkerActions.contains(id),
+                  kind == .escape, !relay || orcaInput, GroupMemberInterrupt.ready(observed.raw, agent: session.agent) else {
+                throw RemoteHTTPError(409, "원래 탭의 중단 안내를 다시 확인해주세요.")
+            }
+        }
+        let tabEscape = memberInterrupt && session.terminal == .terminal && session.agent == .codex &&
+            observed.frame.keys.contains("submit") && screenAdapters[.terminal]?.backgroundInterruptInput != nil
+        guard !restartingTerminal(id), !remoteInputSessions.contains(id), statusModalKey || tabEscape ||
               (kind == .eraseLine ? automaticAuthorization != nil && backgroundOnly && observed.frame.keys.contains("backspace") : observed.frame.keys.contains(kind.rawValue)) else { throw RemoteHTTPError(409, "다른 입력이 진행 중이거나 지원하지 않는 키입니다. 화면을 확인해주세요.") }
         if !relay && automaticInputBusy(id) { throw RemoteHTTPError(409, "Mac에서 승인 또는 이어서 진행 입력을 전달하고 있습니다. 잠시 뒤 화면을 확인해주세요.") }
         let input = RemoteTerminalInput(kind: kind, text: object["text"] as? String ?? "", relay: relay); try input.validate()
@@ -515,6 +523,9 @@ extension ApprovalEngine {
         }
         // Pause, opt-out and a replaced model question can cancel during the
         // asynchronous process check. Web callers cannot supply this callback.
+        if memberInterrupt, await nativeUserInputHasPriority(id, backgroundOnly: true) {
+            throw RemoteHTTPError(409, "대상 탭의 사용자 입력을 보호하기 위해 중단하지 않았습니다.")
+        }
         try automaticAuthorization?()
         if codexStatusQuery {
             guard !(await nativeUserInputHasPriority(id,backgroundOnly:backgroundOnly)), !snapshot.paused, !automaticInputBusy(id),
@@ -549,7 +560,9 @@ extension ApprovalEngine {
                 let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: job,
                     sourcePID: session.pid, sourceStarted: session.started, sourceIdentity: remoteStreams[id]?.identity)
                 let write: @Sendable (ScreenTarget, String, AgentKind, RemoteTerminalInput) throws -> TerminalDelivery
-                if statusModalKey {
+                if memberInterrupt, host == .terminal, let interrupt = adapter.backgroundInterruptInput {
+                    write = interrupt
+                } else if statusModalKey {
                     guard let navigate = adapter.backgroundStatusInput else {
                         throw RemoteHTTPError(409, "상태 창을 확인할 수 없습니다.", diagnostics: ["delivery": "not_started"])
                     }
@@ -568,7 +581,7 @@ extension ApprovalEngine {
                     : input
                 let send: @Sendable () throws -> TerminalDelivery = { try write(target, observed.raw, session.agent, adapterInput) }
                 let result: TerminalDelivery
-                if host == .terminal && !statusModalKey && ((!backgroundOnly && kind != .choice) || [.eraseLine, .escape].contains(kind)) {
+                if host == .terminal && !statusModalKey && !tabEscape && ((!backgroundOnly && kind != .choice) || [.eraseLine, .escape].contains(kind)) {
                     result = try await adapter.dispatchKeyboardInput(host, send)
                 } else {
                     result = try await adapter.dispatchInput(host, send)

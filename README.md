@@ -532,6 +532,7 @@ claude mcp add --transport stdio --scope user autoapprove -- /Applications/AutoA
 | `ack_group_messages` | 읽은 `messageIDs`를 명시적으로 수신 확인합니다. 작업 수행이나 승인과는 별개입니다. 이미 처리한 ID의 작업은 반복하지 않습니다. |
 | `get_group_status` | 그룹장이 있는 그룹의 트리, 구성원 상태, 진행 중인 작업, 보고와 질문을 조회합니다. `canAssign`은 직속 하위 구성원이며 `mailbox`는 미확인 수신함·발신함입니다. 조회는 ACK가 아닙니다. |
 | `assign_group_task` | 직속 하위 구성원의 입력창에 작업을 한 줄로 입력합니다. 작업자가 대기 상태일 때만 전달하고, 작업자의 자동 승인이 꺼져 있으면 켭니다. 작업자가 응답을 마치면 결과 요약이 지시한 구성원의 로컬 수신함에 저장됩니다. |
+| `interrupt_group_member` | 그룹장 본인이 `groupID`와 `memberID`로 직속 구성원의 진행 중인 대화에 Esc를 한 번 보냅니다. `taskID`는 필요 없습니다. `expectedConversationID`를 지정하면 그 대화에만 보냅니다. 재시도할 때는 처음 지정한 `requestID`(UUID)를 유지하세요. `escapeSent=true`는 키 전달을 뜻하며, 실제 중단 여부는 `get_group_status`에서 확인하세요. 배정과 메시지를 유지하며 대화를 초기화하거나 셸을 종료하지 않습니다. |
 | `answer_group_question` | 직속 하위 구성원이 터미널 선택지 질문이나 권한 확인에서 멈췄을 때 선택지 번호(`choice`)로 답합니다. 권한 확인은 사용자가 위임한 승인으로 처리합니다. 시스템 변경과 전체 일시정지 중의 요청은 넘어오지 않고, 화면의 요청이 바뀌었으면 답하지 않습니다. |
 | `ask_user` | 1~8개 질문과 선택지·복수 선택 여부를 웹에 게시하고 `requestID`·접속 링크를 반환합니다. |
 | `get_user_answers` | 같은 MCP 연결이 게시한 질문의 상태와 사용자가 보낸 답변을 조회합니다. `waiting`·만료는 답변으로 처리하지 않습니다. |

@@ -968,6 +968,80 @@ extension ApprovalTests {
         try expectEqual(notices.count, 1); try expectEqual(notices.first?.kind, .notice)
     }
 
+    @MainActor func testGroupMemberInterrupt() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("group-interrupt-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("""
+        104701 1 fixture701 104701 104701 Wed Oct 28 12:00:00 2026 /fixture/claude
+        104702 1 fixture702 104702 104702 Wed Oct 28 12:00:00 2026 /fixture/claude
+        104703 1 fixture703 104703 104703 Wed Oct 28 12:00:00 2026 /fixture/claude
+        104704 1 fixture704 104704 104704 Wed Oct 28 12:00:00 2026 /fixture/claude
+        """)
+        let writer = GroupTerminalWriter()
+        let working = "Compiling packages…\n────────────\n❯ \n────────────\nEsc to interrupt"
+        let sessions = records.map { record in
+            var session = AgentSession(id: record.key, agent: .claude, pid: record.pid, started: record.started,
+                                       tty: "/dev/" + record.tty, cwd: "/fixture", terminal: .iterm)
+            session.phase = .working
+            writer.show(working, on: session.tty)
+            return session
+        }
+        let adapter = ScreenHostAdapter(screens: { targets in
+            TerminalSnapshot(screens: targets.map { TerminalScreen(tty: $0.tty, contents: writer.screen($0.tty)) })
+        }, approve: { _, _, _ in .missingTarget }, reveal: { _ in throw AppError.message("Interrupt changed focus") },
+           input: { target, _, _, input in writer.send(target, input) })
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), claudeRegistryReader: { rows in
+            rows.map { .init(processID: $0.key, kind: "interactive", sessionID: writer.conversation("/dev/" + $0.tty), status: "busy") }
+        }, processReader: { records }, screenAdapters: [.iterm: adapter], isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let live = try await engine.sessionGroupSessions()
+        let members = try sessions.map { session in try unwrapGroup(live.first { $0.id == session.id }).member }
+        let group = SessionGroup(name: "Interrupt", members: members, leaderMemberID: members[0].id)
+            .settingParent(members[1].id, for: members[2].id)
+        try SessionGroupStore(directory: directory).save([group])
+        let request: JSONObject = ["owner": UUID().uuidString, "tool": "interrupt_group_member", "sessionID": sessions[0].id,
+                                   "groupID": group.id.uuidString, "memberID": members[1].id.uuidString]
+        func interrupt(_ fields: JSONObject = [:]) async throws -> JSONObject {
+            try await engine.mcpAction(request.merging(fields) { _, new in new })
+        }
+        func blocked(_ fields: JSONObject, status: Int) async throws {
+            do {
+                let reply = try await interrupt(fields)
+                try expectEqual(status, 409, "Invalid or unauthorized request was accepted")
+                try expectEqual(reply["escapeSent"] as? Bool, false)
+            } catch let error as RemoteHTTPError {
+                try expectEqual(error.status, status, error.message)
+            }
+            try expect(writer.writes.isEmpty, "A refused interrupt must not write to any tab")
+        }
+        for key in ["groupID", "memberID", "requestID", "expectedConversationID"] {
+            try await blocked([key: "invalid"], status: 400)
+        }
+        try await blocked(["sessionID": sessions[3].id], status: 403)
+        try await blocked(["memberID": members[0].id.uuidString], status: 403)
+        try await blocked(["memberID": members[2].id.uuidString], status: 403)
+        try await blocked(["sessionID": sessions[1].id, "memberID": members[2].id.uuidString], status: 403)
+        try await blocked(["expectedConversationID": members[3].conversationID], status: 409)
+        // The registry still says busy. A stale activity flag must never override the visible composer.
+        for screen in ["────────────\n❯ \n────────────\n? for shortcuts",
+                       working.replacingOccurrences(of: "❯ ", with: "❯ unsent draft"),
+                       "Bash command\necho fixture\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"] {
+            writer.show(screen, on: sessions[1].tty)
+            try await blocked([:], status: 409)
+        }
+        writer.show(working, on: sessions[1].tty)
+        let fields: JSONObject = ["requestID": UUID().uuidString, "expectedConversationID": members[1].conversationID]
+        try expectEqual(try await interrupt(fields)["escapeSent"] as? Bool, true)
+        try expectEqual(try await interrupt(fields)["alreadyRequested"] as? Bool, true)
+        try expectEqual(writer.writes(to: sessions[1].tty), ["\u{1b}"])
+        try expectEqual(try await interrupt(["memberID": members[3].id.uuidString])["escapeSent"] as? Bool, true)
+        try expectEqual(writer.writes(to: sessions[3].tty), ["\u{1b}"])
+        try expectEqual(writer.writes, ["\u{1b}", "\u{1b}"])
+        try expect(try engine.sessionGroupAssignments().isEmpty)
+    }
+
     @MainActor func testGroupTaskTurnsOnWorkerAutomaticApproval() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("group-assign-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

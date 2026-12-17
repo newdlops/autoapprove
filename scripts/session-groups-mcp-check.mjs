@@ -51,7 +51,7 @@ try {
   const response=JSON.parse(line.value);assert.equal(response.id,id);assert.equal(response.result.isError,isError);
  };
  await request(1,'ask_user',{questions:[{question:'fixture'}]});
- const groupTools=['get_session_groups','wait_group_dependencies','update_group_wait','complete_group_task','get_group_status','get_group_topology','set_group_relationship','manage_group_subgroup','reconnect_group_member','send_group_message','assign_group_task','assign_group_tasks','list_group_background_jobs','stop_group_background_job','watch_group_events','explain_group_delivery','get_group_member_goal','manage_group_member_goal','manage_group_task','retry_group_submission','replace_group_task','clear_group_composer','interrupt_group_task','manage_group_inbox','cancel_group_messages','set_group_message_priority','answer_group_question','ask_group_question','reply_group_question','get_group_messages','get_group_member_terminal','ack_group_messages','clear_session_group','clear_group_member','set_group_member_title','set_group_member_tab_color','get_group_clear_status'];
+ const groupTools=['get_session_groups','wait_group_dependencies','update_group_wait','complete_group_task','get_group_status','get_group_topology','set_group_relationship','manage_group_subgroup','reconnect_group_member','send_group_message','assign_group_task','assign_group_tasks','list_group_background_jobs','stop_group_background_job','watch_group_events','explain_group_delivery','get_group_member_goal','manage_group_member_goal','manage_group_task','retry_group_submission','replace_group_task','clear_group_composer','interrupt_group_task','interrupt_group_member','manage_group_inbox','cancel_group_messages','set_group_message_priority','answer_group_question','ask_group_question','reply_group_question','get_group_messages','get_group_member_terminal','ack_group_messages','clear_session_group','clear_group_member','set_group_member_title','set_group_member_tab_color','get_group_clear_status'];
  for(const [index,tool] of groupTools.entries()) {
   await request(index+2,tool,{groupID:'fixture',memberID:'fixture',text:'fixture',task:'fixture',choice:1,
    sessionID:'spoofed-session',agentKind:'spoofed-agent',codexCallerHome:'/spoofed',codexCallerConversationID:'spoofed',codexCallerSource:'spoofed',codexCallerRuntimeID:'spoofed-runtime'});
@@ -63,11 +63,19 @@ try {
  await pendingReconnect;
  dropNextReply=true;
  await request(22,'send_group_message',{groupID:'fixture',memberID:'fixture',text:'lost response fixture'},true);
+ const interrupt={groupID:'00000000-0000-4000-8000-000000000001',memberID:'00000000-0000-4000-8000-000000000002',
+  expectedConversationID:'00000000-0000-4000-8000-000000000003',requestID:'00000000-0000-4000-8000-000000000004'};
+ dropNextReply=true;
+ await request(101,'interrupt_group_member',interrupt,true);
+ const forwarded=calls.at(-1);
+ for(const [key,value] of Object.entries(interrupt)) assert.equal(forwarded[key],value);
+ assert.equal(forwarded.conversationID,calls[1].conversationID,'Target ID must not replace the verified caller ID');
+ assert.equal(forwarded.taskID,undefined);
  if(process.env.AA_EXPECT_AGENT==='1' && process.env.CODEX_THREAD_ID) {
   await request(21,'get_session_groups',{conversationID:'00000000-0000-4000-8000-000000000000'},true);
  }
  child.stdin.end();const [code]=await closed;assert.equal(code,0);child=null;reader.close();
- assert.deepEqual(calls.map(value=>value.tool),['ask_user',...groupTools,'get_session_groups','send_group_message','disconnect']);
+ assert.deepEqual(calls.map(value=>value.tool),['ask_user',...groupTools,'get_session_groups','send_group_message','interrupt_group_member','disconnect']);
  if(calls[1].codexCallerConversationID) {
   assert.equal(calls[1].sessionID,undefined,'Conversation proof must not fall back to a shared process ID');
   assert.equal(calls[1].agentKind,'codex');

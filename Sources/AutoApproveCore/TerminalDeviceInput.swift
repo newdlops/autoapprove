@@ -48,6 +48,20 @@ public enum TerminalDeviceInput {
                               captureIdentity: captureIdentity, run: run)
     }
 
+    static func deliverMemberInterrupt(target: ScreenTarget, screen: String, agent: AgentKind, input: RemoteTerminalInput,
+        captureIdentity: @escaping @Sendable (Int32) throws -> TTYInputIdentity = { try TTYInputIdentity.capture(pid: $0) },
+        run: (@Sendable (String) throws -> String)? = nil) throws -> TerminalDelivery {
+        guard input.kind == .escape, !input.isRelay, input.text.isEmpty,
+              GroupMemberInterrupt.ready(screen, agent: agent) else { return .screenChanged }
+        // Other CLIs may interpret the CR appended by doScript as a submission.
+        // The native path checks the selected tab and never changes focus.
+        guard agent == .codex else {
+            return try deliver(target: target, agent: agent, input: input, screen: screen, captureIdentity: captureIdentity)
+        }
+        return try writeToTab(target: target, screen: screen, agent: agent, text: "\u{1b}[27u", uniqueTab: true,
+                              codexInterrupt: true, captureIdentity: captureIdentity, run: run)
+    }
+
     static func deliverBackgroundStatus(target: ScreenTarget, screen: String, agent: AgentKind, input: RemoteTerminalInput,
         captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity = { try TTYInputIdentity.capture(pid: $0) },
         run: (@Sendable (String) throws -> String)? = nil) throws -> TerminalDelivery {
@@ -73,6 +87,7 @@ public enum TerminalDeviceInput {
     }
 
     private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String, uniqueTab: Bool = false, checkTargetTyping: Bool = false,
+                                   codexInterrupt: Bool = false,
                                    captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity,
                                    run: (@Sendable (String) throws -> String)?) throws -> TerminalDelivery {
         guard let pid = target.sourcePID, target.jobPIDs.contains(pid), let original = target.sourceIdentity,
@@ -88,11 +103,20 @@ public enum TerminalDeviceInput {
         else if checkTargetTyping {
             focusGuard = "if (inputHeld(target.tty) || (matches.length !== 1 && !preservesSelection(target.tty))) return 'focusHeld';"
         } else { focusGuard = "if (!preservesSelection(target.tty)) return 'focusHeld';" }
+        // The Codex spinner and elapsed time change between the two Apple
+        // Events. Keep all other text, including the Esc hint, identical.
+        let working = codexInterrupt ? #"""
+        const compare = value => normalize(value).split('\n').map(line =>
+          /\([^()]*\besc to interrupt\b[^()]*\)\s*$/i.test(line)
+            ? line.replace(/^(\s*)[•◦\u2800-\u28ff](?=\s)/u,'$1•').replace(/\(\d+(?:\.\d+)?s (?=• esc to interrupt\)\s*$)/i,'(time ')
+            : line).join('\n');
+        """# : "const compare = normalize;"
         let script = """
         (() => {
           const app = Application('com.apple.Terminal'), target = \(data);
           \(uniqueTab ? AutomationScript.terminalTypingGuard : AutomationScript.terminalSelectionGuard)
           const normalize = value => String(value).normalize('NFC').replace(/\\r\\n?/g, '\\n');
+          \(working)
           if (!app.running()) return 'missingTarget';
           \(checkTargetTyping ? AutomationScript.terminalTypingGuard : "")
           \(TerminalProfileScriptQueries.inputTabs)
@@ -106,10 +130,10 @@ public enum TerminalDeviceInput {
           }
           const tab = matches[0];
           if (String(tab.tty()) !== target.tty) return 'missingTarget';
-          if (normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
+          if (compare(tab.contents()) !== compare(target.screen)) return 'screenChanged';
           if (!tab.processes().some(name => String(name).toLowerCase().includes(target.agent))) return 'agentMissing';
           \(focusGuard)
-          if (String(tab.tty()) !== target.tty || normalize(tab.contents()) !== normalize(target.screen)) return 'screenChanged';
+          if (String(tab.tty()) !== target.tty || compare(tab.contents()) !== compare(target.screen)) return 'screenChanged';
           \(uniqueTab || checkTargetTyping ? "if (inputHeld(target.tty)) return 'focusHeld';" : "")
           app.doScript(target.text, {in: tab});
           return 'sent';

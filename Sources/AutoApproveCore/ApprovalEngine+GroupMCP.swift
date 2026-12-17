@@ -1504,6 +1504,12 @@ extension ApprovalEngine {
             let observed = try await readSessionGroupSessions(runtimeID: member.runtimeID, reconcile: false)
             return (group, member, SessionGroupMatching.match(member, in: observed))
         }
+        let (group, _, target, live) = try await groupLeaderEvidence(object, groupID: groupID, memberID: memberID, workerControl: workerControl)
+        return (group, target, live)
+    }
+
+    func groupLeaderEvidence(_ object: JSONObject, groupID: UUID, memberID: UUID, workerControl: Bool) async throws
+        -> (SessionGroup, SessionGroupMember, SessionGroupMember, SessionGroupLiveSession?) {
         let observed = try await readSessionGroupSessions(reconcile: false)
         let (caller, attribution) = try await sessionGroupCaller(object, observed: observed)
         guard attribution != "provided_conversation_id",
@@ -1513,7 +1519,7 @@ extension ApprovalEngine {
               let target = group.members.first(where: { $0.id == memberID }) else {
             throw RemoteHTTPError(403, "현재 그룹의 그룹장 세션에서 같은 그룹의 구성원을 지정해주세요.")
         }
-        return (group, target, SessionGroupMatching.match(target, in: observed))
+        return (group, leader, target, SessionGroupMatching.match(target, in: observed))
     }
 
     private static func queueMessageIDs(_ object: JSONObject, key: String) throws -> [UUID] {
@@ -1530,7 +1536,7 @@ extension ApprovalEngine {
         [group.uuidString,member.uuidString,live.id,live.conversationID ?? ""].joined(separator:"/")
     }
 
-    private func currentJobEndpoint(_ live: SessionGroupLiveSession, group: SessionGroup, member: SessionGroupMember) -> Bool {
+    func currentJobEndpoint(_ live: SessionGroupLiveSession, group: SessionGroup, member: SessionGroupMember) -> Bool {
         guard let session = sessions[live.id], session.phase != .ended, session.tty == live.session.tty,
               let conversation = live.conversationID, conversation.lowercased() == member.conversationID.lowercased(),
               let groups = try? SessionGroupStore(directory: paths.directory).load(),
@@ -3291,6 +3297,8 @@ extension ApprovalEngine {
             return try await retryGroupSubmission(object)
         case "interrupt_group_task":
             return try await interruptGroupTask(object)
+        case "interrupt_group_member":
+            return try await interruptGroupMember(object)
         case "assign_group_tasks":
             guard let items = object["assignments"] as? [JSONObject], (1...16).contains(items.count),
                   let group = try GroupWaitRequest.uuid(object, "groupID") else { throw RemoteHTTPError(400, "그룹과 1~16건의 배정을 지정해주세요.") }
