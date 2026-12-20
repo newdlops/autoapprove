@@ -96,9 +96,9 @@ enum CodexOfficialExecutable {
         try verifyUnchanged(path, using: inspectedSignatures)
     }
 
-    /// A transition step resolves the CLI, the selected package and the daemon's
-    /// reported path. Often all three refer to the very same file. Start with
-    /// an empty cache for every step, even after a successful UI inspection.
+    /// A login change starts with its own empty cache, even after a successful
+    /// UI inspection. Only unchanged binaries can share the strict signature
+    /// check. The server, socket, CLI selection and login are always re-read.
     static func operationVerifier() -> @Sendable (String) throws -> Void {
         let verified = CodexInspectionCache<CodexCLIContext.Identity, Bool>()
         return { try verifyUnchanged($0, using: verified) }

@@ -33,6 +33,7 @@ struct CodexAccountRuntime:Sendable {
         let verify:@Sendable (String)throws->Void
         if let verifyExecutable { verify=verifyExecutable }
         else if inspectionOnly { verify={try CodexOfficialExecutable.verifyForInspection($0)} }
+        else if let signatures = target.signatures { verify = signatures.verify }
         else { verify=CodexOfficialExecutable.operationVerifier() }
         let selected:CodexCLIContext?
         // Only internal transport fixtures provide a verifier. Public services

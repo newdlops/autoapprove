@@ -4,6 +4,15 @@ public struct CodexAccountTransitionTarget: Equatable, Sendable {
     public var home: String
     public var executable: String
     public var witnesses: [CodexAccountTransitionWitness]
+    // Transient and local to a single login change. This is neither a server
+    // attestation nor part of the target's membership identity.
+    final class Signatures: Sendable {
+        let verify = CodexOfficialExecutable.operationVerifier()
+    }
+    fileprivate(set) var signatures: Signatures?
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.home == rhs.home && lhs.executable == rhs.executable && lhs.witnesses == rhs.witnesses
+    }
     public init(home: String, executable: String, witnesses: [CodexAccountTransitionWitness] = []) {
         self.home = home; self.executable = executable; self.witnesses = witnesses
     }
@@ -121,6 +130,12 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
 @MainActor public final class CodexAccountTransitionCoordinator {
     public private(set) var state: CodexAccountTransitionState
     public let target: CodexAccountTransitionTarget
+    private var signatures: CodexAccountTransitionTarget.Signatures?
+    private var operationTarget: CodexAccountTransitionTarget {
+        var copy = target
+        copy.signatures = signatures
+        return copy
+    }
     private let services: CodexAccountTransitionServices
     private let save: (CodexAccountTransitionState) throws -> Void
     private let changed: (CodexAccountTransitionState) -> Void
@@ -142,9 +157,17 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
     }
     public func check(now: Date = Date(), loginRequestID: String? = nil,preStoppedGoals:[CodexAccountTransitionThread]=[], inputsDrained: () -> Bool = { true }) async {
         guard !checking else { return }
-        checking = true; defer { checking = false }
+        checking = true
+        defer {
+            checking = false
+            if !state.held || state.phase == .review || Task.isCancelled { signatures = nil }
+        }
         do {
             let explicitLogin = loginRequestID != nil && loginRequestID != state.loginRequestID
+            if signatures == nil || !state.held || explicitLogin || state.phase == .review {
+                signatures = .init()
+            }
+            let target = operationTarget
             let idleCheck = !state.held && !explicitLogin && (preStoppedGoals.isEmpty || loginRequestID != nil)
             let observe = state.held && state.restartReserved ? (services.observeAfterRestart ?? services.observe)
                 : idleCheck ? (services.observeForIdleCheck ?? services.observe) : services.observe
@@ -291,7 +314,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 if !newlyActive.isEmpty {
                     state.since = now
                     state.phase = .waiting
-                    let server = state.serverID, interrupt = services.interrupt, target = self.target
+                    let server = state.serverID, interrupt = services.interrupt
                     let started = Date()
                     var iterator = newlyActive.makeIterator()
                     var failure: Error?
@@ -425,7 +448,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         var next = state
         next.phase = .cancelled
         next.detail = "나머지 자동 전환을 중지했습니다. 이미 중단한 작업은 대기 상태로 유지합니다."
-        try save(next); state = next; changed(state)
+        try save(next); state = next; signatures = nil; changed(state)
     }
     func requireReview(_ detail: String) throws {
         state.phase = .review; state.detail = detail
@@ -453,7 +476,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         let originals = continuations
         let pending = originals.filter { state.resumeReservations?[$0.id] == nil && state.resumeResults?[$0.id] == nil }
         let roots = Set(state.threads.compactMap { $0.subagent?.rootThreadID })
-        var originalTarget = target
+        var originalTarget = operationTarget
         originalTarget.witnesses = state.witnesses
         state.phase = .resuming
         typealias Completion = (String, Result<CodexAccountContinuationResult, Error>)

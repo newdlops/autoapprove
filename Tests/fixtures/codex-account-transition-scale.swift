@@ -7,7 +7,8 @@ import Foundation
             try await run(loseAcknowledgement: loseAcknowledgement)
         }
         try await checkPolling()
-        print("Verified 32 sessions, bounded concurrent stops and resumes, paced waits, family ordering and persisted recovery")
+        try await checkSignatureBoundaries()
+        print("Verified 32 sessions, bounded concurrent stops and resumes, scoped signatures, paced waits, family ordering and persisted recovery")
     }
 
     @MainActor private static func run(loseAcknowledgement: Bool) async throws {
@@ -99,16 +100,29 @@ import Foundation
         }
         var reads = 0, restarts = 0, stops = Set<String>(), resumed = Set<String>()
         var inFlight = Set<String>(), overlap = Set<String>()
-        let services = CodexAccountTransitionServices(observe: { _ in
+        var signatures: CodexAccountTransitionTarget.Signatures?
+        func checkScope(_ request: CodexAccountTransitionTarget) {
+            precondition(request == target && target.signatures == nil)
+            if signatures == nil { signatures = request.signatures }
+            precondition(signatures != nil && request.signatures === signatures)
+        }
+        let services = CodexAccountTransitionServices(observe: { request in
+            checkScope(request)
             reads += 1
             return .init(savedAccount: "new", serverAccount: restarts == 0 ? "old" : "new",
                          serverID: restarts == 0 ? "before" : "after", threads: restarts == 0 ? threads : [])
-        }, interrupt: { _, _, id, _ in
+        }, interrupt: { request, _, id, _ in
+            checkScope(request)
             precondition(stops.insert(id).inserted)
-        }, restart: { _, _ in
+        }, restart: { request, _ in
+            checkScope(request)
             precondition(stops.count == ids.count && !threads.contains(where: \.active))
             restarts += 1
-        }, verify: { _, _, _ in 0 }, resume: { _, _, thread, _ in
+        }, verify: { request, _, _ in
+            checkScope(request)
+            return 0
+        }, resume: { request, _, thread, _ in
+            checkScope(request)
             let id = thread.id
             let peers: Set<String> = ["a", "b"].contains(id) ? ["a", "b"] : ["e", "f"].contains(id) ? ["e", "f"] : [id]
             precondition(resumed.insert(id).inserted && inFlight.isSubset(of: peers))
@@ -137,5 +151,32 @@ import Foundation
         }
         precondition(engine.codexAccountTransitionStates[home]?.phase == .complete && restarts == 1)
         precondition(resumed == Set(ids) && overlap == ["a", "b", "e", "f"])
+    }
+
+    @MainActor private static func checkSignatureBoundaries() async throws {
+        let target = CodexAccountTransitionTarget(home: "/fixture", executable: "/fixture/codex")
+        var scopes = [CodexAccountTransitionTarget.Signatures]()
+        var fail = false
+        let services = CodexAccountTransitionServices(observe: { request in
+            guard let scope = request.signatures else { preconditionFailure("Missing signature scope") }
+            scopes.append(scope)
+            if fail { throw AppError.message("Fixture unavailable") }
+            return .init(savedAccount: "new", serverAccount: "old", serverID: "original", threads: [])
+        }, interrupt: { _, _, _, _ in preconditionFailure() },
+           restart: { _, _ in preconditionFailure() }, verify: { _, _, _ in preconditionFailure() })
+        let controller = CodexAccountTransitionCoordinator(target: target, services: services, save: { _ in })
+        let login = UUID().uuidString
+        await controller.check(loginRequestID: login)
+        try controller.cancel()
+        await controller.check(loginRequestID: UUID().uuidString)
+        precondition(scopes.count == 2 && scopes[0] !== scopes[1])
+        fail = true
+        await controller.check()
+        precondition(controller.state.phase == .review && scopes[1] === scopes[2])
+        await controller.check()
+        precondition(scopes[2] !== scopes[3], "A review must revalidate the executable")
+        let restored = CodexAccountTransitionCoordinator(target: target, state: controller.state, services: services, save: { _ in })
+        await restored.check()
+        precondition(scopes[3] !== scopes[4] && restored.target.signatures == nil)
     }
 }
