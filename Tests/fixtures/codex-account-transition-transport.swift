@@ -35,7 +35,12 @@ import Foundation
         }
         if mode == "reject" {
             do { _ = try await service.observe(target) }
-            catch { print("{\"rejected\":true}"); return }
+            catch {
+                guard !error.localizedDescription.contains("private-fixture-error") else {
+                    throw AppError.message("History rejection exposed the raw server message")
+                }
+                print("{\"rejected\":true}"); return
+            }
             throw AppError.message("Malformed or unsupported server was accepted")
         }
         let observed = try await service.observe(target)
@@ -49,7 +54,11 @@ import Foundation
               observed.threads.count == 2, Set(observed.threads.map(\.id)).count == 2 else {
             throw AppError.message("Account or complete loaded membership differs")
         }
-        if mode == "cancel-interrupt" {
+        if mode == "observe" {
+            guard observed.threads.allSatisfy({ !$0.active && $0.turnID == "turn-" + $0.id && $0.turnStatus == "completed" }) else {
+                throw AppError.message("The recovered history must identify the actual latest turn")
+            }
+        } else if mode == "cancel-interrupt" {
             try Data("delay".utf8).write(to: URL(fileURLWithPath: target.home).appendingPathComponent("delay-version"))
             let thread = observed.threads.first(where: \.active)!
             let task = Task { try await service.interrupt(target, observed.serverID, thread.id, thread.turnID!) }

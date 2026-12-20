@@ -107,6 +107,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
     public var resumeServerID:String?
     public var resumeReservations:[String:String]?
     public var resumeResults:[String:CodexAccountContinuationResult]?
+    var unavailableHistoryCount: Int?
     public var held: Bool { [.stopping, .waiting, .restarting, .reconnecting, .resuming, .review].contains(phase) }
     var waitingBeforeRestart: Bool {
         [.review, .stopping, .waiting].contains(phase) && !restartReserved &&
@@ -463,8 +464,17 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 let result = try await resume(originalTarget, observed, original, receipt)
                 state.resumeResults = (state.resumeResults ?? [:]).merging([original.id:result]) { _, new in new }
             } catch {
-                if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: original.id) }
-                failure = failure ?? error
+                if let unsent = error as? CodexTransitionNotSent,
+                   let rejection = unsent.cause as? CodexControlRPCError, rejection.isTurnHistoryRejection {
+                    // The new login and original clients are already verified. The
+                    // bounded history read failed before any write. Keep this work
+                    // stopped without re-arming it on every coordinator poll.
+                    state.resumeResults = (state.resumeResults ?? [:]).merging([original.id: .skipped]) { _, new in new }
+                    state.unavailableHistoryCount = (state.unavailableHistoryCount ?? 0) + 1
+                } else {
+                    if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: original.id) }
+                    failure = failure ?? error
+                }
             }
             try persist()
         }
@@ -481,7 +491,9 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         let resumed = results.values.filter { $0 != .skipped }.count, skipped = results.count - resumed
         let unresolved = originals.count - results.count
         state.detail = "새 로그인으로 기존 창 \(state.verified)개 연결 · 중단 작업 \(resumed)개 이어가기 완료"
-        if skipped > 0 { state.detail += " · 상태가 바뀐 작업 \(skipped)개 유지" }
+        let unavailable = min(skipped, state.unavailableHistoryCount ?? 0)
+        if skipped > unavailable { state.detail += " · 상태가 바뀐 작업 \(skipped - unavailable)개 유지" }
+        if unavailable > 0 { state.detail += " · 기록을 확인할 수 없어 작업 \(unavailable)개는 재개하지 않았습니다. 해당 대화에서 확인해주세요." }
         if unresolved > 0 { state.detail += " · 작업 \(unresolved)개는 재개 응답을 확인하지 못했습니다. 해당 대화에서 확인해주세요." }
         try persist()
     }

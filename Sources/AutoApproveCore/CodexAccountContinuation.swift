@@ -41,15 +41,15 @@ enum CodexAccountContinuationLocal {
         if (row["status"] as? JSONObject)?["type"] as? String=="notLoaded" {
             // Load only the exact original persisted thread, after checking
             // that its last turn and Goal still belong to the stopped work.
-            let page=try connection.request("thread/turns/list",["threadId":original.id,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"],classifyError:true)
-            guard let turns=page["data"] as? [JSONObject],turns.count<=1,
-                  turns.first?["id"] as? String==original.turnID,
-                  turns.first==nil || ["completed","interrupted","failed"].contains(turns.first?["status"] as? String ?? "") else{return .skipped}
-            guard original.goal?.status == .active || turns.first?["status"] as? String=="interrupted" else{return .skipped}
+            let turn = try connection.latestTurn(threadID: original.id, summary: row)
+            guard turn?["id"] as? String == original.turnID,
+                  turn == nil || ["completed","interrupted","failed"].contains(turn?["status"] as? String ?? "") else{return .skipped}
+            guard original.goal?.status == .active || turn?["status"] as? String=="interrupted" else{return .skipped}
             var goal=try CodexGoalTransport.decode(connection.request("thread/goal/get",["threadId":original.id]),threadID:original.id)
             if let value=goal,let stored=try? CodexGoalTransport.readDatabase(home:target.home,threadID:original.id),sameGoal(value,stored) {goal?.instanceID=stored.instanceID}
             guard goalMatches(goal) else{return .skipped}
             try verifyConnection()
+            willMutate()
             let loaded=try connection.request("thread/resume",["threadId":original.id,"excludeTurns":true])
             guard let value=loaded["thread"] as? JSONObject,try sameThread(value),
                   (value["status"] as? JSONObject)?["type"] as? String=="idle" else{return .skipped}

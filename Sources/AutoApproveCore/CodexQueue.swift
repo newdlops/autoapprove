@@ -312,6 +312,43 @@ final class CodexQueueConnection {
             return result
         }
     }
+    /// Only repeat this metadata read. An interrupt, resume or other write must
+    /// never be replayed just because history was temporarily unavailable.
+    func latestTurn(threadID: String, summary: JSONObject, allowUnmaterializedIdle: Bool = false) throws -> JSONObject? {
+        func read() throws -> JSONObject? {
+            let page = try request("thread/turns/list", [
+                "threadId": threadID, "limit": 1, "itemsView": "notLoaded", "sortDirection": "desc"
+            ], classifyError: true)
+            guard let rows = page["data"] as? [JSONObject], rows.count <= 1 else {
+                throw AppError.message("최근 작업 기록을 확인하지 못했습니다.")
+            }
+            return rows.first
+        }
+        do {
+            return try read()
+        } catch let error as CodexControlRPCError where error.isTurnHistoryRejection {
+            guard !error.isEphemeralHistory, summary["ephemeral"] as? Bool != true,
+                  !error.isFirstMessageRejection || error.isUnmaterialized(threadID),
+                  summary["id"] as? String == threadID,
+                  let state = (summary["status"] as? JSONObject)?["type"] as? String,
+                  ["idle", "active", "systemError", "notLoaded"].contains(state) else { throw error }
+            try Task.checkCancellation()
+            let response = try request("thread/read", ["threadId": threadID, "includeTurns": false])
+            let fields: Set<String> = ["id", "status", "ephemeral", "threadSource", "parentThreadId", "source",
+                                       "cwd", "path", "modelProvider", "canAcceptDirectInput"]
+            guard let fresh = response["thread"] as? JSONObject,
+                  NSDictionary(dictionary: summary.filter { fields.contains($0.key) })
+                    .isEqual(to: fresh.filter { fields.contains($0.key) }) else {
+                throw AppError.message("기록을 확인하는 동안 대화나 실행 상태가 바뀌었습니다. 현재 작업을 확인한 뒤 다시 시도해주세요.")
+            }
+            // Only the exact first-message rejection for this twice-idle
+            // conversation can stand in for an empty history.
+            if allowUnmaterializedIdle && state == "idle" && error.isUnmaterialized(threadID) { return nil }
+            try Task.checkCancellation()
+            guard let turn = try read(), let id = turn["id"] as? String, !id.isEmpty, id.utf8.count <= 256 else { throw error }
+            return turn
+        }
+    }
     private func send(_ object: JSONObject) throws { try frame(1, JSONSerialization.data(withJSONObject: object)) }
     private func frame(_ opcode: UInt8, _ payload: Data) throws {
         let mask = (0..<4).map { _ in UInt8.random(in: 0...255) }
@@ -422,8 +459,27 @@ package struct CodexControlRPCError: LocalizedError {
     let method: String
     let code: Int
     let reason: String
-    package var errorDescription: String? { "Codex 제어 요청 \(method)이 거절되었습니다. 현재 대화 상태를 다시 확인해주세요. (\(code))" }
+    package var errorDescription: String? {
+        if isTurnHistoryRejection {
+            if isEphemeralHistory {
+                return "기록을 조회할 수 없는 임시 대화가 열려 있습니다. 임시 작업이 끝난 뒤 다시 시도해주세요. (-32600)"
+            }
+            if isFirstMessageRejection {
+                return "Codex가 첫 메시지의 기록을 아직 만들지 않았습니다. 대화가 준비된 뒤 다시 시도해주세요. (-32600)"
+            }
+            return "Codex에서 최근 작업 기록을 확인하지 못했습니다. 대화가 준비된 뒤 다시 시도해주세요. (-32600)"
+        }
+        return "Codex 제어 요청 \(method)이 거절되었습니다. 현재 대화 상태를 다시 확인해주세요. (\(code))"
+    }
+    var isTurnHistoryRejection: Bool { method == "thread/turns/list" && code == -32600 }
+    var isEphemeralHistory: Bool {
+        isTurnHistoryRejection && reason == "ephemeral threads do not support thread/turns/list"
+    }
+    private static let firstMessageSuffix = " is not materialized yet; thread/turns/list is unavailable before first user message"
+    var isFirstMessageRejection: Bool {
+        isTurnHistoryRejection && reason.hasSuffix(Self.firstMessageSuffix)
+    }
     func isUnmaterialized(_ threadID: String) -> Bool {
-        method == "thread/turns/list" && code == -32600 && reason == "thread \(threadID) is not materialized yet; thread/turns/list is unavailable before first user message"
+        isFirstMessageRejection && reason == "thread \(threadID)" + Self.firstMessageSuffix
     }
 }

@@ -289,15 +289,7 @@ enum CodexAccountTransitionLocal {
             for id in rows {
                 guard UUID(uuidString: id) != nil, ids.insert(id).inserted, ids.count <= 1000 else { throw AppError.message("실행 대화 목록이 중복되거나 지원 범위를 넘었습니다.") }
                 let metadata=try connection.request("thread/read",["threadId":id,"includeTurns":false])
-                if let row=metadata["thread"] as? JSONObject,row["id"] as? String==id,
-                   row["ephemeral"] as? Bool==true,row["threadSource"] as? String=="thread_title",
-                   let status=(row["status"] as? JSONObject)?["type"] as? String,["active","idle","systemError","notLoaded"].contains(status) {
-                    // Official TUI title generation has neither paginated
-                    // turns nor retained history. The daemon lifecycle owns
-                    // cancelling this internal job; it is not a user session.
-                    // Unknown/user ephemeral threads still fail closed below.
-                    continue
-                }
+                if let row = metadata["thread"] as? JSONObject, isTemporaryHelper(row, id: id) { continue }
                 threads.append(try thread(connection, id: id,metadata:metadata,home:target.home,allowSubagent:true))
             }
             cursor = try nextCursor(page)
@@ -305,6 +297,17 @@ enum CodexAccountTransitionLocal {
         } while cursor != nil
         guard try identity(target,runtime:runtime) == before else { throw AppError.message("계정 확인 중 공통 서버가 바뀌었습니다.") }
         return .init(savedAccount: saved, serverAccount: current, serverID: before, threads: threads.sorted { $0.id < $1.id })
+    }
+    // The TUI runs recaps and titles in temporary threads without turn history.
+    // Never generalize this exception to saved, child or user conversations.
+    static func isTemporaryHelper(_ row: JSONObject, id: String) -> Bool {
+        guard row["id"] as? String == id,
+              let ephemeral = row["ephemeral"] as? NSNumber, CFGetTypeID(ephemeral) == CFBooleanGetTypeID(), ephemeral.boolValue,
+              let source = row["threadSource"] as? String, ["system", "thread_title"].contains(source),
+              row["path"] == nil || row["path"] is NSNull,
+              row["parentThreadId"] == nil || row["parentThreadId"] is NSNull,
+              let status = (row["status"] as? JSONObject)?["type"] as? String else { return false }
+        return ["active", "idle", "systemError", "notLoaded"].contains(status)
     }
     static func nextCursor(_ page: JSONObject) throws -> String? {
         guard let value = page["nextCursor"], !(value is NSNull) else { return nil }
@@ -413,22 +416,9 @@ enum CodexAccountTransitionLocal {
               let status = (row["status"] as? JSONObject)?["type"] as? String, ["active", "idle", "systemError"].contains(status) else {
             throw AppError.message("대화의 실행 상태를 확인하지 못했습니다. 연결 상태가 불명확해 전환을 보류했습니다.")
         }
-        let turns: JSONObject
-        do {
-            turns = try connection.request("thread/turns/list", ["threadId": id, "limit": 1, "itemsView": "notLoaded", "sortDirection": "desc"], classifyError: true)
-        } catch let error as CodexControlRPCError where status == "idle" && error.isUnmaterialized(id) {
-            // Official Codex rejects history before the first user message.
-            // Confirm idle again: never hide an active turn or another error.
-            let fresh = try connection.request("thread/read", ["threadId": id, "includeTurns": false])
-            guard let row = fresh["thread"] as? JSONObject, row["id"] as? String == id,
-                  (row["status"] as? JSONObject)?["type"] as? String == "idle" else {
-                throw AppError.message("빈 대화 확인 중 작업이 시작됐습니다. 현재 상태를 다시 확인해주세요.")
-            }
-            turns = ["data": [JSONObject]()]
-        }
-        guard let latest = turns["data"] as? [JSONObject], latest.count <= 1 else { throw AppError.message("현재 실행 차례를 확인하지 못했습니다.") }
+        let latest = try connection.latestTurn(threadID: id, summary: row, allowUnmaterializedIdle: true)
         var turnID: String?
-        if let turn = latest.first {
+        if let turn = latest {
             guard let value = turn["id"] as? String, !value.isEmpty, value.utf8.count <= 256,
                   let turnStatus = turn["status"] as? String,
                   (status == "active" ? turnStatus == "inProgress" : ["completed", "interrupted", "failed"].contains(turnStatus)) else {
@@ -442,7 +432,7 @@ enum CodexAccountTransitionLocal {
             // terminal last turn and a fresh dormant read are both required;
             // in-progress/stale error snapshots remain a restart barrier.
             let fresh=try connection.request("thread/read",["threadId":id,"includeTurns":false])
-            guard latest.count==1,let row=fresh["thread"] as? JSONObject,row["id"] as? String==id,
+            guard latest != nil,let row=fresh["thread"] as? JSONObject,row["id"] as? String==id,
                   let freshStatus=(row["status"] as? JSONObject)?["type"] as? String,["idle","systemError"].contains(freshStatus) else {
                 throw AppError.message("오류 대화의 종료를 확인하는 중 상태가 바뀌었습니다. 새 작업은 중단하지 않았습니다.")
             }
@@ -481,7 +471,7 @@ enum CodexAccountTransitionLocal {
         }
         if !child,let home,let current=goal,let stored=try? CodexGoalTransport.readDatabase(home:home,threadID:id),
            stored.createdAt==current.createdAt,stored.objective==current.objective,stored.tokenBudget==current.tokenBudget {goal?.instanceID=stored.instanceID}
-        return .init(id: id, turnID: turnID, active: status == "active", blocker: blocker,continuable:continuable,cwd:cwd,modelProvider:provider,goal:goal,turnStatus:latest.first?["status"] as? String,subagent:owner)
+        return .init(id: id, turnID: turnID, active: status == "active", blocker: blocker,continuable:continuable,cwd:cwd,modelProvider:provider,goal:goal,turnStatus:latest?["status"] as? String,subagent:owner)
     }
 
     static func subagentOwner(_ connection:CodexQueueConnection,row:JSONObject) throws ->CodexAccountTransitionSubagent {

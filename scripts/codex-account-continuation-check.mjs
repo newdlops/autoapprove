@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {execFileSync,spawn} from 'node:child_process';
-import {mkdtemp,mkdir,rm,symlink,writeFile,chmod} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,rm,symlink,writeFile,chmod} from 'node:fs/promises';
 import {unlinkSync,symlinkSync} from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -13,6 +13,11 @@ const directory=await mkdtemp('/private/tmp/aa-account-continue-'),cli=directory
 const ids=[1,2,3].map(v=>'00000000-0000-4000-8000-'+String(v).padStart(12,'0'));
 const offscreen=process.argv.includes('--offscreen'),mode=process.argv.find(v=>v.startsWith('--race='))?.slice(7),lostAck=process.argv.includes('--lost-ack'),servers=[],clients=new Set();
 const active=[true,true,false],turns=['turn-1','turn-2','turn-3'];
+const rejectHistoryOnce=process.argv.includes('--reject-history-once');
+const rejectHistoryAlways=process.argv.includes('--reject-history-always'),lostLoadAck=process.argv.includes('--lost-load-ack');
+if(rejectHistoryOnce||rejectHistoryAlways||lostLoadAck)assert.ok(offscreen&&!mode,'Use --offscreen with no other race');
+assert.ok(!(rejectHistoryAlways&&(rejectHistoryOnce||lostLoadAck||lostAck)));
+let offscreenHistoryReads=0,retainedChecked=false;
 let slowInventoryReads = process.argv.includes('--slow-inventory') ? 3 : 0;
 let child,goalStatus='active',hydrated=!offscreen,goalPauses=0,goalResumes=0,ordinaryResumes=0,loads=0,raced=false;
 const goal=status=>({threadId:ids[0],objective:raced&&mode==='goal'?'Replacement user Goal':'Finish the owned task',status,createdAt:raced&&mode==='goal'?200:100,updatedAt:100,tokenBudget:20000,tokensUsed:200,timeUsedSeconds:12});
@@ -31,7 +36,7 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
   const server=http.createServer(),websocket=new ws.wsServer({noServer:true});servers.push({server,websocket});
   server.on('upgrade',(request,socket,head)=>websocket.handleUpgrade(request,socket,head,c=>websocket.emit('connection',c)));
   websocket.on('connection',socket=>{
-   const seen=new Set();let resumeConnection=false;
+   const seen=new Set();
    clients.add(socket);socket.on('close',()=>clients.delete(socket));
    socket.on('message',bytes=>{
     const m=JSON.parse(bytes.toString());if(m.method==='initialized')return;
@@ -39,18 +44,35 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
     if(serverNumber===1&&mode==='completed'&&index===1&&m.method==='thread/read'&&!seen.has('accountSession/list')){
      raced=true;active[1]=false;
     }
-    if(serverNumber===2&&m.method==='thread/read'&&seen.has('accountSession/list')&&!seen.has('thread/loaded/list')){
-     resumeConnection=true;
-     if(index===0&&mode&&!raced){raced=true;if(mode==='turn')turns[0]='new-user-turn';if(mode==='server'){unlinkSync(directory+'/app-server-control/app-server-control.sock');symlinkSync(directory+'/daemon-3.sock',directory+'/app-server-control/app-server-control.sock');}}
+    // Account verification opens a separate connection. Inject changes on the
+    // next per-thread read after the retained inventory has been checked.
+    if(serverNumber===2&&m.method==='thread/read'&&!seen.has('thread/loaded/list')){
+     if(retainedChecked&&index===0&&mode&&mode!=='completed'&&!raced){
+      raced=true;
+      if(mode==='turn')turns[0]='new-user-turn';
+      if(mode==='server'){
+       unlinkSync(directory+'/app-server-control/app-server-control.sock');
+       symlinkSync(directory+'/daemon-3.sock',directory+'/app-server-control/app-server-control.sock');
+      }
+     }
+     if(index===2)retainedChecked=true;
     }
     seen.add(m.method);
     const row=()=>({id,source:'cli',threadSource:'user',ephemeral:false,parentThreadId:null,cwd:directory,modelProvider:'fixture',status:{type:serverNumber===2&&offscreen&&index===1&&!hydrated?'notLoaded':active[index]?'active':'idle'}});
     switch(m.method){
      case 'initialize':result={userAgent:'fixture'};break;
-     case 'accountSession/list':result=mode==='account'&&resumeConnection?{...account,sessions:[{...account.sessions[0],userId:'changed-user'}]}:account;break;
+     case 'accountSession/list':result=mode==='account'&&raced?{...account,sessions:[{...account.sessions[0],userId:'changed-user'}]}:account;break;
      case 'thread/loaded/list':result={data:ids.filter((_,i)=>!(serverNumber===2&&offscreen&&i===1&&!hydrated)),nextCursor:null};break;
      case 'thread/read':assert.ok(index>=0);result={thread:row()};break;
-     case 'thread/turns/list':result={data:[{id:turns[index],status:active[index]?'inProgress':index===2||mode==='completed'&&index===1?'completed':'interrupted'}],nextCursor:null};break;
+     case 'thread/turns/list':
+      if(serverNumber===2&&offscreen&&index===1&&!hydrated){
+       assert.equal(m.params.itemsView,'notLoaded');
+       offscreenHistoryReads++;
+       if(rejectHistoryAlways||(rejectHistoryOnce&&offscreenHistoryReads===1)){
+        socket.send(JSON.stringify({id:m.id,error:{code:-32600,message:'history temporarily unavailable'}}));return;
+       }
+      }
+      result={data:[{id:turns[index],status:active[index]?'inProgress':index===2||mode==='completed'&&index===1?'completed':'interrupted'}],nextCursor:null};break;
      case 'thread/queue/list':result={data:raced&&mode==='queue'&&index===0?[{id:'new-user-queued-input'}]:[],nextCursor:null};break;
      case 'thread/backgroundTerminals/list':result={data:[],nextCursor:null};break;
      case 'thread/goal/get':result={goal:index===0?goal(goalStatus):index===2?{...goal('paused'),threadId:id,objective:'Already paused control',createdAt:100}:null};break;
@@ -60,7 +82,9 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
       else {assert.equal(m.params.status,'active');assert.equal(serverNumber,2);goalResumes++;goalStatus='active';active[0]=true;turns[0]='resumed-goal';}
       result={goal:goal(goalStatus)};break;
      case 'turn/interrupt':assert.ok(index===0||index===1);assert.equal(m.params.turnId,turns[index]);active[index]=false;result={};break;
-     case 'thread/resume':assert.equal(serverNumber,2);assert.equal(index,1);assert.equal(active[index],false);assert.equal(m.params.model,undefined);assert.equal(m.params.cwd,undefined);hydrated=true;loads++;result={thread:row()};break;
+     case 'thread/resume':assert.equal(serverNumber,2);assert.equal(index,1);assert.equal(active[index],false);assert.equal(m.params.model,undefined);assert.equal(m.params.cwd,undefined);loads++;
+      if(lostLoadAck){socket.close();return;}
+      hydrated=true;result={thread:row()};break;
      case 'turn/start':
       assert.equal(serverNumber,2);assert.equal(index,1);assert.equal(active[index],false);assert.ok(hydrated);assert.equal(m.params.input.length,1);assert.ok(m.params.input[0].text.length>0);assert.match(m.params.clientUserMessageId,/^[a-f0-9-]{36}$/i);
       assert.equal(m.params.model,undefined);assert.equal(m.params.cwd,undefined);ordinaryResumes++;active[index]=true;turns[index]='resumed-ordinary';if(lostAck){socket.close();return;}result={turn:{id:turns[index],status:'inProgress',items:[]}};break;
@@ -76,12 +100,16 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(directory+'/daemon-'+serverNumber+'.sock',resolve);});
  }
  await symlink(directory+'/daemon-1.sock',directory+'/app-server-control/app-server-control.sock');
- const blocked=['account','server'].includes(mode),scenario=blocked?'blocked':lostAck?'lost-ack':mode==='completed'?'completed':mode?'skip':'normal';
+ const blocked=['account','server'].includes(mode),scenario=rejectHistoryAlways?'history':lostLoadAck?'lost-load':blocked?'blocked':lostAck?'lost-ack':mode==='completed'?'completed':mode?'skip':'normal';
  child=spawn(directory+'/check',[directory,cli,scenario],{env:{HOME:directory,ZDOTDIR:directory,PATH:'/usr/bin:/bin'},stdio:['ignore','pipe','pipe']});let output='',error='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>error+=c);
  const status=await new Promise(resolve=>child.once('exit',resolve));assert.equal(status,0,error.slice(0,1800));
- assert.equal(JSON.parse(output).verified,true);assert.equal(goalPauses,1);assert.equal(goalResumes,blocked||mode&&mode!=='completed'?0:1);assert.equal(ordinaryResumes,blocked||mode==='completed'?0:1);assert.equal(loads,offscreen&&mode!=='completed'?1:0);
+ assert.equal(JSON.parse(output).verified,true);assert.equal(goalPauses,1);assert.equal(goalResumes,blocked||mode&&mode!=='completed'?0:1);assert.equal(ordinaryResumes,blocked||mode==='completed'||rejectHistoryAlways||lostLoadAck?0:1);
+ assert.equal(loads,offscreen&&mode!=='completed'&&!blocked&&!rejectHistoryAlways?1:0);
+ assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n');
  assert.equal(slowInventoryReads, 0);
- console.log(JSON.stringify({verified:true,goalResumes,ordinaryResumes,idlePausedControlUntouched:!active[2],offscreen,mode,lostAck,loads,noConfigOverrides:true,noDuplicateOnRestore:true}));
+ if(mode)assert.ok(raced,'The selected race must occur');
+ if(rejectHistoryOnce||rejectHistoryAlways)assert.equal(offscreenHistoryReads,2);
+ console.log(JSON.stringify({verified:true,goalResumes,ordinaryResumes,idlePausedControlUntouched:!active[2],offscreen,mode,lostAck,lostLoadAck,loads,offscreenHistoryReads,rejectHistoryAlways,noConfigOverrides:true,noDuplicateOnRestore:true}));
 }finally{
  if(child&&child.exitCode===null)child.kill();for(const socket of clients)socket.terminate();for(const {server,websocket} of servers){websocket.close();server.close();}await rm(directory,{recursive:true,force:true});
 }

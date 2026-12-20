@@ -65,9 +65,23 @@ import Foundation
         guard coordinator.state.phase == (review ? .review:.complete) else {throw AppError.message("Owned continuation did not reach its expected final state: "+coordinator.state.detail)}
         let fresh=try await services.observe(target)
         let wanted=scenario=="skip" ? Set(before.threads.filter{$0.active && $0.goal?.status != .active}.map(\.id)):
-            scenario=="completed" ? Set(before.threads.filter{$0.goal?.status == .active}.map(\.id)):active
+            ["completed","history","lost-load"].contains(scenario) ? Set(before.threads.filter{$0.goal?.status == .active}.map(\.id)):active
+        if scenario == "history" || scenario == "lost-load" {
+            guard let ordinary = before.threads.first(where: { $0.active && $0.goal == nil }),
+                  continuationCalls[ordinary.id] == 1, !coordinator.state.held else {
+                throw AppError.message("A single unavailable conversation must not hold or replay the group")
+            }
+            if scenario == "history" {
+                guard saved?.resumeResults?[ordinary.id] == .skipped,
+                      saved?.detail.contains("기록을 확인할 수 없어 작업 1개는 재개하지 않았습니다") == true else {
+                    throw AppError.message("The skipped conversation must be recorded and reported")
+                }
+            } else if saved?.resumeResults?[ordinary.id] != nil || saved?.resumeReservations?[ordinary.id] == nil {
+                throw AppError.message("A lost load acknowledgement must keep its reservation")
+            }
+        }
         if scenario != "blocked" {
-            guard Set(fresh.threads.filter(\.active).map(\.id))==wanted else {throw AppError.message("Interrupted Goal and ordinary conversation must both be active after reconnection")}
+            guard Set(fresh.threads.filter(\.active).map(\.id))==wanted else {throw AppError.message("Unexpected active conversations after reconnection in \(scenario)")}
         }
         guard fresh.threads.filter({idle.contains($0.id)}).allSatisfy({!$0.active && $0.goal?.status == .paused}) else {throw AppError.message("Originally idle paused Goal must stay idle")}
         if official {
