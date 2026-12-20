@@ -2074,11 +2074,16 @@ extension ApprovalEngine {
             await observation.waitForChange(timeout:0)
             while !Task.isCancelled, let self {
                 let revision = self.codexAccountTransitionSignal.revision
+                let phases = self.codexAccountTransitionStates.mapValues(\.phase)
                 await self.checkCodexAccountTransitions()
                 if self.codexAccountTransitionSignal.revision != revision { continue }
                 if self.codexAccountTransitionHeld || !self.codexAccountTransitionEnabled {
-                    let needsFollowup = self.codexAccountTransitionStates.values.contains { $0.held && $0.phase != .review }
-                    await observation.waitForChange(timeout: needsFollowup ? 2 : 30)
+                    // A completed step can be verified immediately. Still take the
+                    // full discovery and input-drain barriers on the next pass.
+                    // Unchanged waits and review holds must not spin.
+                    let pending = self.codexAccountTransitionStates.filter { $0.value.held && $0.value.phase != .review }
+                    if pending.contains(where: { phases[$0.key] != $0.value.phase }) { continue }
+                    await observation.waitForChange(timeout: pending.isEmpty ? 30 : 2)
                     continue
                 }
                 // Only compare credential-file metadata between full checks. A native login

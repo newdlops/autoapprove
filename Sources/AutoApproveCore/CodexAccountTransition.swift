@@ -451,32 +451,56 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         }
         var failure: Error?
         let originals = continuations
-        for original in originals where state.resumeReservations?[original.id] == nil && state.resumeResults?[original.id] == nil {
-            try Task.checkCancellation()
-            let receipt = UUID().uuidString
-            state.phase = .resuming
-            state.resumeReservations = (state.resumeReservations ?? [:]).merging([original.id:receipt]) { _, new in new }
-            state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
-            try persist()
-            var originalTarget = target
-            originalTarget.witnesses = state.witnesses
-            do {
-                let result = try await resume(originalTarget, observed, original, receipt)
-                state.resumeResults = (state.resumeResults ?? [:]).merging([original.id:result]) { _, new in new }
-            } catch {
-                if let unsent = error as? CodexTransitionNotSent,
-                   let rejection = unsent.cause as? CodexControlRPCError, rejection.isTurnHistoryRejection {
-                    // The new login and original clients are already verified. The
-                    // bounded history read failed before any write. Keep this work
-                    // stopped without re-arming it on every coordinator poll.
-                    state.resumeResults = (state.resumeResults ?? [:]).merging([original.id: .skipped]) { _, new in new }
-                    state.unavailableHistoryCount = (state.unavailableHistoryCount ?? 0) + 1
-                } else {
-                    if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: original.id) }
-                    failure = failure ?? error
+        let pending = originals.filter { state.resumeReservations?[$0.id] == nil && state.resumeResults?[$0.id] == nil }
+        let roots = Set(state.threads.compactMap { $0.subagent?.rootThreadID })
+        var originalTarget = target
+        originalTarget.witnesses = state.witnesses
+        state.phase = .resuming
+        typealias Completion = (String, Result<CodexAccountContinuationResult, Error>)
+        try await withThrowingTaskGroup(of: Completion.self) { group in
+            var next = 0, running = 0
+            var resumingGoals = false
+            while next < pending.count || running > 0 {
+                while next < pending.count && running < 4 {
+                    try Task.checkCancellation()
+                    let original = pending[next]
+                    // Keep parent/child work in order, and drain Goal changes
+                    // before starting plain turns (and vice versa).
+                    let isolated = original.subagent != nil || roots.contains(original.id)
+                    let goal = original.goal?.status == .active
+                    if running > 0 && (isolated || goal != resumingGoals) { break }
+                    let receipt = UUID().uuidString
+                    state.resumeReservations = (state.resumeReservations ?? [:]).merging([original.id:receipt]) { _, new in new }
+                    state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
+                    try persist()
+                    group.addTask { @MainActor [originalTarget] in
+                        do { return (original.id, .success(try await resume(originalTarget, observed, original, receipt))) }
+                        catch { return (original.id, .failure(error)) }
+                    }
+                    running += 1
+                    next += 1
+                    resumingGoals = goal
+                    if isolated { break }
                 }
+                guard let (id, outcome) = try await group.next() else { break }
+                running -= 1
+                switch outcome {
+                case .success(let result):
+                    state.resumeResults = (state.resumeResults ?? [:]).merging([id:result]) { _, new in new }
+                case .failure(let error):
+                    if let unsent = error as? CodexTransitionNotSent,
+                       let rejection = unsent.cause as? CodexControlRPCError, rejection.isTurnHistoryRejection {
+                        // Do not re-arm a rejected history read on every poll.
+                        state.resumeResults = (state.resumeResults ?? [:]).merging([id: .skipped]) { _, new in new }
+                        state.unavailableHistoryCount = (state.unavailableHistoryCount ?? 0) + 1
+                    } else {
+                        if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: id) }
+                        failure = failure ?? error
+                    }
+                }
+                state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
+                try persist()
             }
-            try persist()
         }
         let results = state.resumeResults ?? [:]
         if originals.contains(where: { results[$0.id] == nil && state.resumeReservations?[$0.id] == nil }) {

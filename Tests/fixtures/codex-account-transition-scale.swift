@@ -1,12 +1,13 @@
 import Foundation
-import AutoApproveCore
+@testable import AutoApproveCore
 
 @main struct AccountTransitionScaleCheck {
     @MainActor static func main() async throws {
         for loseAcknowledgement in [false, true] {
             try await run(loseAcknowledgement: loseAcknowledgement)
         }
-        print("Verified 32 sessions, bounded concurrent stops, safe retries, persisted recovery and independent continuations")
+        try await checkPolling()
+        print("Verified 32 sessions, bounded concurrent stops and resumes, paced waits, family ordering and persisted recovery")
     }
 
     @MainActor private static func run(loseAcknowledgement: Bool) async throws {
@@ -17,6 +18,7 @@ import AutoApproveCore
         var journal = CodexAccountTransitionState()
         var calls: [String: Int] = [:], resumptions: [String: Int] = [:]
         var inFlight = 0, peak = 0, restartAttempts = 0, restarts = 0, verifications = 0
+        var resuming = Set<String>(), peakResumes = 0
         var restored = false
         let failure = AppError.message("fixture transport failure")
         let services = CodexAccountTransitionServices(
@@ -45,6 +47,10 @@ import AutoApproveCore
                 return verifications == 1 ? windows.count - 1 : windows.count
             }, resume: { _, _, original, receipt in
                 precondition(journal.resumeReservations?[original.id] == receipt)
+                precondition(resuming.insert(original.id).inserted)
+                peakResumes = max(peakResumes, resuming.count)
+                defer { resuming.remove(original.id) }
+                try await Task.sleep(for: .milliseconds(original.id == ids[0] ? 10 : 2))
                 resumptions[original.id, default: 0] += 1
                 if original.id == ids[0], resumptions[original.id] == 1 { throw CodexTransitionNotSent(cause: failure) }
                 if loseAcknowledgement, original.id == ids[1] { throw failure }
@@ -66,10 +72,70 @@ import AutoApproveCore
             if controller.state.phase == .complete { break }
         }
         precondition(restored && peak == 4 && restartAttempts == 2 && restarts == 1 && verifications == 2)
+        precondition(peakResumes == 4 && resuming.isEmpty)
         precondition(calls[ids[0]] == 2 && resumptions[ids[0]] == 2)
         precondition(ids.dropFirst().allSatisfy { calls[$0] == 1 && resumptions[$0] == 1 })
         precondition(journal.verified == ids.count && journal.resumeResults?.count == (loseAcknowledgement ? 31 : 32))
         precondition(journal.phase == .complete && !journal.held)
         if loseAcknowledgement { precondition(journal.detail.contains("작업 1개는 재개 응답")) }
+    }
+
+    /// Drive the real poller. A pending stop must wait for a signal or timer,
+    /// but no fixed delay belongs between successfully verified phases.
+    @MainActor private static func checkPolling() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/aa-switch-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(directory: root)
+        try paths.prepare()
+        let home = try CodexAccountTransitionTarget.canonicalHome(root.path)
+        let store = try AuditStore(path: paths.database)
+        try store.set("codexAccountTransitionEnabled", "true")
+        let target = CodexAccountTransitionTarget(home: home, executable: "/fixture/codex")
+        let ids = ["a", "b", "c", "d", "e", "f", "g"]
+        var threads = ids.map { CodexAccountTransitionThread(id: $0, turnID: "turn-" + $0, active: true, continuable: true) }
+        threads[3].subagent = .init(rootThreadID: "c", parentThreadID: "c", rootCwd: home)
+        for i in 3...5 {
+            threads[i].goal = .init(threadId: ids[i], objective: "owned", status: .active, createdAt: 1, updatedAt: 1)
+        }
+        var reads = 0, restarts = 0, stops = Set<String>(), resumed = Set<String>()
+        var inFlight = Set<String>(), overlap = Set<String>()
+        let services = CodexAccountTransitionServices(observe: { _ in
+            reads += 1
+            return .init(savedAccount: "new", serverAccount: restarts == 0 ? "old" : "new",
+                         serverID: restarts == 0 ? "before" : "after", threads: restarts == 0 ? threads : [])
+        }, interrupt: { _, _, id, _ in
+            precondition(stops.insert(id).inserted)
+        }, restart: { _, _ in
+            precondition(stops.count == ids.count && !threads.contains(where: \.active))
+            restarts += 1
+        }, verify: { _, _, _ in 0 }, resume: { _, _, thread, _ in
+            let id = thread.id
+            let peers: Set<String> = ["a", "b"].contains(id) ? ["a", "b"] : ["e", "f"].contains(id) ? ["e", "f"] : [id]
+            precondition(resumed.insert(id).inserted && inFlight.isSubset(of: peers))
+            if id == "d" { precondition(resumed.contains("c")) }
+            inFlight.insert(id)
+            if inFlight.count > 1 { overlap.formUnion(inFlight) }
+            defer { inFlight.remove(id) }
+            try await Task.sleep(for: .milliseconds(10))
+            return thread.goal == nil ? .conversation : .goal
+        })
+        let engine = try ApprovalEngine(paths: paths, processReader: { [] }, codexAccountTransitions: services,
+                                        codexAccountTargets: { _ in [target] })
+        defer { engine.stop() }
+        engine.startCodexAccountTransitionPolling()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while reads < 2 && .now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(reads == 2 && stops.count == ids.count && restarts == 0, "An unchanged stop must not busy-poll")
+        for i in threads.indices {
+            threads[i].active = false
+            threads[i].goal?.status = .paused
+        }
+        engine.codexAccountTransitionSignal.notify()
+        while engine.codexAccountTransitionStates[home]?.phase != .complete && .now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        precondition(engine.codexAccountTransitionStates[home]?.phase == .complete && restarts == 1)
+        precondition(resumed == Set(ids) && overlap == ["a", "b", "e", "f"])
     }
 }
