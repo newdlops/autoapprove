@@ -36,7 +36,7 @@ private struct AccountTransitionPreview: View {
         state.reservations = Dictionary(uniqueKeysWithValues: (0..<12).map { ("thread-\($0)", "turn-\($0)") })
         state.restartReserved = [.restarting, .reconnecting, .resuming, .complete].contains(phase); state.verified = [.resuming,.complete].contains(phase) ? 24 : 12
         switch phase {
-        case .waiting: state.detail = "모든 작업 중단 확인 · 대기 입력이 남아 서버 전환을 기다립니다. 원래 Codex의 메시지 대기열을 확인해주세요."
+        case .waiting: state.detail = "현재 작업의 정상 종료를 기다립니다. 다음 대화는 아직 중단하지 않았습니다."
         case .reconnecting: state.detail = "새 계정과 기존 대화 재연결 확인 중 · 12/24개"
         case .resuming: state.detail = "전환으로 중단한 작업 이어가기 · 12/24개"
         case .complete: state.detail = "새 로그인으로 기존 창 24개 연결 · 중단 작업 12개 이어가기 완료. 원래 대기 중이던 대화는 유지합니다."

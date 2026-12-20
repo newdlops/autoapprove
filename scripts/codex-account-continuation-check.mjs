@@ -14,6 +14,10 @@ const ids=[1,2,3].map(v=>'00000000-0000-4000-8000-'+String(v).padStart(12,'0'));
 const offscreen=process.argv.includes('--offscreen'),mode=process.argv.find(v=>v.startsWith('--race='))?.slice(7),lostAck=process.argv.includes('--lost-ack'),servers=[],clients=new Set();
 const active=[true,true,false],turns=['turn-1','turn-2','turn-3'];
 const rejectHistoryOnce=process.argv.includes('--reject-history-once');
+const queueMode=process.argv.find(v=>v.startsWith('--queue='))?.slice(8);
+if(queueMode)assert.ok(['retained','late','unavailable','incomplete','all'].includes(queueMode)&&!mode);
+const queueReads=[0,0,0];
+const pending={id:'pending',input:[{type:'text',text:'private-queue-fixture'}]};
 const rejectHistoryAlways=process.argv.includes('--reject-history-always'),lostLoadAck=process.argv.includes('--lost-load-ack');
 if(rejectHistoryOnce||rejectHistoryAlways||lostLoadAck)assert.ok(offscreen&&!mode,'Use --offscreen with no other race');
 assert.ok(!(rejectHistoryAlways&&(rejectHistoryOnce||lostLoadAck||lostAck)));
@@ -73,7 +77,18 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
        }
       }
       result={data:[{id:turns[index],status:active[index]?'inProgress':index===2||mode==='completed'&&index===1?'completed':'interrupted'}],nextCursor:null};break;
-     case 'thread/queue/list':result={data:raced&&mode==='queue'&&index===0?[{id:'new-user-queued-input'}]:[],nextCursor:null};break;
+     case 'thread/queue/list':
+      assert.equal(serverNumber,2,'Only check input for a continuation after switching');
+      assert.equal(m.params.limit,1);
+      queueReads[index]++;
+      if(index===1&&queueMode==='unavailable'){
+       socket.send(JSON.stringify({id:m.id,error:{code:-32600,message:'queue unavailable'}}));return;
+      }
+      if(index===1&&queueMode==='incomplete'){result={data:[],nextCursor:'more'};break;}
+      const queued = queueMode==='all' || (raced&&mode==='queue'&&index===0) ||
+       (index===1&&(queueMode==='retained'||(queueMode==='late'&&queueReads[index]>1)));
+      result={data:queued?[pending]:[],nextCursor:null};
+      break;
      case 'thread/backgroundTerminals/list':result={data:[],nextCursor:null};break;
      case 'thread/goal/get':result={goal:index===0?goal(goalStatus):index===2?{...goal('paused'),threadId:id,objective:'Already paused control',createdAt:100}:null};break;
      case 'thread/goal/set':
@@ -100,16 +115,25 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(directory+'/daemon-'+serverNumber+'.sock',resolve);});
  }
  await symlink(directory+'/daemon-1.sock',directory+'/app-server-control/app-server-control.sock');
- const blocked=['account','server'].includes(mode),scenario=rejectHistoryAlways?'history':lostLoadAck?'lost-load':blocked?'blocked':lostAck?'lost-ack':mode==='completed'?'completed':mode?'skip':'normal';
+ const blocked=['account','server'].includes(mode);
+ const scenario=queueMode ? (queueMode==='all'?'queued-all':'queued') :
+  rejectHistoryAlways?'history':lostLoadAck?'lost-load':blocked?'blocked':lostAck?'lost-ack':mode==='completed'?'completed':mode?'skip':'normal';
  child=spawn(directory+'/check',[directory,cli,scenario],{env:{HOME:directory,ZDOTDIR:directory,PATH:'/usr/bin:/bin'},stdio:['ignore','pipe','pipe']});let output='',error='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>error+=c);
  const status=await new Promise(resolve=>child.once('exit',resolve));assert.equal(status,0,error.slice(0,1800));
- assert.equal(JSON.parse(output).verified,true);assert.equal(goalPauses,1);assert.equal(goalResumes,blocked||mode&&mode!=='completed'?0:1);assert.equal(ordinaryResumes,blocked||mode==='completed'||rejectHistoryAlways||lostLoadAck?0:1);
- assert.equal(loads,offscreen&&mode!=='completed'&&!blocked&&!rejectHistoryAlways?1:0);
+ assert.equal(JSON.parse(output).verified,true);
+ assert.equal(goalPauses,1);
+ assert.equal(goalResumes,blocked||mode&&mode!=='completed'||queueMode==='all'?0:1);
+ assert.equal(ordinaryResumes,blocked||mode==='completed'||rejectHistoryAlways||lostLoadAck||queueMode?0:1);
+ assert.equal(loads,offscreen&&mode!=='completed'&&!blocked&&!rejectHistoryAlways&&(!queueMode||queueMode==='late')?1:0);
+ if(queueMode){
+  assert.equal(queueReads[1],queueMode==='late'?2:1);
+  assert.equal(queueReads[2],0,'Leave the originally idle thread alone');
+ }
  assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n');
  assert.equal(slowInventoryReads, 0);
  if(mode)assert.ok(raced,'The selected race must occur');
  if(rejectHistoryOnce||rejectHistoryAlways)assert.equal(offscreenHistoryReads,2);
- console.log(JSON.stringify({verified:true,goalResumes,ordinaryResumes,idlePausedControlUntouched:!active[2],offscreen,mode,lostAck,lostLoadAck,loads,offscreenHistoryReads,rejectHistoryAlways,noConfigOverrides:true,noDuplicateOnRestore:true}));
+ console.log(JSON.stringify({verified:true,goalResumes,ordinaryResumes,idlePausedControlUntouched:!active[2],offscreen,mode,queueMode,queueReads,lostAck,lostLoadAck,loads,offscreenHistoryReads,rejectHistoryAlways,noConfigOverrides:true,noDuplicateOnRestore:true}));
 }finally{
  if(child&&child.exitCode===null)child.kill();for(const socket of clients)socket.terminate();for(const {server,websocket} of servers){websocket.close();server.close();}await rm(directory,{recursive:true,force:true});
 }

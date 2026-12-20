@@ -12,6 +12,16 @@ enum CodexAccountContinuationLocal {
             throw AppError.message("전환으로 중단한 원래 작업과 재개 기록을 확인하지 못했습니다.")
         }
         let connection=try CodexQueueConnection(home:target.home,requestScopedDeadline:true)
+        // A cold resume can itself dispatch a persisted submission. Only add
+        // our own continuation when Codex confirms there is no user input.
+        // An unavailable queue affects this continuation alone.
+        func queueIsEmpty() -> Bool {
+            do {
+                let page = try connection.request("thread/queue/list", ["threadId": original.id, "limit": 1])
+                guard let rows = page["data"] as? [JSONObject], rows.isEmpty else { return false }
+                return try CodexAccountTransitionLocal.nextCursor(page) == nil
+            } catch { return false }
+        }
         func verifyConnection() throws {try verifyAccount(target,runtime:runtime,expected:expected,account:account)}
         func sameThread(_ row:JSONObject) throws -> Bool {
             guard row["id"] as? String==original.id,row["cwd"] as? String==original.cwd,
@@ -47,7 +57,7 @@ enum CodexAccountContinuationLocal {
             guard original.goal?.status == .active || turn?["status"] as? String=="interrupted" else{return .skipped}
             var goal=try CodexGoalTransport.decode(connection.request("thread/goal/get",["threadId":original.id]),threadID:original.id)
             if let value=goal,let stored=try? CodexGoalTransport.readDatabase(home:target.home,threadID:original.id),sameGoal(value,stored) {goal?.instanceID=stored.instanceID}
-            guard goalMatches(goal) else{return .skipped}
+            guard goalMatches(goal), queueIsEmpty() else{return .skipped}
             try verifyConnection()
             willMutate()
             let loaded=try connection.request("thread/resume",["threadId":original.id,"excludeTurns":true])
@@ -59,7 +69,7 @@ enum CodexAccountContinuationLocal {
             guard value.continuable==true,value.cwd==original.cwd,value.modelProvider==original.modelProvider,
                   value.subagent==original.subagent,
                   !value.active,value.turnID==original.turnID,value.blocker==nil,goalMatches(value.goal) else{return nil}
-            guard original.goal?.status == .active || value.turnStatus=="interrupted" else{return nil}
+            guard original.goal?.status == .active || value.turnStatus=="interrupted", queueIsEmpty() else{return nil}
             return value
         }
         guard try current() != nil else{return .skipped}

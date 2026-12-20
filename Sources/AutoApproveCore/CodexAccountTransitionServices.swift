@@ -93,7 +93,7 @@ extension CodexAccountTransitionServices {
                           fresh.serverAccount == expected.serverAccount,
                           fresh.savedAccount != nil, fresh.serverAccount != fresh.savedAccount || expected.loginRefreshRequested,
                           fresh.threads == expected.threads, fresh.threads.allSatisfy({ !$0.active && $0.blocker == nil }) else {
-                        throw AppError.message("서버 전환 직전 계정·작업·대기 입력이 바뀌었습니다. 전환을 보류했습니다.")
+                        throw AppError.message("서버 전환 직전 계정이나 작업 상태가 바뀌었습니다. 전환을 보류했습니다.")
                     }
                     for witness in target.witnesses {
                         guard CodexAccountTransitionLocal.sameProcess(witness),
@@ -437,14 +437,15 @@ enum CodexAccountTransitionLocal {
                 throw AppError.message("오류 대화의 종료를 확인하는 중 상태가 바뀌었습니다. 새 작업은 중단하지 않았습니다.")
             }
         }
-        var blocker: String?
-        for (method, reason) in [("thread/queue/list", "대기 입력"), ("thread/backgroundTerminals/list", "백그라운드 작업")] {
-            let page = try connection.request(method, ["threadId": id, "limit": 1])
-            guard let data = page["data"] as? [JSONObject], data.count <= 1 else { throw AppError.message("대기 입력·백그라운드 작업을 확인하지 못했습니다.") }
-            let next = try nextCursor(page)
-            guard !data.isEmpty || next == nil else { throw AppError.message("대기 작업 목록이 불완전합니다.") }
-            if !data.isEmpty { blocker = reason == "백그라운드 작업" ? reason : blocker ?? reason }
+        // Codex persists queued submissions by thread. They neither run on the
+        // old server nor belong in its restart checks, even if the queue changes.
+        let page = try connection.request("thread/backgroundTerminals/list", ["threadId": id, "limit": 1])
+        guard let data = page["data"] as? [JSONObject], data.count <= 1 else {
+            throw AppError.message("백그라운드 작업을 확인하지 못했습니다.")
         }
+        let next = try nextCursor(page)
+        guard !data.isEmpty || next == nil else { throw AppError.message("백그라운드 작업 목록이 불완전합니다.") }
+        var blocker: String? = data.isEmpty ? nil : "백그라운드 작업"
         let parent=row["parentThreadId"] as? String
         let child=allowSubagent && parent.map({UUID(uuidString:$0) != nil && $0 != id}) == true
         let owner=child && row["canAcceptDirectInput"] as? Bool==false ? try subagentOwner(connection,row:row):nil

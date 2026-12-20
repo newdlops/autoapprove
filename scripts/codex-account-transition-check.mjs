@@ -116,7 +116,8 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
  await symlink(directory+'/daemon.sock',directory+'/app-server-control/app-server-control.sock');
  async function run(action){child=spawn(directory+'/check',[directory,cli,action],{env:{HOME:directory,ZDOTDIR:directory,PATH:'/usr/bin:/bin'},stdio:['ignore','pipe','pipe']});let output='',error='';child.stdout.on('data',c=>output+=c);child.stderr.on('data',c=>error+=c);const status=await new Promise(resolve=>child.once('exit',resolve));assert.equal(status,0,error);return JSON.parse(output);}
  assert.equal((await run('interrupt')).verified,true);assert.equal(interrupts,1);
- for(const value of ['queue','background','goal']){mode=value;assert.equal((await run('block')).blocked,true);}
+ for(const value of ['background','goal']){mode=value;assert.equal((await run('block')).blocked,true);}
+ mode='queue';assert.equal((await run('restart')).verified,true,'Queued input must not prevent a restart');
  mode='goal';assert.equal((await run('quiesce')).verified,true);assert.equal(goalPauses,1);
  mode='background';assert.equal((await run('quiesce')).verified,true);assert.equal(backgroundStops,1);assert.equal(interrupts,1,'Idle Goals/background jobs must not send a fake turn interrupt');
  for(const value of ['goal-race','queue-goal','queue-background']){
@@ -126,7 +127,7 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
  }
  mode='empty';assert.equal((await run('restart')).verified,true);
  mode='system-error';assert.equal((await run('restart')).verified,true,'A failed dormant conversation must allow login recovery');
- mode='system-error-queue';assert.equal((await run('block')).blocked,true);
+ mode='system-error-queue';assert.equal((await run('restart')).verified,true,'Queued input must not prevent login recovery');
  for(const value of ['housekeeping','housekeeping-system']){
   mode=value;assert.equal((await run('restart')).verified,true,'Temporary title and recap jobs must allow restart');
   assert.equal(helperHistoryReads,0,'The daemon does not support history for temporary jobs');
@@ -148,10 +149,10 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
  // A successful all-idle barrier is the only route to the official lifecycle.
  mode='idle';assert.equal((await run('restart')).verified,true);
  mode='signed-out';assert.equal((await run('restart')).verified,true,'A validated signed-out server must recover using the saved login');
- assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n'.repeat(6));
+ assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n'.repeat(8));
  mode='active';assert.equal((await run('cancel-interrupt')).cancelled,true);assert.equal(interrupts,1,'Cancellation during inspection must not stop a user turn');
  assert.equal(refusals,0,'Account observers must not consume original TUI approval callbacks');
- assert.ok(methods.every(m=>['initialize','initialized','accountSession/list','thread/loaded/list','thread/read','thread/turns/list','thread/queue/list','thread/backgroundTerminals/list','thread/backgroundTerminals/terminate','thread/goal/get','thread/goal/set','turn/interrupt'].includes(m)));
+ assert.ok(methods.every(m=>['initialize','initialized','accountSession/list','thread/loaded/list','thread/read','thread/turns/list','thread/backgroundTerminals/list','thread/backgroundTerminals/terminate','thread/goal/get','thread/goal/set','turn/interrupt'].includes(m)));
  assert.deepEqual(quiescenceFailures,[],'Quiescence state/queue races');
  const settledInterruptChecks=[];
  for(const [suffix,accepted]of [['idle',true],['lag',true],['queue',true],['history-once',true],['history-persistent',false],['changed-turn',false],['missing-turn',false],['still-active',false],['reactivated',false],['background',false],['unknown-status',false],['wrong-code',false],['wrong-reason',false],['changed-server',false]]){
@@ -164,7 +165,8 @@ for await(const line of readline.createInterface({input:process.stdin})){const m
   if(suffix.startsWith('history-'))assert.equal(settlementHistoryReads,2,'Read only twice after a stop: '+suffix);
   settledInterruptChecks.push(suffix);
  }
- assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n'.repeat(6),'Interrupt settlement must never restart a server');
+ assert.equal(await readFile(directory+'/restart.log','utf8'),'restart\n'.repeat(8),'Interrupt settlement must never restart a server');
+ assert.ok(!methods.some(method=>method.startsWith('thread/queue/')),'Switching must not read or mutate a thread queue');
 
- console.log(JSON.stringify({verified:true,checks:['saved metadata from owned stdio helper','complete loaded pagination','temporary title and recap isolation','bounded same-thread history recovery','exact normal interrupt','queue/background/goal barriers','unknown/malformed/repeated pages fail closed','one official restart after fresh idle barrier','signed-out server accepts saved login','observer preserves original approval callbacks','no resume, prompt or terminal input'],settledInterruptChecks,interrupts}));
+ console.log(JSON.stringify({verified:true,checks:['saved metadata from owned stdio helper','complete loaded pagination','temporary title and recap isolation','bounded same-thread history recovery','exact normal interrupt','queued input allowed, background and Goal checks retained','unknown/malformed/repeated pages fail closed','one official restart after fresh idle barrier','signed-out server accepts saved login','observer preserves original approval callbacks','no resume, prompt or terminal input'],settledInterruptChecks,interrupts}));
 } finally {if(child&&child.exitCode===null)child.kill();for(const socket of clients)socket.terminate();websocket.close();server.close();await rm(directory,{recursive:true,force:true});}

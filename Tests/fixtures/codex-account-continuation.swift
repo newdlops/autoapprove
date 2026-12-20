@@ -64,8 +64,20 @@ import Foundation
         }
         guard coordinator.state.phase == (review ? .review:.complete) else {throw AppError.message("Owned continuation did not reach its expected final state: "+coordinator.state.detail)}
         let fresh=try await services.observe(target)
-        let wanted=scenario=="skip" ? Set(before.threads.filter{$0.active && $0.goal?.status != .active}.map(\.id)):
-            ["completed","history","lost-load"].contains(scenario) ? Set(before.threads.filter{$0.goal?.status == .active}.map(\.id)):active
+        let wanted: Set<String>
+        switch scenario {
+        case "queued-all": wanted = []
+        case "skip": wanted = Set(before.threads.filter { $0.active && $0.goal?.status != .active }.map(\.id))
+        case "completed", "history", "lost-load", "queued": wanted = Set(before.threads.filter { $0.goal?.status == .active }.map(\.id))
+        default: wanted = active
+        }
+        if scenario.hasPrefix("queued") {
+            guard let saved, !saved.held, saved.restartReserved,
+                  saved.resumeResults?.values.filter({$0 == .skipped}).count == active.count - wanted.count,
+                  !String(decoding:try JSONEncoder().encode(saved),as:UTF8.self).contains("private-queue-fixture") else {
+                throw AppError.message("Queued input must remain private and suppress only the affected continuation")
+            }
+        }
         if scenario == "history" || scenario == "lost-load" {
             guard let ordinary = before.threads.first(where: { $0.active && $0.goal == nil }),
                   continuationCalls[ordinary.id] == 1, !coordinator.state.held else {
@@ -108,6 +120,6 @@ import Foundation
                 throw AppError.message("Every interrupted conversation must receive exactly one continuation, including after coordinator restoration")
             }
         }
-        print("{\"verified\":true,\"resumedWork\":2,\"idleControl\":1}")
+        print("{\"verified\":true,\"resumedWork\":\(wanted.count),\"idleControl\":1}")
     }
 }
