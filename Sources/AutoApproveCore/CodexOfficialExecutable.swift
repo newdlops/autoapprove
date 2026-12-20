@@ -93,9 +93,21 @@ enum CodexOfficialExecutable {
     }
     private static let inspectedSignatures = CodexInspectionCache<CodexCLIContext.Identity, Bool>()
     static func verifyForInspection(_ path: String) throws {
+        try verifyUnchanged(path, using: inspectedSignatures)
+    }
+
+    /// A transition step resolves the CLI, the selected package and the daemon's
+    /// reported path. Often all three refer to the very same file. Start with
+    /// an empty cache for every step, even after a successful UI inspection.
+    static func operationVerifier() -> @Sendable (String) throws -> Void {
+        let verified = CodexInspectionCache<CodexCLIContext.Identity, Bool>()
+        return { try verifyUnchanged($0, using: verified) }
+    }
+
+    private static func verifyUnchanged(_ path: String, using cache: CodexInspectionCache<CodexCLIContext.Identity, Bool>) throws {
         let changed = AppError.message("조회 중 Codex 실행 파일이 바뀌었습니다.")
         guard let identity = CodexCLIContext.Identity(path) else { throw changed }
-        _ = try inspectedSignatures.get(identity) {
+        _ = try cache.get(identity) {
             try verify(path)
             guard CodexCLIContext.Identity(path) == identity else { throw changed }
             return true

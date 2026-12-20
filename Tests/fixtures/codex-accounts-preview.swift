@@ -135,8 +135,19 @@ private struct FixtureApp:App {
     let home:String
     private var account:CodexAccountInspection? {
         guard kind.hasPrefix("account-") else{return nil}
-        let comparison:CodexAccountInspection.Comparison=kind=="account-different" ? .different:kind=="account-signed-out" ? .signedOut:.same
-        return .init(home:home,identity:.init(provider:kind=="account-signed-out" ? "로그인되지 않음":"ChatGPT",email:kind=="account-signed-out" ? nil:String(repeating:"long-account.",count:5)+"@example.test",plan:kind=="account-signed-out" ? nil:"pro",authenticated:kind != "account-signed-out"),comparison:comparison,connectedSessions:3,observedAt:Date(timeIntervalSince1970:1793721600))
+        let out=CodexServerAccountIdentity(provider:"로그인되지 않음",authenticated:false)
+        let live=CodexServerAccountIdentity(provider:"ChatGPT",email:String(repeating:"long-account.",count:5)+"@example.test",plan:"pro")
+        let saved=CodexServerAccountIdentity(provider:"ChatGPT",email:"next@example.test")
+        let comparison:CodexAccountInspection.Comparison
+        switch kind {
+        case "account-different","account-saved-out":comparison = .different
+        case "account-signed-out":comparison = .signedOut
+        case "account-no-server","account-no-saved":comparison = .unverified
+        default:comparison = .same
+        }
+        return .init(home:home,identity:kind=="account-no-server" ? nil:kind=="account-signed-out" ? out:live,
+                     savedIdentity:kind=="account-no-saved" ? nil:["account-signed-out","account-saved-out"].contains(kind) ? out:comparison == .same ? live:saved,
+                     comparison:comparison,connectedSessions:3,observedAt:Date(timeIntervalSince1970:1793721600))
     }
     var body:some View {
         let server:CodexManagedServerStatus? = kind.hasPrefix("server-") ? {
@@ -153,7 +164,7 @@ private struct FixtureApp:App {
             ? .init(id:"synthetic",home:home,phase:kind,url:kind=="waiting" ? "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&code_challenge="+String(repeating:"A",count:43)+"&code_challenge_method=S256&state=synthetic-preview":nil,message:kind=="succeeded" ? "이 Mac에서 로그인했습니다.":"로그인을 완료하지 못했습니다. 다시 로그인해주세요.") : nil
         CodexAccountsLayout(close:{}) {
             Text("이 Mac에서 실행 중인 Codex의 로그인과 세션 연결을 관리합니다.")
-            CodexLoginContent(homes:[fixtureHomes[0],home],selected:.constant(home),loading:kind=="loading",job:job,disabled:kind=="transition" || kind=="server-preparing",error:kind=="failed" ? "실행 중인 Codex 연결을 확인하지 못했습니다. 연결을 다시 확인하거나 선택한 홈으로 로그인할 수 있습니다.":nil,transitionEnabled:true,begin:{},cancel:{},open:{_ in},reconnect:{},canReconnect:server?.phase == .running || (!["empty","failed"].contains(kind) && server==nil),connectedCount:server == nil && !["empty","failed"].contains(kind) ? 3:0,refreshTargets:{},serverStatus:server,preparingServer:kind=="server-preparing",prepareServer:{},checkingServer:kind=="server-checking",inspection:account,inspectionError:kind=="account-error" ? "계정 확인을 완료하지 못했습니다. 마지막 확인 계정은 유지합니다. 잠시 뒤 다시 확인해주세요.":nil,checkingAccount:kind=="account-pending",inspectionStale:["account-error","account-pending"].contains(kind),inspectAccount:{})
+            CodexLoginContent(homes:[fixtureHomes[0],home],selected:.constant(home),loading:kind=="loading",job:job,disabled:kind=="transition" || kind=="server-preparing",error:kind=="failed" ? "실행 중인 Codex 연결을 확인하지 못했습니다. 연결을 다시 확인하거나 선택한 홈으로 로그인할 수 있습니다.":nil,transitionEnabled:true,begin:{},cancel:{},open:{_ in},reconnect:{},canReconnect:server?.phase == .running || (!["empty","failed"].contains(kind) && server==nil),connectedCount:server == nil && !["empty","failed"].contains(kind) ? 3:0,refreshTargets:{},serverStatus:server,preparingServer:kind=="server-preparing",prepareServer:{},checkingServer:kind=="server-checking",inspection:account,inspectionError:kind=="account-error" ? "계정 확인을 완료하지 못했습니다. 마지막 확인 계정은 유지합니다. 잠시 뒤 다시 확인해주세요.":nil,checkingAccount:["account-pending","preview"].contains(kind),inspectionStale:["account-error","account-pending"].contains(kind),inspectAccount:{},reconnecting:kind=="transition",previewIdentity:kind=="preview" ? .init(provider:"ChatGPT",email:"live@example.test",plan:"pro"):nil)
             Divider()
             if kind.hasPrefix("server-") {CodexSessionAttachmentStatus(detail:"기존 세션 3개 연결 대기\n• server · ttys001: 작업 실행 중 · 완료 후 자동 연결\n• api · ttys002: 원본 셸 확인 필요\n• client · ttys003: Terminal·iTerm 화면 연결 필요 · Mac 연결 설정에서 연결해주세요")}
             CodexAccountTransitionSettings(enabled:kind=="transition",busy:kind=="transition",states:kind=="transition-complete" ? ["synthetic":{var state=CodexAccountTransitionState();state.phase = .complete;state.detail="새 로그인으로 서버 전환 · 기존 창 1개 재연결을 확인했습니다.";state.verified=1;return state}()]:[:],notice:kind=="empty" ? "관리형 Codex 서버 연결을 아직 확인하지 못했습니다. 실행 중인 Codex를 유지하고 연결을 다시 확인해주세요.":nil,error:nil,setEnabled:{_ in},check:{},cancel:{_ in})
@@ -171,7 +182,7 @@ private struct FixtureApp:App {
             }
             print("PASS default login label before account groups load")
             _=NSApplication.shared
-            let kinds=["connected","loading","empty","waiting","succeeded","failed","transition","server-stopped","server-missing","server-unsupported","server-ready-empty","server-unavailable","server-preparing","server-disabled","transition-complete","account-same","account-different","account-pending","account-error","account-signed-out","server-checking"]
+            let kinds=["connected","loading","empty","waiting","succeeded","failed","transition","server-stopped","server-missing","server-unsupported","server-ready-empty","server-unavailable","server-preparing","server-disabled","transition-complete","account-same","account-different","account-pending","account-error","account-signed-out","server-checking","account-saved-out","account-no-saved","account-no-server","preview"]
             for kind in kinds {for dark in [false,true] {
                 let host=NSHostingView(rootView:Snapshot(kind:kind,home:fixtureHomes[1]).background(Color(nsColor:.windowBackgroundColor)).environment(\.colorScheme,dark ? .dark:.light))
                 host.frame=NSRect(x:0,y:0,width:600,height:660);host.appearance=NSAppearance(named:dark ? .darkAqua:.aqua)

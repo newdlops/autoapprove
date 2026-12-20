@@ -15,6 +15,8 @@ private struct CodexAccountLoginPresentation:Identifiable {
     @State private var standaloneMove:CodexStandaloneSession?
     @State private var detachPresentation:CodexAccountLoginPresentation?
     @State private var loading=false
+    @State private var reconnecting=false
+    @State private var observedAt:Date?
     @State private var accountHome: String?
     @State private var expanded = false
     @State private var refreshRequest = UUID()
@@ -42,11 +44,17 @@ private struct CodexAccountLoginPresentation:Identifiable {
         }
         DisclosureGroup("로그인 계정 및 서버 설정", isExpanded: $expanded) {
             if expanded {
-                CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held,
+                CodexSessionAccountContent(account:account,loading:loading,error:error,disabled:busy || held || reconnecting,
                     refresh:{refreshRequest = UUID()},login:{if let account {loginPresentation = .init(account:account)}},reconnect:{
-                        guard let account else{return}
+                        guard let account,!reconnecting else{return}
+                        reconnecting=true
                         Task {
-                            do {_ = try await verifiedTargets(account);try await engine.reconnectCodexLogin(home:account.target.home)}
+                            defer {reconnecting=false}
+                            do {
+                                _ = try await verifiedTargets(account)
+                                try await engine.reconnectCodexLogin(home:account.target.home)
+                                refreshRequest=UUID()
+                            }
                             catch {self.error=error.localizedDescription}
                         }
                     },changeGroup:{
@@ -54,7 +62,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
                         else if let standalone {standaloneMove=standalone}
                     },standalone:standalone,makeIndependent:{if let account {detachPresentation = .init(account:account)}},
                     serverLink:serverLink,serverLinkError:serverLinkError,linkingServer:linkingServer,
-                    verifyServerLink:{verifyServerLink()})
+                    verifyServerLink:{verifyServerLink()},observedAt:observedAt,reconnecting:reconnecting)
                     .padding(.horizontal,24).padding(.vertical,12)
                     .task(id: windowVisible && expanded ? refreshRequest : nil) {
                         guard windowVisible && expanded else { return }
@@ -84,16 +92,16 @@ private struct CodexAccountLoginPresentation:Identifiable {
                             refreshRequest = UUID()
                         }
                     }
-                    .sheet(item:$movePresentation) {presentation in
+                    .sheet(item:$movePresentation,onDismiss:{refreshRequest=UUID()}) {presentation in
                         CodexSessionMoveView(engine:engine,source:presentation.account,close:{movePresentation=nil})
                     }
-                    .sheet(item:$standaloneMove) {source in
+                    .sheet(item:$standaloneMove,onDismiss:{refreshRequest=UUID()}) {source in
                         CodexSessionMoveView(engine:engine,standalone:source,close:{standaloneMove=nil})
                     }
-                    .sheet(item:$detachPresentation) {presentation in
+                    .sheet(item:$detachPresentation,onDismiss:{refreshRequest=UUID()}) {presentation in
                         CodexSessionDetachView(engine:engine,source:presentation.account,close:{detachPresentation=nil})
                     }
-                    .sheet(item:$loginPresentation) {presentation in
+                    .sheet(item:$loginPresentation,onDismiss:{refreshRequest=UUID()}) {presentation in
                             let account = self.account.flatMap { $0.target.home == presentation.account.target.home ? $0 : nil } ?? presentation.account
                             VStack(alignment:.leading,spacing:16) {
                                 HStack {Text(account.individual ? "이 세션의 Codex 계정":"공유 Codex 계정").font(.title2.weight(.semibold));Spacer();Button("완료"){loginPresentation=nil}.keyboardShortcut(.cancelAction)}
@@ -103,7 +111,11 @@ private struct CodexAccountLoginPresentation:Identifiable {
                                             .fixedSize(horizontal:false,vertical:true)
                                         CodexLoginSettings(accounts:engine.agentAccounts,targets:{try await verifiedTargets(account)},
                                             transitionEnabled:engine.codexAccountTransitionEnabled,transitionBusy:busy || held,completed:{refreshRequest = UUID()},startLogin:engine.startCodexBrowserLogin,preferredHome:account.target.home,
-                                            reconnect:{try await engine.reconnectCodexLogin(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)})
+                                            reconnect:{home in
+                                                _ = try await verifiedTargets(account)
+                                                try await engine.reconnectCodexLogin(home:home)
+                                            },inspectAccount:{try await engine.inspectCodexAccount(home:$0)},
+                                            transitionStates:engine.codexAccountTransitionStates)
                                             .id(account.serverPID)
                                         Divider()
                                         CodexAccountTransitionSettings(enabled:engine.codexAccountTransitionEnabled,busy:busy,
@@ -125,7 +137,7 @@ private struct CodexAccountLoginPresentation:Identifiable {
         do {
             let value=try await engine.codexSessionAccount(sessionID:sessionID)
             guard isCurrent() else { return }
-            accountHome=value.target.home;account=value;standalone=nil;error=nil
+            accountHome=value.target.home;account=value;standalone=nil;error=nil;observedAt=Date()
             if serverLink?.sessionID != value.sessionID || serverLink?.serverPID != value.serverPID {serverLink=nil}
         } catch is CancellationError {} catch {
             guard isCurrent() else { return }
@@ -155,7 +167,9 @@ private struct CodexAccountLoginPresentation:Identifiable {
     }
     private func verifiedTargets(_ expected:CodexSessionAccount) async throws -> [CodexAccountTransitionTarget] {
         let fresh=try await engine.codexSessionAccount(sessionID:sessionID)
-        guard fresh.target.home==expected.target.home,fresh.sharedSessions==expected.sharedSessions,fresh.identity==expected.identity else {
+        guard fresh.sessionID==expected.sessionID,fresh.serverPID==expected.serverPID,
+              fresh.target.home==expected.target.home,fresh.target.witnesses==expected.target.witnesses,
+              fresh.sharedSessions==expected.sharedSessions,fresh.identity==expected.identity else {
             throw AppError.message("계정이나 공유 세션 수가 바뀌었습니다. 창을 닫고 계정을 새로 확인해주세요.")
         }
         return [fresh.target]
@@ -177,11 +191,17 @@ struct CodexSessionAccountContent:View {
     var serverLinkError:String?=nil
     var linkingServer=false
     var verifyServerLink:(()->Void)?=nil
+    var observedAt:Date?=nil
+    var reconnecting=false
     var body:some View {
         VStack(alignment:.leading,spacing:8) {
             HStack {
                 Label("연결 서버 계정",systemImage:"person.crop.circle").font(.callout.weight(.semibold))
                 Spacer()
+                if let observedAt,account != nil {
+                    Text((loading ? "이전 확인 ":"확인 ")+observedAt.formatted(date:.omitted,time:.standard))
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
                 Button(action:refresh){Image(systemName:"arrow.clockwise")}.buttonStyle(.borderless)
                     .accessibilityLabel("이 세션의 연결 계정 새로 확인").disabled(loading)
                 if loading {ProgressView().controlSize(.small).accessibilityLabel("연결 계정 확인 중")}
@@ -251,7 +271,7 @@ struct CodexSessionAccountContent:View {
                 .disabled(disabled || loading || linkingServer || !CodexFeatureSupport.canInspectAllClientConnections)
                 .help(CodexFeatureSupport.connectionInventoryUnavailable)
         }
-        Button("현재 로그인으로 재연결",action:reconnect).disabled(disabled || loading)
+        Button(reconnecting ? "재연결 중…":"저장된 로그인으로 재연결",action:reconnect).disabled(disabled || loading)
             .help("같은 서버의 진행 중인 작업에 중단을 요청하고 저장된 로그인으로 재연결합니다.")
         if let changeGroup {
             Button("로그인 그룹 변경…",action:changeGroup).disabled(disabled || loading || !CodexFeatureSupport.canMoveOpenSessions)

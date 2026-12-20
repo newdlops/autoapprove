@@ -85,7 +85,8 @@ struct CodexAccountsLayout<Content:View>:View {
                 completed:{},startLogin:engine.startCodexBrowserLogin,reconnect:{try await engine.reconnectCodexLogin(home:$0)},
                 setupHomes:{try await engine.codexServerSetupHomes()},serverStatus:{try await engine.codexManagedServerStatus(home:$0)},
                 prepareServer:{try await engine.prepareCodexManagedServer(home:$0)},inspectAccount:{try await engine.inspectCodexAccount(home:$0)},
-                speedEngine:engine,homeNames:homeNames,requestedHome:requestedHome,groupFocusRequest:focusHome,onLoginActivityChanged:{loginBusy=$0})
+                speedEngine:engine,homeNames:homeNames,requestedHome:requestedHome,groupFocusRequest:focusHome,
+                onLoginActivityChanged:{loginBusy=$0},transitionStates:engine.codexAccountTransitionStates)
             if let notice=engine.codexSessionAttachmentNotice {
                 CodexSessionAttachmentStatus(detail:notice)
             }

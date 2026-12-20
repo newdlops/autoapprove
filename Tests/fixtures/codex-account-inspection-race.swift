@@ -8,7 +8,8 @@ import Foundation
         let a=CommandLine.arguments
         let value=try await CodexAccountInspectionServices.local(verifyExecutable:{_ in}).read(.init(home:a[1],executable:a[2]))
         let expected=a[3]
-        guard value.comparison.rawValue==expected else {
+        guard value.savedIdentity?.email=="b@example.test",value.comparison.rawValue==expected,
+              expected != "unverified" || value.identity==nil else {
             throw AppError.message("Expected \(expected), got \(value.comparison.rawValue) with identity \(value.identity?.email ?? "none")")
         }
         print("{\"verified\":true,\"comparison\":\"\(expected)\"}")

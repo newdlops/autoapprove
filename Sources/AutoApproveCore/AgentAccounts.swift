@@ -61,6 +61,7 @@ public struct NativeCodexLoginState: Equatable, Sendable {
     private var failures:[Date]=[],unlocking=false,pinStamp=""
     private var retiredTTYs:[String:Date]=[:]
     private var cached:[AgentAccountState]=[],cachedAt=Date.distantPast,checking:Task<[AgentAccountState],Never>?
+    private var statusRevision=UUID()
     public init(services:AgentAccountServices = .live,codexServices:@escaping @Sendable(CodexAccountTransitionTarget) throws -> AgentAccountServices = {try AgentAccountServices.codex($0)}) {self.services=services;self.codexServices=codexServices}
     public var nativeCodexLogin:NativeCodexLoginState? {
         guard let id=nativeJob,let job=jobs[id],job.owner==nativeOwner else {return nil}
@@ -136,16 +137,29 @@ public struct NativeCodexLoginState: Equatable, Sendable {
             return try currentCrypto.seal(["error":known?.message ?? "Mac의 로그인 상태를 확인하지 못했습니다. 다시 확인해주세요.","status":known?.status ?? 503],for:request)
         }
     }
+    private func invalidateStatus() {
+        statusRevision=UUID();checking?.cancel();checking=nil;cachedAt = .distantPast
+    }
     private func states(force:Bool=false) async -> [AgentAccountState] {
-        if let checking {return await checking.value}
+        let revision=statusRevision,epoch=generation
+        if let checking {
+            let value=await checking.value
+            guard epoch==generation else{return []}
+            if revision != statusRevision {return await states()}
+            return value
+        }
         if !force,!cached.isEmpty,Date().timeIntervalSince(cachedAt)<15 {return cached}
-        let services=services,epoch=generation
+        let services=services
         let task=Task {await withTaskGroup(of:AgentAccountState.self,returning:[AgentAccountState].self){group in
             for agent in ["codex","claude"] {group.addTask{(try? await services.check(agent)) ?? AgentAccountState(agent:agent,phase:"unknown")}}
             var values:[AgentAccountState]=[];for await value in group {values.append(value)};return values.sorted{$0.agent>$1.agent}
         }}
         checking=task;let value=await task.value
-        guard epoch==generation else {return []};checking=nil;cached=value;cachedAt=Date();return value
+        guard epoch==generation else {return []}
+        // A status check started before login finished must never restore the
+        // previous account, including for callers that joined the same read.
+        if revision != statusRevision {return await states()}
+        checking=nil;cached=value;cachedAt=Date();return value
     }
     private func perform(_ object:JSONObject,owner:String) async throws -> JSONObject {
         switch object["action"] as? String {
@@ -183,7 +197,10 @@ public struct NativeCodexLoginState: Equatable, Sendable {
         let prepare = services.prepareLaunch
         let terminal = try prepare == nil ? services.launch(agent) : nil
         let job = Job(id:id,owner:owner,agent:agent,terminal:terminal,now:Date(),services:services)
-        if agent == "codex" { job.changed = { [loginChanges] in loginChanges.notify() } }
+        job.changed = { [weak self,weak job] in
+            if job?.active == false {self?.invalidateStatus()}
+            if agent=="codex" {self?.loginChanges.notify()}
+        }
         jobs[id] = job
         job.changed?()
         let epoch = generation

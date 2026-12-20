@@ -24,7 +24,7 @@ public struct AgentAccountServices:Sendable {
     // original OpenAI code. Claude's command and shell environment are unchanged.
     static func local(userHome:String=NSHomeDirectory(),codexHome:String?,executable:String?,browser:Bool=false,
                       witnesses:[CodexAccountTransitionWitness]=[],
-                      verifyExecutable:@escaping @Sendable (String)throws->Void = {try CodexOfficialExecutable.verify($0)}) -> Self {
+                      verifyExecutable:(@Sendable (String)throws->Void)?=nil) -> Self {
         let home=userHome
         var environment=ProcessInfo.processInfo.environment
         environment["HOME"]=home;environment["BROWSER"]="true";environment["NO_COLOR"]="1"
@@ -32,20 +32,24 @@ public struct AgentAccountServices:Sendable {
         // Match the login-shell environment used by AutoApprove's normal PTYs.
         // Never read/copy auth.json, API keys or credential-store entries here.
         let env=environment
-        let resolve:@Sendable ()throws->CodexCLIContext? = {
+        let resolve:@Sendable (Bool)throws->CodexCLIContext? = { inspectionOnly in
             let selectedHome=codexHome ?? env["CODEX_HOME"] ?? home+"/.codex"
             let records=witnesses.prefix(50).flatMap {witness in
                 ((try? ProcessDiscovery.read(pid:witness.pid)) ?? []).filter{$0.pid==witness.pid && $0.started==witness.started && "/dev/"+$0.tty==witness.tty}
             }
+            let verify:@Sendable (String)throws->Void=verifyExecutable ?? { path in
+                if inspectionOnly {try CodexOfficialExecutable.verifyForInspection(path)}
+                else {try CodexOfficialExecutable.verify(path)}
+            }
             return try CodexOfficialExecutable.resolve(home:selectedHome,userHome:home,
-                executable:executable=="codex" ? nil:executable,records:records,environment:env,verifyExecutable:verifyExecutable)
+                executable:executable=="codex" ? nil:executable,records:records,environment:env,verifyExecutable:verify)
         }
         let prepare: @Sendable (String) throws -> PreparedLaunch = { agent in
             let nativeBrowser=browser && agent=="codex"
             var prefix=nativeBrowser ? ["/usr/bin/env","-u","SSH_CONNECTION","-u","SSH_TTY","-u","SSH_CLIENT","-u","BROWSER","NO_COLOR=1"] : ["/usr/bin/env","BROWSER=true","SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0","NO_COLOR=1"]
             let command:[String],launchEnvironment:[String:String], verifiedCLI: CodexCLIContext?
             if agent=="codex" {
-                guard let cli=try resolve() else {throw AppError.message("공식 Codex CLI를 찾지 못했습니다.")}
+                guard let cli=try resolve(false) else {throw AppError.message("공식 Codex CLI를 찾지 못했습니다.")}
                 verifiedCLI = cli
                 prefix.insert(contentsOf:["-u","AUTOAPPROVE_NATIVE_RUNTIME_ROOT","-u","AUTOAPPROVE_SELECTED_TRANSITION_SOCKET"],at:1)
                 command=["HOME="+home,"CODEX_HOME="+cli.environment["CODEX_HOME"]!,"PATH="+cli.environment["PATH",default:"/usr/bin:/bin"],cli.executable,"login"]+(nativeBrowser ? []:["--device-auth"])
@@ -61,7 +65,7 @@ public struct AgentAccountServices:Sendable {
             try await Task.detached(priority:.utility) {
                 let result:CommandResult
                 if agent=="codex" {
-                    guard let cli=try resolve() else{return .init(agent:agent,phase:"missing")}
+                    guard let cli=try resolve(true) else{return .init(agent:agent,phase:"missing")}
                     result=try cli.run(["login","status"])
                 } else {
                     let script="command -v -- \"$1\" >/dev/null 2>&1 || exit 127; exec \"$1\" auth status --json"
@@ -74,13 +78,24 @@ public struct AgentAccountServices:Sendable {
                     return AgentAccountState(agent:agent,phase:logged ? "authenticated":"signedOut",method:method)
                 }
                 let text=(result.output+"\n"+result.error).lowercased()
-                if agent=="codex",result.status==0,text.contains("logged in") {return AgentAccountState(agent:agent,phase:"authenticated",method:text.contains("api key") ? "api_key":"chatgpt")}
+                if agent=="codex" {return Self.codexStatus(text,exit:result.status)}
                 if text.contains("not logged in") || text.contains("not authenticated") {return AgentAccountState(agent:agent,phase:"signedOut")}
                 return AgentAccountState(agent:agent,phase:"unknown")
             }.value
         },launch:{ try prepare($0)() })
         services.prepareLaunch = prepare
         return services
+    }
+
+    static func codexStatus(_ text:String,exit:Int32) -> AgentAccountState {
+        let lines=text.lowercased().split(whereSeparator:\.isNewline).map{$0.trimmingCharacters(in:.whitespaces)}
+        if lines.contains(where:{$0.hasPrefix("not logged in") || $0.hasPrefix("not authenticated")}) {
+            return .init(agent:"codex",phase:"signedOut")
+        }
+        guard exit==0,let status=lines.first(where:{$0=="logged in" || $0.hasPrefix("logged in ")}) else {
+            return .init(agent:"codex",phase:"unknown")
+        }
+        return .init(agent:"codex",phase:"authenticated",method:status.contains("api key") ? "api_key":status.contains("chatgpt") ? "chatgpt":"")
     }
 }
 

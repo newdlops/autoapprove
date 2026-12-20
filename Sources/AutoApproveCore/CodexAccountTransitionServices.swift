@@ -152,7 +152,7 @@ extension CodexAccountTransitionServices {
         let idleProbe = CodexAccountIdleProbe()
         services.observeForIdleCheck = { target in
             try await CodexAccountBackground.run {
-                let runtime = try CodexAccountRuntime.forTransition(target, verifyExecutable: verifyExecutable)
+                let runtime = try CodexAccountRuntime.forTransition(target, verifyExecutable: verifyExecutable, inspectionOnly: true)
                 return try idleProbe.observe(target, runtime: runtime)
             }
         }

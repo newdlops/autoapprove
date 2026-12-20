@@ -19,8 +19,9 @@ extension ApprovalEngine {
         if enabled, pollTask != nil { startCodexAccountTransitionPolling() }
     }
     public func codexLoginTargets() async throws -> [CodexAccountTransitionTarget] {
-        let reader = processReader
-        let records = try await Task.detached(priority: .utility) { try reader() }.value
+        let reader = codexAccountProcessReader
+        let records = try await Task.detached(priority: .userInitiated) { try reader() }.value
+        try Task.checkCancellation()
         return try await codexAccountTargetReader(records)
     }
     func validateCodexLoginHome(_ home:String)throws {
@@ -958,12 +959,13 @@ extension ApprovalEngine {
         return group
     }
     public func codexServerSetupHomes(includeStoredGroups:Bool=true) async throws -> [String] {
-        let reader=processReader
-        let records=try await Task.detached(priority:.utility){try reader()}.value
+        let reader=codexAccountProcessReader
+        var homes=try await Task.detached(priority:.utility){
+            Set(try reader().filter{$0.agent == .codex}.compactMap {record in
+                ProcessEnvironment.read(record,names:["CODEX_HOME"])?["CODEX_HOME"].flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}
+            })
+        }.value
         try Task.checkCancellation()
-        var homes=Set(records.filter{$0.agent == .codex}.compactMap {record in
-            ProcessEnvironment.read(record)?["CODEX_HOME"].flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}
-        })
         if includeStoredGroups {for group in try await codexLoginGroups(){homes.insert(try CodexAccountTransitionTarget.canonicalHome(group.home))}}
         // A detached session must not be silently enrolled again by discovery.
         for independent in try await codexIndependentLogins() {
@@ -1587,15 +1589,16 @@ extension ApprovalEngine {
     }
     private func performCodexAccountInspection(home:String,epoch:UUID) async throws ->CodexAccountInspection {
         try validateCodexLoginHome(home)
-        let reader=processReader,targetReader=codexAccountTargetReader
-        let rows=try await Task.detached(priority:.utility){try reader()}.value
+        let reader=codexAccountProcessReader,targetReader=codexAccountTargetReader
+        let rows=try await Task.detached(priority:.userInitiated){try reader()}.value
         try Task.checkCancellation()
         let targets=try await targetReader(rows)
-        let known=Set(rows.filter{$0.agent == .codex}.compactMap{diagnosticEnvironment($0)?["CODEX_HOME"].flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}})
         let target:CodexAccountTransitionTarget
         if let current=targets.first(where:{$0.home==home}) {target=current}
         else {
-            let ordinary=home==(try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex")) || known.contains(home)
+            let ordinary=home==(try? CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex")) || rows.contains {
+                $0.agent == .codex && diagnosticEnvironment($0)?["CODEX_HOME"].flatMap{try? CodexAccountTransitionTarget.canonicalHome($0)}==home
+            }
             let groups:[CodexLoginGroup]=ordinary ? []:try codexLoginGroupStore.list()
             let independent=ordinary ? false:try codexIndependentLoginStore.contains(home:home)
             guard ordinary
@@ -1610,7 +1613,7 @@ extension ApprovalEngine {
         try Task.checkCancellation()
         guard epoch==codexAccountTransitionEpoch,!remoteInputStopped,result.home==home,
               result.connectedSessions==target.witnesses.count else{throw CancellationError()}
-        let fresh=try await Task.detached(priority:.utility){try reader()}.value
+        let fresh=try await Task.detached(priority:.userInitiated){try reader()}.value
         let live=try await targetReader(fresh)
         try Task.checkCancellation()
         guard epoch==codexAccountTransitionEpoch,!remoteInputStopped,current(target,fresh),
@@ -1623,10 +1626,12 @@ extension ApprovalEngine {
         guard let session=sessions[sessionID],session.agent == .codex,session.phase != .ended else {throw AppError.message("실행 중인 Codex 세션을 선택해주세요.")}
         let targets=try await codexLoginTargets()
         guard let target=targets.first(where:{$0.witnesses.contains(where:{$0.pid==session.pid && $0.started==session.started && $0.tty==session.tty})}) else {throw AppError.message(codexAttachmentWaitReasons[sessionID].map{"이 세션은 아직 독립 실행 중입니다. "+$0} ?? "이 세션의 실제 연결 서버를 확인하지 못했습니다.")}
-        let sharedName=try await codexLoginGroups().first(where:{(try? CodexAccountTransitionTarget.canonicalHome($0.home))==target.home})?.name
-        let dedicatedName=try await codexIndependentLogins().first(where:{$0.usesDedicatedServer && (try? CodexAccountTransitionTarget.canonicalHome($0.home))==target.home})?.name
-        let groupName=sharedName ?? dedicatedName
+        async let groups=codexLoginGroups()
+        async let dedicated=codexIndependentLogins()
         let (identity,server)=try await CodexServerAccountIdentity.read(home:target.home)
+        let (names,independent)=try await (groups,dedicated)
+        let groupName=names.first(where:{(try? CodexAccountTransitionTarget.canonicalHome($0.home))==target.home})?.name
+            ?? independent.first(where:{$0.usesDedicatedServer && (try? CodexAccountTransitionTarget.canonicalHome($0.home))==target.home})?.name
         let connected=await Task.detached(priority:.utility) {
             target.witnesses.filter{CodexServerLocation.connectedHome(pid:$0.pid,hints:[target.home],peerPID:server)==target.home}
         }.value

@@ -10,6 +10,7 @@ struct CodexAccountRuntime:Sendable {
 
     init(_ target:CodexAccountTransitionTarget,
          verifyExecutable:(@Sendable (String)throws->Void)?=nil,
+         inspectionOnly:Bool=false,
          environment:[String:String]=ProcessInfo.processInfo.environment,
          servingRelease report:((CodexCLIContext)throws->JSONObject?)?=nil) throws {
         // A selected-home account operation must not acquire the app process's
@@ -25,7 +26,14 @@ struct CodexAccountRuntime:Sendable {
                 $0.pid==witness.pid && $0.started==witness.started && "/dev/"+$0.tty==witness.tty
             }
         }
-        let executable=target.executable=="codex" ? nil:target.executable
+        var executable=target.executable=="codex" ? nil:target.executable
+        if inspectionOnly,verifyExecutable==nil,executable==nil,records.isEmpty {
+            executable=try? CodexManagedPackageSelection.selectedExecutable(home:target.home)
+        }
+        let verify:@Sendable (String)throws->Void
+        if let verifyExecutable { verify=verifyExecutable }
+        else if inspectionOnly { verify={try CodexOfficialExecutable.verifyForInspection($0)} }
+        else { verify=CodexOfficialExecutable.operationVerifier() }
         let selected:CodexCLIContext?
         // Only internal transport fixtures provide a verifier. Public services
         // always resolve the original signed native CLI, including npm installs.
@@ -33,10 +41,9 @@ struct CodexAccountRuntime:Sendable {
             selected=try CodexCLIContext.resolve(home:target.home,userHome:NSHomeDirectory(),executable:executable,records:records,environment:env)
             if let selected {try verifyExecutable(selected.executable)}
         } else {
-            selected=try CodexOfficialExecutable.resolve(home:target.home,userHome:NSHomeDirectory(),executable:executable,records:records,environment:env)
+            selected=try CodexOfficialExecutable.resolve(home:target.home,userHome:NSHomeDirectory(),executable:executable,records:records,environment:env,verifyExecutable:verify)
         }
         guard let selected else {throw AppError.message("공식 Codex CLI를 찾지 못했습니다. Codex 설치를 확인해주세요.")}
-        let verify:@Sendable (String)throws->Void=verifyExecutable ?? {try CodexOfficialExecutable.verify($0)}
         context=try report.map{try Self.servingRelease(selected,verifyExecutable:verify,report:$0)} ?? selected
         official=verifyExecutable==nil
         self.verifyExecutable=verify
@@ -47,8 +54,8 @@ struct CodexAccountRuntime:Sendable {
     /// this way. Other callers keep the session's own executable, because
     /// they send lifecycle commands through a context of their own.
     static func forTransition(_ target:CodexAccountTransitionTarget,
-                              verifyExecutable:(@Sendable (String)throws->Void)?) throws ->Self {
-        try .init(target,verifyExecutable:verifyExecutable,servingRelease:daemonReport)
+                              verifyExecutable:(@Sendable (String)throws->Void)?,inspectionOnly:Bool=false) throws ->Self {
+        try .init(target,verifyExecutable:verifyExecutable,inspectionOnly:inspectionOnly,servingRelease:daemonReport)
     }
 
     /// The daemon's updater can install a newer managed release and restart

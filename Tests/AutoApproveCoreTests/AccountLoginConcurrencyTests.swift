@@ -13,7 +13,19 @@ extension ApprovalTests {
         let launch: AgentAccountServices.PreparedLaunch = {
             try ManagedPTY(cwd: "/private/tmp", command: ["/bin/sleep", "30"])
         }
-        let services = AgentAccountServices(home: "/private/tmp", check: { .init(agent: $0, phase: "signedOut") }, launch: { _ in try launch() })
+        actor StatusProbe {
+            private var started=false
+            func beginFirstRead() -> Bool {defer{started=true};return !started}
+        }
+        let probe=StatusProbe(),statusEntered=DispatchSemaphore(value:0),resumeStatus=DispatchSemaphore(value:0)
+        let services = AgentAccountServices(home: "/private/tmp", check: { agent in
+            if agent=="codex",await probe.beginFirstRead() {
+                statusEntered.signal()
+                _ = await waitForFixtureSignal(resumeStatus,timeout:.seconds(5))
+                return .init(agent:agent,phase:"authenticated")
+            }
+            return .init(agent:agent,phase:"signedOut")
+        }, launch: { _ in try launch() })
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), spawned = DispatchSemaphore(value: 0)
         var slow = services
         slow.prepareLaunch = { _ in
@@ -23,7 +35,7 @@ extension ApprovalTests {
         }
         let native = slow
         let accounts = AgentAccounts(services: services, codexServices: { _ in native })
-        defer { release.signal(); accounts.stop() }
+        defer { release.signal();resumeStatus.signal();accounts.stop() }
         let pin = try RemoteTunnelPIN.create("123456")
         let node = UUID().uuidString
         let hello = accounts.hello(node: node, pin: pin)
@@ -55,8 +67,15 @@ extension ApprovalTests {
         try expect(accounts.codexLoginActive)
         let duplicate = try await request(["action": "begin", "agent": "codex", "id": UUID().uuidString, "token": token])
         try expectEqual(duplicate["status"] as? Int, 409)
+        let beforeCancel=Task { @MainActor in try await request(["action":"status","token":token]) }
+        try expect(await waitForFixtureSignal(statusEntered,timeout:.seconds(2)))
         accounts.cancelNativeCodexLogin()
         release.signal()
+        resumeStatus.signal()
+        let reply=try await beforeCancel.value
+        let states=reply["states"] as? [JSONObject]
+        try expectEqual(states?.first(where:{$0["agent"] as? String=="codex"})?["phase"] as? String,"signedOut",
+                        "A delayed result from before cancellation must not restore the old login")
         try expectEqual(accounts.nativeCodexLogin?.phase, "cancelled")
         try expect(accounts.busy && !accounts.codexLoginActive)
         try expectEqual(accounts.privateTTYs, original)

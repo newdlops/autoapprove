@@ -117,7 +117,7 @@ private struct CodexMoveDestination:Identifiable {
                                 prepareServer:{try await engine.prepareCodexManagedServer(home:$0)},
                                 inspectAccount:{try await engine.inspectCodexAccount(home:$0)},
                                 homeNames:[destination.target.home:destination.name],
-                                onLoginActivityChanged:{loginBusy=$0})
+                                onLoginActivityChanged:{loginBusy=$0},transitionStates:engine.codexAccountTransitionStates)
                                 .id(destination.id)
                                 .disabled(plan != nil || moving || attempted)
                         }

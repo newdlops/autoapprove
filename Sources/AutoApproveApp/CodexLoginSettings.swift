@@ -21,12 +21,25 @@ import AutoApproveCore
     var requestedHome:String?=nil
     var groupFocusRequest:String?=nil
     var onLoginActivityChanged:((Bool)->Void)?=nil
+    var transitionStates:[String:CodexAccountTransitionState]=[:]
+    private struct Transition:Equatable {
+        let home:String
+        let phase:CodexAccountTransitionState.Phase?
+        let request:String?
+        let account:String?
+        var switching:Bool { phase == .restarting || phase == .reconnecting }
+    }
+    private var transition:Transition {
+        let state=transitionStates[selected]
+        return Transition(home:selected,phase:state?.phase,request:state?.loginRequestID,account:state?.account)
+    }
     private struct GroupInputs:Equatable {let names:[String:String];let home:String?}
     @State private var handledGroupHome:String?
     @State private var homes:[CodexAccountTransitionTarget]=[]
     @State private var liveHomes:Set<String>=[]
     @State private var selected=NSHomeDirectory()+"/.codex"
     @State private var loading=true
+    @State private var startingLogin=false
     @State private var job:NativeCodexLoginState?
     @State private var error:String?
     @State private var otherLogin=false
@@ -41,6 +54,7 @@ import AutoApproveCore
     @State private var checkingServer=false
     @State private var serverObservedAt:Date?
     @State private var inspection:CodexAccountInspection?
+    @State private var previewIdentity:CodexServerAccountIdentity?
     @State private var inspectionError:String?
     @State private var inspectionStale=false
     @State private var inspectionRequest=UUID()
@@ -59,15 +73,24 @@ import AutoApproveCore
         guard let job,let home=job.resolvedHome ?? (try? CodexAccountTransitionTarget.canonicalHome(job.home)) else{return false}
         return home==canonicalSelection
     }
+    private var currentInspection:CodexAccountInspection? {
+        guard inspectionHome==selected,inspection?.home==selected else{return nil}
+        return inspection
+    }
+    private var sessionCount:Int? {
+        if !inspectionStale,let currentInspection{return currentInspection.connectedSessions}
+        return homes.first(where:{$0.home==selected})?.witnesses.count
+    }
     var body:some View {
         CodexLoginContent(homes:homes.map(\.home),selected:$selected,loading:loading,
-            job:belongsToSelection(job) ? job:nil,disabled:transitionBusy || otherLogin || preparingServer || reconnecting,
-            loginDisabled: otherLogin || preparingServer || reconnecting || (startLogin == nil && transitionBusy),
+            job:belongsToSelection(job) ? job:nil,disabled:transitionBusy || otherLogin || preparingServer || reconnecting || startingLogin,
+            loginDisabled: otherLogin || preparingServer || reconnecting || startingLogin || (startLogin == nil && transitionBusy),
             error:error,transitionEnabled:transitionEnabled,begin:{
+                guard !startingLogin else{return}
                 let home=selected
-                invalidateInspection(keepingValue:true);loading=true
+                invalidateInspection(keepingValue:true);startingLogin=true
                 Task {
-                    defer{loading=false}
+                    defer{startingLogin=false}
                     do {
                         let target: CodexAccountTransitionTarget
                         if preferredHome != nil {
@@ -83,7 +106,7 @@ import AutoApproveCore
                         if let startLogin { try await startLogin(target) }
                         else { try accounts.beginNativeCodexLogin(target) }
                         job=accounts.nativeCodexLogin;error=nil
-                    }catch{self.error=error.localizedDescription}
+                    }catch{self.error=error.localizedDescription;requestAccountInspection(force:true)}
                 }
             },cancel:{
                 invalidateInspection(keepingValue:true)
@@ -94,14 +117,15 @@ import AutoApproveCore
                     error="로그인 페이지를 열지 못했습니다. 브라우저 연결을 확인하고 다시 시도해주세요.";return
                 }
             },reconnect:reconnect.map{action in {
+                guard !reconnecting else{return}
                 let home=selected;reconnecting=true;invalidateInspection(keepingValue:true)
                 Task {
                     defer{reconnecting=false}
                     do{try await action(home);error=nil;await reloadTargets()}
                     catch{let message=error.localizedDescription;await reloadTargets();self.error=message}
                 }
-            }},canReconnect:liveHomes.contains(selected) || managedServer?.phase == .running,
-            connectedCount:homes.first(where:{$0.home==selected})?.witnesses.count,
+            }},canReconnect:(sessionCount ?? 0)>0 || (serverHome==selected && managedServer?.phase == .running),
+            connectedCount:sessionCount,
             refreshTargets:{Task{await reloadTargets()}},serverStatus:managedServer,preparingServer:preparingServer,
             prepareServer:prepareServer.map{action in {
                 let home=selected;preparingServer=true
@@ -113,16 +137,20 @@ import AutoApproveCore
                     }catch{self.error=error.localizedDescription;requestServerStatus(force:true)}
                 }
             }},checkingServer:checkingServer,serverObservedAt:serverObservedAt,
-            inspection:inspection,inspectionError:inspectionError,checkingAccount:checkingAccount,inspectionStale:inspectionStale,
-            inspectAccount:inspectAccount.map{_ in {requestAccountInspection(force:true)}},speedEngine:speedEngine,homeNames:homeNames,focusRequest:groupFocusRequest)
+            inspection:currentInspection,inspectionError:inspectionHome==selected ? inspectionError:nil,checkingAccount:checkingAccount,inspectionStale:inspectionStale,
+            inspectAccount:inspectAccount.map{_ in {requestAccountInspection(force:true)}},speedEngine:speedEngine,homeNames:homeNames,focusRequest:groupFocusRequest,
+            startingLogin:startingLogin,reconnecting:reconnecting,previewIdentity:inspectionHome==selected ? previewIdentity:nil)
         .onChange(of:GroupInputs(names:homeNames,home:requestedHome)){_,input in
             guard preferredHome==nil else{return}
+            if input.home==nil || handledGroupHome==input.home {
+                guard !loading,!Set(input.names.keys).isSubset(of:Set(homes.map(\.home))) else{return}
+            }
             Task {
                 await reloadTargets()
                 guard visible,GroupInputs(names:homeNames,home:requestedHome)==input,let home=input.home,handledGroupHome != home,
                       let canonical=try? CodexAccountTransitionTarget.canonicalHome(home),homes.contains(where:{$0.home==canonical}) else{return}
                 handledGroupHome=home
-                selected=canonical;requestServerStatus(force:true);requestAccountInspection(force:true)
+                selected=canonical
             }
         }
         .onChange(of:selected){_,newHome in
@@ -134,16 +162,39 @@ import AutoApproveCore
             if inspectionHome != selected{invalidateInspection(keepingValue:false)}
             if !loading{requestServerStatus();requestAccountInspection()}
         }
-        .onChange(of:transitionBusy){_,busy in
-            if busy{invalidateInspection(keepingValue:true)}
-            else{requestAccountInspection(force:true)}
+        .onChange(of:transition){old,next in
+            // Background checks take the same busy lock as a real switch.
+            // Only the selected home's transition can invalidate this view.
+            guard old.home==next.home else{return}
+            if next.switching {invalidateInspection(keepingValue:true)}
+            else if !reconnecting {requestAccountInspection(force:true)}
+        }
+        .task(id:windowVisible ? transition:nil) {
+            guard windowVisible,inspectAccount != nil,!transition.switching else{return}
+            let home=selected
+            var revision=CodexAccountInspection.loginRevision(home:home)
+            var nextCheck=ProcessInfo.processInfo.systemUptime+30
+            while !Task.isCancelled {
+                do {try await Task.sleep(for:.seconds(2))} catch {return}
+                guard selected==home,visible else{return}
+                let current=CodexAccountInspection.loginRevision(home:home)
+                let now=ProcessInfo.processInfo.systemUptime
+                if revision != current || now>=nextCheck {
+                    guard !loading,!startingLogin,!reconnecting,!checkingAccount,job?.active != true else{continue}
+                    revision=current;nextCheck=now+30
+                    requestAccountInspection(force:true)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)){_ in
+            refreshIfNeeded()
         }
         .onDisappear{
             visible=false;targetsRequest=UUID();serverRequest=UUID();serverTask?.cancel();serverTask=nil
             invalidateInspection(keepingValue:true)
         }
         .task(id: windowVisible ? (preferredHome ?? "") : nil) {
-            guard windowVisible else { visible=false; return }
+            guard windowVisible else {visible=false;invalidateInspection(keepingValue:true);return}
             visible=true
             canonicalSelection = try? CodexAccountTransitionTarget.canonicalHome(selected)
             canonicalPreference = preferredHome.flatMap { try? CodexAccountTransitionTarget.canonicalHome($0) }
@@ -163,12 +214,21 @@ import AutoApproveCore
                 job=next
                 if changed,relevant {
                     invalidateInspection(keepingValue:true)
-                    if next?.active != true{requestAccountInspection(force:true)}
+                    if next?.active != true,!succeeded{requestAccountInspection(force:true)}
                 }
-                if succeeded{error=nil;await completed();await reloadTargets()}
+                if succeeded,relevant{error=nil;await completed();await reloadTargets()}
                 await waitForLogin()
             }
         }
+    }
+    private func refreshIfNeeded() {
+        guard visible,!loading,!startingLogin,!reconnecting,!checkingAccount,!transition.switching,
+              job?.active != true,Date().timeIntervalSince(currentInspection?.observedAt ?? .distantPast)>2 else{return}
+        requestAccountInspection(force:true)
+    }
+    private func candidates() async -> [String] {
+        guard let setupHomes else{return []}
+        return (try? await setupHomes()) ?? []
     }
     private func reloadTargets(preferJob:Bool=false) async {
         guard visible,!Task.isCancelled else{return}
@@ -183,25 +243,25 @@ import AutoApproveCore
             // Keep a session/group-scoped view on its requested home even when
             // live target discovery fails. Never fall back to the default login.
             if let preferredHome{selected=try CodexAccountTransitionTarget.canonicalHome(preferredHome)}
+            async let setup=candidates()
             var found=try await targets();try Task.checkCancellation()
             guard targetsRequest==request,visible else{return}
             liveHomes=Set(found.map(\.home))
-            let candidates:[String]
-            if let setupHomes{candidates=(try? await setupHomes()) ?? []}else{candidates=[]}
+            let candidates=await setup
             try Task.checkCancellation();guard targetsRequest==request,visible else{return}
             for home in candidates where !found.contains(where:{$0.home==home}){found.append(.init(home:home,executable:"codex"))}
             let defaultHome=try CodexAccountTransitionTarget.canonicalHome(NSHomeDirectory()+"/.codex")
             if preferredHome==nil,!found.contains(where:{$0.home==defaultHome}){found.insert(.init(home:defaultHome,executable:"codex"),at:0)}
             homes=found
             if let preferredHome{selected=try CodexAccountTransitionTarget.canonicalHome(preferredHome)}
-            else if preferJob,let job,let home=job.resolvedHome ?? (try? CodexAccountTransitionTarget.canonicalHome(job.home)),found.contains(where:{$0.home==home}){selected=home}
+            else if preferJob,let job,job.active,let home=job.resolvedHome ?? (try? CodexAccountTransitionTarget.canonicalHome(job.home)),found.contains(where:{$0.home==home}){selected=home}
             else if preferJob,!liveHomes.contains(selected),let live=found.first(where:{liveHomes.contains($0.home)}){selected=live.home}
             else if preferJob,liveHomes.isEmpty,let candidate=candidates.first{selected=candidate}
             else if !found.contains(where:{$0.home==selected}){selected=found.first?.home ?? defaultHome}
             error=nil
         }catch is CancellationError{}catch{
             guard targetsRequest==request,visible else{return}
-            liveHomes=[]
+            liveHomes=[];homes=[]
             self.error=preferredHome==nil ? "실행 중인 Codex 연결을 확인하지 못했습니다. 연결을 다시 확인하거나 선택한 홈으로 로그인할 수 있습니다.":"선택한 세션의 연결을 확인하지 못했습니다. 연결을 다시 확인해주세요."
         }
     }
@@ -227,23 +287,43 @@ import AutoApproveCore
     }
     private func invalidateInspection(keepingValue:Bool) {
         inspectionRequest=UUID();inspectionTask?.cancel();inspectionTask=nil;checkingAccount=false;inspectionError=nil
+        previewIdentity=nil
         inspectionStale=keepingValue && inspection != nil
         if !keepingValue{inspection=nil;inspectionHome=nil}
     }
     private func requestAccountInspection(force:Bool=false) {
-        guard visible,let inspectAccount else{return}
+        guard visible,let inspectAccount,!transition.switching else{return}
         let home=selected
-        if !force,checkingAccount,inspectionHome==home{return}
+        if checkingAccount,inspectionHome==home{return}
         if !force,inspectionHome==home,inspection != nil{return}
         if inspectionHome != home{inspection=nil;inspectionError=nil}
-        inspectionTask?.cancel();inspectionHome=home;checkingAccount=true;inspectionStale=inspection != nil;inspectionError=nil
+        inspectionTask?.cancel();inspectionHome=home;checkingAccount=true;inspectionStale=inspection != nil;inspectionError=nil;previewIdentity=nil
         let request=UUID();inspectionRequest=request
+        let target=homes.first{$0.home==home && !$0.witnesses.isEmpty}
         inspectionTask=Task {
-            defer{if inspectionRequest==request{checkingAccount=false;inspectionTask=nil}}
+            let preview=Task { @MainActor in
+                guard let target,inspection==nil,job?.active != true else{return}
+                do {
+                    try await Task.sleep(for:.milliseconds(150))
+                    guard inspectionRequest==request,visible,selected==home else{return}
+                    let identity=try await CodexServerAccountIdentity.connectedPreview(target)
+                    guard !Task.isCancelled,inspectionRequest==request,visible,selected==home else{return}
+                    previewIdentity=identity
+                } catch { /* The complete comparison owns error reporting. */ }
+            }
+            defer{
+                preview.cancel()
+                if inspectionRequest==request{checkingAccount=false;inspectionTask=nil;previewIdentity=nil}
+            }
             do{
                 let value=try await inspectAccount(home);try Task.checkCancellation()
                 guard visible,selected==home,inspectionRequest==request else{return}
-                inspection=value;inspectionStale=belongsToSelection(scopedJob) && scopedJob?.active==true
+                guard value.home==home else{throw AppError.message("로그인 그룹이 바뀌었습니다. 다시 확인해주세요.")}
+                if value.identity==nil,value.savedIdentity==nil,inspection != nil {
+                    inspectionError=value.detail;inspectionStale=true
+                } else {
+                    inspection=value;inspectionStale=belongsToSelection(scopedJob) && scopedJob?.active==true
+                }
             }catch is CancellationError{}catch{
                 guard visible,selected==home,inspectionRequest==request else{return}
                 inspectionError=error.localizedDescription;inspectionStale=inspection != nil
@@ -281,6 +361,9 @@ struct CodexLoginContent: View {
     var speedEngine: ApprovalEngine? = nil
     var homeNames:[String:String]=[:]
     var focusRequest:String?=nil
+    var startingLogin=false
+    var reconnecting=false
+    var previewIdentity:CodexServerAccountIdentity?=nil
     @FocusState private var groupFocused:Bool
     private var active: Bool { job?.active == true }
     var body: some View {
@@ -289,7 +372,7 @@ struct CodexLoginContent: View {
             if homes.count > 1 {
                 Picker(homeNames.isEmpty ? "로그인할 Codex 홈":"로그인 그룹", selection: $selected) {
                     ForEach(homes, id: \.self) { Text(homeNames[$0] ?? $0).lineLimit(1).truncationMode(.middle).help($0).tag($0) }
-                }.disabled(active || loading || disabled).focused($groupFocused)
+                }.disabled(active || loading || preparingServer || startingLogin || reconnecting).focused($groupFocused)
                     .onChange(of:focusRequest){_,home in
                         if let home,selected==(try? CodexAccountTransitionTarget.canonicalHome(home)){groupFocused=true}
                     }
@@ -297,28 +380,21 @@ struct CodexLoginContent: View {
                         if let focusRequest,home==(try? CodexAccountTransitionTarget.canonicalHome(focusRequest)){groupFocused=true}
                     }
             }
-            if let speedEngine {
-                let home = selected
-                CodexSpeedPicker(title: "새 세션의 기본 속도", load: { try await speedEngine.codexDefaultSpeed(home: home) },
-                                 apply: { try await speedEngine.codexDefaultSpeed(home: home, expected: $0, change: $1) })
-                    .id(home)
-            }
             if homes.count==1,let name=homeNames[selected]{Text(name).font(.callout.weight(.semibold))}
             Text(active ? job?.home ?? selected : selected)
                 .font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if canReconnect,let connectedCount,connectedCount>0 {
-                Label("연결 확인 · Codex \(connectedCount)개",systemImage:"checkmark.circle").font(.caption)
-            }else if homeNames[selected] != nil,connectedCount==0 {
-                Label("연결 확인된 Codex 0개",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
-            }
             accountSummary
-            Text("기본 브라우저에서 계정을 선택하면 이 창에 로그인 완료가 표시됩니다. 기존 창은 유지됩니다.")
-                .fixedSize(horizontal: false, vertical: true)
             ViewThatFits(in:.horizontal) {
-                HStack(spacing:8){loginButtons}
-                VStack(alignment:.leading,spacing:8){loginButtons}
+                HStack(spacing:8){loginButtons;connectionButtons}
+                VStack(alignment:.leading,spacing:8){loginButtons;connectionButtons}
             }
-            if let job {
+            if startingLogin || reconnecting {
+                HStack(spacing:6) {
+                    ProgressView().controlSize(.small)
+                    Text(startingLogin ? "브라우저 로그인 준비 중…":"저장된 로그인으로 재연결 중…")
+                }.accessibilityElement(children:.combine)
+            }
+            if let job,job.phase != "succeeded" || checkingAccount || inspection?.savedIdentity?.authenticated==true {
                 HStack(spacing: 6) {
                     if ["starting", "verifying"].contains(job.phase) { ProgressView().controlSize(.small) }
                     if job.phase=="succeeded" {Image(systemName:"checkmark.circle.fill").foregroundStyle(.green)}
@@ -332,59 +408,104 @@ struct CodexLoginContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            serverDetails
             if let error {
                 Label {Text(error).foregroundStyle(.primary)} icon: {Image(systemName:"exclamationmark.circle").foregroundStyle(.red)}
                     .fixedSize(horizontal:false,vertical:true)
             }
-            if let reconnect {
-                HStack(spacing:8) {
-                    Button("현재 로그인으로 세션 재연결",action:reconnect).disabled(active || loading || disabled || !canReconnect)
-                        .help(canReconnect ? "기존 터미널을 같은 대화로 연결한 뒤 저장된 로그인을 적용합니다. 실행 중 Goal은 먼저 일시정지하고 작업 중단을 확인합니다. 질문·초안은 유지합니다. 직접 요청한 시점에 확인한 상주 도구 호스트는 Codex 정상 종료 때 정리합니다.":"선택한 홈의 실제 연결을 먼저 확인해주세요. 로그인은 연결 확인 없이도 시작할 수 있습니다.")
-                    if let refreshTargets {
-                        Button("연결 다시 확인",systemImage:"arrow.clockwise",action:refreshTargets).disabled(active || loading || disabled)
-                            .help("이 Mac의 서버·세션 연결만 다시 읽습니다. 작업을 중단하거나 계정을 바꾸지 않습니다.")
-                    }
-                }
-                if !loading,!canReconnect {
-                    Label(serverStatus?.phase == .running
-                        ? "관리형 서버는 실행 중입니다. 기존 세션 연결 진행·보류 이유는 아래에서 확인할 수 있습니다."
-                        : "이 홈의 서버·세션 연결은 아직 확인되지 않았습니다. 연결을 다시 확인하거나 먼저 로그인해주세요.",systemImage:"info.circle")
+            if reconnect != nil {
+                if !loading,!canReconnect,!checkingServer {
+                    Label("이 그룹의 서버 연결을 확인하지 못했습니다. 로그인은 바로 시작할 수 있습니다.",systemImage:"info.circle")
                         .font(.caption).fixedSize(horizontal:false,vertical:true)
                 }
             }
-            Text("직접 재연결하면 실행 중 Goal을 먼저 일시정지하고 작업 중단을 확인합니다. 이후 Codex를 정상 종료해 확인한 상주 도구 호스트를 정리합니다. 셸이 없으면 같은 창의 복구 탭으로 대화를 옮깁니다. 로그인 완료 후 선택한 서버의 실행 중 대화에 바로 중단을 요청합니다. Goal은 일시정지하고 백그라운드 작업은 종료한 뒤 새 계정으로 전환합니다. 대기 입력이 남으면 해당 터미널을 확인해야 합니다. 이 창을 닫아도 계속 진행합니다.")
-                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            Text("브라우저 로그인 완료 또는 재연결 시 이 그룹의 작업을 중단하고 Goal을 일시정지합니다. 창을 닫아도 전환은 계속됩니다.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            DisclosureGroup("재연결 시 작업 처리 방법") {
+                Text("백그라운드 작업은 종료합니다. 직접 재연결하면 중단을 확인한 뒤 Codex를 정상 종료하고 확인된 상주 도구 호스트를 정리합니다. 셸이 없으면 같은 창의 복구 탭으로 대화를 옮깁니다. 대기 입력이 남으면 해당 터미널을 확인해주세요.")
+                    .font(.caption).fixedSize(horizontal:false,vertical:true)
+            }.font(.caption)
+            if let speedEngine {
+                let home = selected
+                CodexSpeedPicker(title: "새 세션의 기본 속도", load: { try await speedEngine.codexDefaultSpeed(home: home) },
+                                 apply: { try await speedEngine.codexDefaultSpeed(home: home, expected: $0, change: $1) })
+                    .id(home)
+            }
+            serverDetails
+            if let refreshTargets {
+                Button("서버와 세션 연결 다시 확인",systemImage:"arrow.clockwise",action:refreshTargets)
+                    .disabled(active || loading || startingLogin || reconnecting || preparingServer)
+                    .help("이 Mac의 서버·세션 연결과 계정을 다시 읽습니다. 작업을 중단하거나 계정을 바꾸지 않습니다.")
+            }
+        }
+    }
+    @ViewBuilder private var connectionButtons:some View {
+        if let reconnect {
+            Button("저장된 로그인으로 재연결",action:reconnect)
+                .disabled(active || loading || disabled || !canReconnect || (!inspectionStale && inspection?.savedIdentity?.authenticated==false))
+                .help(canReconnect ? "선택한 그룹의 작업을 중단하고 같은 대화를 저장된 로그인으로 다시 연결합니다.":"선택한 그룹의 서버 연결을 먼저 확인해주세요.")
         }
     }
     @ViewBuilder private var loginButtons:some View {
-        if let inspectAccount {
-            Button("현재 로그인 확인",action:inspectAccount).disabled(loading || checkingAccount)
-                .help("계정만 읽습니다. 자동 전환 설정과 무관하며 작업을 중단하거나 서버를 전환하지 않습니다.")
-        }
-        Button(job == nil ? "브라우저로 로그인":"다시 로그인",action:begin)
+        Button(hasLogin ? "브라우저에서 계정 변경…":"브라우저로 로그인",action:begin)
             .disabled(active || loading || (loginDisabled ?? disabled))
             .help((loginDisabled ?? disabled) ? "진행 중인 로그인·서버 전환이 끝난 뒤 로그인해주세요.":"선택한 Codex 홈에서 공식 브라우저 로그인을 시작합니다.")
         if active{Button("로그인 취소",action:cancel)}
         if loading{ProgressView().controlSize(.small).accessibilityLabel("Codex 홈 확인 중")}
     }
-    @ViewBuilder private var accountSummary:some View {
-        if inspection != nil || checkingAccount || inspectionError != nil {
-            VStack(alignment:.leading,spacing:6) {
-                if let inspection {
-                    Text(inspectionStale ? "마지막으로 확인한 연결 계정":"연결 서버 계정").font(.caption).foregroundStyle(.secondary)
-                    if let identity=inspection.identity {
-                        Text(identity.email ?? identity.provider).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                        let detail=[identity.email != nil ? identity.provider:nil,identity.plan].compactMap{$0}.joined(separator:" · ")
-                        if !detail.isEmpty{Text(detail).font(.caption).foregroundStyle(.secondary)}
+    private var hasLogin:Bool {
+        inspection?.savedIdentity?.authenticated==true || inspection?.identity?.authenticated==true
+    }
+    private func accountRow(_ title:String,_ identity:CodexServerAccountIdentity?) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:12) {
+            Text(title).font(.caption).foregroundStyle(.secondary).frame(width:84,alignment:.leading)
+            if let identity {
+                VStack(alignment:.leading,spacing:2) {
+                    Text(identity.email ?? identity.provider).font(.callout.weight(.medium)).foregroundStyle(.primary)
+                        .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    if identity.email != nil,let plan=identity.plan {
+                        Text(identity.provider+" · "+plan).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
                     }
-                    Label(inspection.detail,systemImage:inspection.comparison == .same ? "checkmark.circle":"info.circle")
-                        .font(.caption).fixedSize(horizontal:false,vertical:true)
-                    Text("확인 시각 · "+inspection.observedAt.formatted(date:.omitted,time:.standard))
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+            } else {
+                Text("확인하지 못함").foregroundStyle(.secondary)
+            }
+        }.accessibilityElement(children:.combine)
+    }
+    @ViewBuilder private var accountSummary:some View {
+        if inspection != nil || inspectAccount != nil || connectedCount != nil {
+            VStack(alignment:.leading,spacing:7) {
+                HStack(alignment:.firstTextBaseline,spacing:8) {
+                    if let connectedCount {
+                        Label("연결된 세션 \(connectedCount)개",systemImage:"terminal")
+                    }
+                    if let inspection {
+                        Text((inspectionStale ? "이전 확인 ":"확인 ")+inspection.observedAt.formatted(date:.omitted,time:.standard))
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                    if let inspectAccount {
+                        Button("현재 로그인 확인",systemImage:"arrow.clockwise",action:inspectAccount)
+                            .disabled(loading || checkingAccount)
+                            .help("선택한 그룹의 계정만 읽습니다. 자동 전환 설정과 무관하며 작업을 중단하거나 서버를 전환하지 않습니다.")
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+                if let previewIdentity,checkingAccount {accountRow("연결 서버 계정",previewIdentity)}
+                if let inspection {
+                    if inspectionStale {
+                        Text("마지막 확인 결과 · 현재 계정과 다를 수 있습니다.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    accountRow("연결 서버 계정",inspection.identity)
+                    if inspection.comparison != .same && inspection.comparison != .signedOut {
+                        accountRow("저장된 로그인",inspection.savedIdentity)
+                    }
+                    if !inspectionStale {
+                        Label(inspection.detail,systemImage:inspection.comparison == .same ? "checkmark.circle":"info.circle")
+                            .font(.caption).foregroundStyle(.primary).fixedSize(horizontal:false,vertical:true)
+                    }
                 }
                 if checkingAccount {
-                    HStack(spacing:6){ProgressView().controlSize(.small);Text("로그인 계정 확인 중…").font(.caption)}
+                    HStack(spacing:6){ProgressView().controlSize(.small);Text(previewIdentity==nil ? "로그인 계정 확인 중…":"저장된 로그인과 비교 중…").font(.caption)}
                         .accessibilityElement(children:.combine)
                 }
                 if let inspectionError {
@@ -432,6 +553,9 @@ struct CodexLoginContent: View {
         case "starting": return "브라우저 로그인 준비 중…"
         case "waiting": return "브라우저에서 로그인해주세요"
         case "verifying": return "로그인 완료 확인 중…"
+        case "succeeded":
+            if inspection?.comparison == .same,!inspectionStale {return "로그인 완료 · 연결 서버에서 같은 계정을 확인했습니다."}
+            return "브라우저 로그인 완료 · 세션 적용 상태는 연결 서버 계정에서 확인하세요."
         default: return job.message ?? "로그인 상태를 확인해주세요."
         }
     }
