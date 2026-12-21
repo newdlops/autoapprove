@@ -30,6 +30,11 @@ enum ScrollingApprovalFixture {
         """
     }()
 
+    // When only three picker rows fit, Codex fills the last row with
+    // continuation text and omits both the arrow and the Cancel option.
+    static let compactScreen = screen.replacingOccurrences(
+        of: "     \(token.dropFirst(101).prefix(101))\n↓\n", with: "")
+
     static func request(thread: String, cwd: String, replacing: JSONObject = [:]) -> JSONObject {
         let decisions: [Any] = ["accept", ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["/bin/zsh", "-lc", command]]], "cancel"]
         var params: JSONObject = ["threadId": thread, "turnId": "turn-1", "itemId": "item-1",
@@ -51,6 +56,32 @@ private func approvalCellWrap(_ text:String,width:Int)->String {
 private let reflowPermission="Would you like to run the following command?\n\n  $ echo synthetic_한글🙂\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `echo synthetic-long-command-prefix` (p)\n  3. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
 
 extension ApprovalTests {
+    func testScrollingCodexApprovalWithThreePickerRows() throws {
+        let raw = ScrollingApprovalFixture.compactScreen
+        let continuation = "     " + String(ScrollingApprovalFixture.token.prefix(101))
+        let request = ScrollingApprovalFixture.request(thread: "root", cwd: "/tmp")
+        func verified(_ frame: String) -> FencedCodexVerification? {
+            guard let candidate = PromptDetector.detectServerVerifiedCodex(frame) else { return nil }
+            return CodexSubagentApprovals.verifyScrollingCommand(prompt: candidate, home: "/tmp",
+                threadID: "root", turnID: "turn-1", activeItems: [], requests: [request], resolved: [])
+        }
+        try expectFalse(raw.contains("↓"))
+        try expectNil(PromptDetector.detect(raw, agent: .codex), "A compact menu cannot authorize an input by itself")
+        try expectEqual(verified(raw)?.serverCommand, ScrollingApprovalFixture.serverCommand)
+        try expectEqual(PromptDetector.detectServerVerifiedCodex(raw)?.requestIdentity,
+                        PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.screen)?.requestIdentity)
+        for invalid in [
+            raw.replacingOccurrences(of: "\n" + continuation, with: ""),
+            raw.replacingOccurrences(of: continuation, with: "  3. Other choice"),
+            raw.replacingOccurrences(of: continuation, with: "     different_command"),
+            raw.replacingOccurrences(of: continuation, with: "     " + ScrollingApprovalFixture.token + " end"),
+            raw.replacingOccurrences(of: " end\n", with: " changed\n"),
+            raw.replacingOccurrences(of: "$ printf", with: "$ printf\n  [… 8 lines] ⌃a view all"),
+            raw.replacingOccurrences(of: "› 1.", with: "  1.").replacingOccurrences(of: "  2.", with: "› 2."),
+            raw + "\n› draft"
+        ] { try expectNil(verified(invalid)) }
+    }
+
     func testScrollingCodexApprovalDecodesOneQuotedArgument() throws {
         guard let prompt = PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.quotedScreen) else {
             throw AppError.message("Missing quoted scroll candidate")

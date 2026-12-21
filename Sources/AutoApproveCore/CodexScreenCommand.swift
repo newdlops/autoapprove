@@ -13,11 +13,12 @@ package enum CodexScreenCommand {
         private static let scope = "Yes, and don't ask again for commands that start with `"
         private let commandRows: [String]
         private let scopeRows: [String]
+        private let hasScrollIndicator: Bool
 
         init?(dialog: [String], indents: [Int], choices: [Int], footer: Int) {
             guard choices.count == 2, let first = choices.first, choices[1] == first + 1,
                   dialog[first] == "› 1. Yes, proceed (y)", dialog[first + 1].hasPrefix("2. Yes,"),
-                  footer > first + 2, indents[footer - 1] == 0, dialog[footer - 1].hasPrefix("↓"),
+                  footer > first + 2,
                   dialog[footer...].joined(separator: " ") == "Press enter to confirm or esc to cancel",
                   !dialog.contains(where: { $0.contains("```") }),
                   let marker = dialog[..<first].firstIndex(where: { $0.hasPrefix("$ ") }),
@@ -28,13 +29,21 @@ package enum CodexScreenCommand {
             while body.last == "" { body.removeLast() }
             guard !body.isEmpty, body.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("$ ") && $0 != "$"
                 && $0.range(of: clippedRows, options: .regularExpression) == nil }) else { return nil }
+            // With only three picker rows Codex omits the arrow. The row
+            // immediately above the footer then still belongs to option 2.
+            hasScrollIndicator = indents[footer - 1] == 0 && dialog[footer - 1].hasPrefix("↓")
+            let end = hasScrollIndicator ? footer - 1 : footer
             var scope = [String(dialog[first + 1].dropFirst(3))]
-            for index in (first + 2)..<(footer - 1) {
+            for index in (first + 2)..<end {
                 guard indents[index] >= 5, !dialog[index].isEmpty else { return nil }
                 scope.append(dialog[index])
             }
-            let last = dialog[footer - 1].dropFirst().trimmingCharacters(in: .whitespaces)
-            if !last.isEmpty { scope.append(last) }
+            if hasScrollIndicator {
+                let last = dialog[footer - 1].dropFirst().trimmingCharacters(in: .whitespaces)
+                if !last.isEmpty { scope.append(last) }
+            } else {
+                guard body.count > 1, scope.count > 1 else { return nil }
+            }
             let visible = scope.joined(separator: " ")
             guard visible.hasPrefix(Self.scope), visible.count > Self.scope.count else { return nil }
             commandRows = body
@@ -45,17 +54,21 @@ package enum CodexScreenCommand {
         /// whitespace inside a row or infer any missing part of the command itself.
         func matches(_ command: String) -> Bool {
             guard !command.contains(where: { $0.isNewline }) else { return false }
-            func matchesRows(_ rows: [String], in text: String, allowSuffix: Bool) -> Bool {
+            func remainder(after rows: [String], in text: String) -> Substring? {
                 var remaining = text[...]
                 for (index, row) in rows.enumerated() {
                     if index > 0 { remaining = remaining.drop(while: { $0 == " " }) }
-                    guard remaining.hasPrefix(row) else { return false }
+                    guard remaining.hasPrefix(row) else { return nil }
                     remaining = remaining.dropFirst(row.count)
                 }
-                return allowSuffix || remaining.isEmpty
+                return remaining
             }
-            return matchesRows(commandRows, in: command, allowSuffix: false)
-                && matchesRows(scopeRows, in: Self.scope + command + "` (p)", allowSuffix: true)
+            guard remainder(after: commandRows, in: command)?.isEmpty == true else { return false }
+            // Without an indicator require proof of overflow: the visible
+            // repeated command must be a strict prefix of the verified one.
+            let label = Self.scope + command
+            if !hasScrollIndicator { return remainder(after: scopeRows, in: label)?.isEmpty == false }
+            return remainder(after: scopeRows, in: label + "` (p)") != nil
         }
     }
 

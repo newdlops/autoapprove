@@ -753,6 +753,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Codex approval reflow: unknown delivery never refreshes or retries",tests.testApprovalReflowUnknownDeliveryNeverStartsRefreshOrRetry),
             ("Codex approval reflow: cell-wrapped choices and subagent keep one-time scope",tests.testCodexApprovalCellWrappedChoicesAndSubagentPreserveOneTimeScope),
             ("Codex approval reflow: scrolling menu requires one matching live command", tests.testScrollingCodexApprovalRequiresLiveMatchingCommand),
+            ("Codex approval reflow: scrolling menu fits three rows without an arrow", tests.testScrollingCodexApprovalWithThreePickerRows),
             ("Codex approval reflow: scrolling command accepts adjacent quoted spans only in one argument", tests.testScrollingCodexApprovalDecodesOneQuotedArgument),
             ("Codex approval reflow: scrolling menu and final screen must stay unchanged", tests.testScrollingCodexApprovalChecksVisibleMenuAndFinalFrame),
             ("Codex approval reflow: scrolling approval dispatches only once and respects risk guards", tests.testScrollingCodexApprovalDelivery),

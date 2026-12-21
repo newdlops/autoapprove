@@ -4774,14 +4774,16 @@ extension ApprovalTests {
         defer { engine.stop() }
         engine.updateDiscovery([session], records: records)
         try engine.setAutomatic(session.id, enabled: true)
-        let raw = ScrollingApprovalFixture.screen
+        let raw = ScrollingApprovalFixture.compactScreen
         let danger = raw.replacingOccurrences(of: " end", with: " end && " + protected)
         engine.receiveScreen(sessionID: session.id, raw: danger, generation: "guarded")
         try await waitForRecovery({ engine.snapshot.sessions.first?.systemCommandRisk != nil }, "Check the entire command beyond the visible scope")
         try expect(probe.inputs.isEmpty)
         engine.receiveScreen(sessionID: session.id, raw: raw, generation: "scroll")
         try await waitForRecovery({ probe.inputs.count == 1 }, "A verified scrolling menu must reach the terminal")
-        for _ in 0..<5 { engine.receiveScreen(sessionID: session.id, raw: raw, generation: "scroll") }
+        for frame in [raw, ScrollingApprovalFixture.screen, raw, ScrollingApprovalFixture.screen, raw] {
+            engine.receiveScreen(sessionID: session.id, raw: frame, generation: "scroll")
+        }
         try await Task.sleep(nanoseconds: 250_000_000)
         try expectEqual(probe.inputs.map { $0.1 }, [raw], "The same pending command must not be retried on repaint")
     }
