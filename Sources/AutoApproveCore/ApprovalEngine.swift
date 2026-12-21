@@ -270,7 +270,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let dialogIdentity: String
         let requestIdentity: String
         let verifiedAt: Date
-        let rootThreadID: String
+        let target: CodexReplyTarget
+        var rootThreadID: String { target.threadID.lowercased() }
         let boundThreadID: String?
         let verification: FencedCodexVerification
         let lease: FencedCodexApprovalLease
@@ -9643,7 +9644,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     dialogIdentity: dialogIdentity,
                     requestIdentity: requestIdentity,
                     verifiedAt: verifiedAt,
-                    rootThreadID: resolvedTarget.threadID.lowercased(),
+                    target: resolvedTarget,
                     boundThreadID: recordedBoundThread,
                     verification: verification,
                     lease: lease
@@ -12100,6 +12101,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 verifiedAgyContext = (original, parsed, pending)
             }
             guard stillScheduled() else { return }
+            // A different command can have an identical clipped frame. After
+            // waiting for typing, bind this dispatch to the same pending item
+            // and full command, then run the usual process and input checks.
+            var confirmedClip: UUID?
+            if state.prompt.scrollingCodexCommand?.hasClippedCommand == true {
+                guard let prior = self.validFencedCodexVerification(for: id, generation: state.generation,
+                          dialogIdentity: state.prompt.identity), let check = self.codexQueue.corroborateFencedApproval else { return }
+                let fresh = try? await check(prior.target, session.cwd, state.prompt)
+                guard stillScheduled(), self.verifiedFencedCodexApprovals[id]?.token == prior.token else { return }
+                guard let fresh, fresh == prior.verification,
+                      let command = fresh.serverCommand, let original = prior.verification.serverCommand,
+                      command.utf8.elementsEqual(original.utf8) else {
+                    self.clearFencedCodexVerification(id)
+                    self.fencedCodexCheckCooldown[id] = (state.generation, state.prompt.identity, Date().addingTimeInterval(5))
+                    self.requestApprovalScreen(session)
+                    return
+                }
+                confirmedClip = prior.token
+            }
+            guard stillScheduled() else { return }
             let live = try? await Task.detached(priority: .userInitiated) { try reader(session.tty, session.pid) }.value
             guard stillScheduled() else { return }
             let heldAfterRead = await self.approvalInputHasPriority(id, generation: state.generation, backgroundOnly: checkTargetTab)
@@ -12161,7 +12182,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let activeFencedVerification: VerifiedFencedCodexApproval?
             if current.prompt.serverVerifiedFence {
-                guard let verified = self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity) else {
+                guard let verified = self.validFencedCodexVerification(for: id, generation: current.generation, dialogIdentity: current.prompt.identity),
+                      current.prompt.scrollingCodexCommand?.hasClippedCommand != true || confirmedClip == verified.token else {
                     self.clearFencedCodexVerification(id)
                     self.requestApprovalScreen(session)
                     return

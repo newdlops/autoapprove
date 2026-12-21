@@ -14,8 +14,10 @@ package enum CodexScreenCommand {
         private let commandRows: [String]
         private let scopeRows: [String]
         private let hasScrollIndicator: Bool
+        private let clip: CommandClip?
+        var hasClippedCommand: Bool { clip != nil }
 
-        init?(dialog: [String], indents: [Int], choices: [Int], footer: Int) {
+        init?(dialog: [String], indents: [Int], choices: [Int], footer: Int, selectedWidth: Int) {
             guard choices.count == 2, let first = choices.first, choices[1] == first + 1,
                   dialog[first] == "› 1. Yes, proceed (y)", dialog[first + 1].hasPrefix("2. Yes,"),
                   footer > first + 2,
@@ -26,6 +28,17 @@ package enum CodexScreenCommand {
 
             var body = Array(dialog[marker..<first])
             body[0].removeFirst(2)
+            if let last = body.last, last.hasPrefix("[… "), last.hasSuffix(" view all") {
+                // The selected row is painted across the entire viewport. Codex
+                // reserves two columns at each edge for the command panel.
+                guard footer == first + 3, body.count >= 3, indents[first - 1] == 2,
+                      let parsed = CommandClip(marker: last, header: dialog[..<marker],
+                          width: selectedWidth - 4, visibleCount: body.count - 1) else { return nil }
+                clip = parsed
+                body.removeLast()
+            } else {
+                clip = nil
+            }
             while body.last == "" { body.removeLast() }
             guard !body.isEmpty, body.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("$ ") && $0 != "$"
                 && $0.range(of: clippedRows, options: .regularExpression) == nil }) else { return nil }
@@ -50,25 +63,97 @@ package enum CodexScreenCommand {
             scopeRows = scope
         }
 
-        /// Codex wraps at a word boundary or splits a long token. Do not collapse
-        /// whitespace inside a row or infer any missing part of the command itself.
+        private func remainder(after rows: [String], in text: String) -> Substring? {
+            var remaining = text[...]
+            for (index, row) in rows.enumerated() {
+                if index > 0 { remaining = remaining.drop(while: { $0 == " " }) }
+                guard remaining.hasPrefix(row) else { return nil }
+                remaining = remaining.dropFirst(row.count)
+            }
+            return remaining
+        }
+
+        func matchesReason(_ reason: String?) -> Bool {
+            guard let clip else { return true }
+            guard let reason, !reason.isEmpty, !reason.contains(where: { $0.isNewline }) else { return false }
+            return remainder(after: clip.reasonRows, in: "Reason: " + reason)?.isEmpty == true
+        }
+
+        /// Compare the server command verbatim, allowing only visual wrapping.
         func matches(_ command: String) -> Bool {
             guard !command.contains(where: { $0.isNewline }) else { return false }
-            func remainder(after rows: [String], in text: String) -> Substring? {
-                var remaining = text[...]
-                for (index, row) in rows.enumerated() {
-                    if index > 0 { remaining = remaining.drop(while: { $0 == " " }) }
-                    guard remaining.hasPrefix(row) else { return nil }
-                    remaining = remaining.dropFirst(row.count)
-                }
-                return remaining
+            if let clip {
+                guard !hasScrollIndicator, clip.matches(command, visible: commandRows) else { return false }
+            } else {
+                guard remainder(after: commandRows, in: command)?.isEmpty == true else { return false }
             }
-            guard remainder(after: commandRows, in: command)?.isEmpty == true else { return false }
             // Without an indicator require proof of overflow: the visible
             // repeated command must be a strict prefix of the verified one.
             let label = Self.scope + command
             if !hasScrollIndicator { return remainder(after: scopeRows, in: label)?.isEmpty == false }
             return remainder(after: scopeRows, in: label + "` (p)") != nil
+        }
+
+        /// The "view all" count includes the heading, environment and reason.
+        /// It is neither a count of missing rows nor a shell newline count.
+        private struct CommandClip: Equatable, Sendable {
+            let width: Int
+            let commandHeight: Int
+            let reasonRows: [String]
+
+            init?(marker: String, header: ArraySlice<String>, width: Int, visibleCount: Int) {
+                let prefix = "[… ", suffix = " lines] ⌃a view all"
+                guard marker.hasPrefix(prefix), marker.hasSuffix(suffix),
+                      let total = Int(marker.dropFirst(prefix.count).dropLast(suffix.count)),
+                      marker == prefix + String(total) + suffix, total > header.count + visibleCount,
+                      header.count >= 6, header[0] == "Would you like to run the following command?",
+                      width >= header[0].count, header[1].isEmpty, header[2] == "Environment: local",
+                      header[3].isEmpty, header[4].hasPrefix("Reason: "), header.last == "" else { return nil }
+                self.width = width
+                commandHeight = total - header.count
+                reasonRows = Array(header.dropFirst(4).dropLast())
+                guard reasonRows.allSatisfy({ !$0.isEmpty }) else { return nil }
+            }
+
+            // Reflow the *complete* single-line server argument. Codex moves a
+            // word to the next row before breaking a token wider than the panel.
+            func matches(_ command: String, visible: [String]) -> Bool {
+                let text = "$ " + command
+                var row = "", used = 0, count = 0, spaces = 0
+                func finish() -> Bool {
+                    if count < visible.count {
+                        let expected = count == 0 ? "$ " + visible[count] : visible[count]
+                        guard row == expected else { return false }
+                    }
+                    row = ""
+                    used = 0
+                    count += 1
+                    return count <= commandHeight
+                }
+                for word in text.split(separator: " ", omittingEmptySubsequences: false) {
+                    if word.isEmpty { spaces += 1; continue }
+                    var cells = 0
+                    for scalar in word.unicodeScalars {
+                        let columns = wcwidth(Int32(scalar.value))
+                        guard columns > 0 else { return false }
+                        cells += Int(columns)
+                    }
+                    if used > 0 && used + spaces + cells > width {
+                        guard finish() else { return false }
+                        spaces = 0
+                    }
+                    row += String(repeating: " ", count: spaces)
+                    used += spaces
+                    for scalar in word.unicodeScalars {
+                        let columns = Int(wcwidth(Int32(scalar.value)))
+                        if used + columns > width, !finish() { return false }
+                        row.unicodeScalars.append(scalar)
+                        used += columns
+                    }
+                    spaces = 1
+                }
+                return used > 0 && finish() && count == commandHeight
+            }
         }
     }
 

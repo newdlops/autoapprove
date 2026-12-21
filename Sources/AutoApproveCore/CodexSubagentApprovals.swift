@@ -363,7 +363,20 @@ package enum CodexSubagentApprovals {
             guard isPendingApprovalItem(item), item["id"] as? String == itemID,
                   item["command"] as? String == command, (item["cwd"] as? String ?? cwd) == cwd else { return nil }
         }
-        guard menu.matches(unwrapShellCommand(command) ?? command) else { return nil }
+        let unwrapped = unwrapShellCommand(command)
+        if menu.hasClippedCommand {
+            // A visible prefix cannot identify the hidden tail. Require the
+            // same complete shell argument in all three request fields. The
+            // permanent decision is evidence only. Never select it.
+            guard let unwrapped, menu.matchesReason(params["reason"] as? String),
+                  let proposed = params["proposedExecpolicyAmendment"] as? [String], proposed.count == 3,
+                  command.hasPrefix(proposed[0] + " " + proposed[1] + " "),
+                  proposed[2].utf8.elementsEqual(unwrapped.utf8),
+                  let amendment = (decisions[1] as? JSONObject)?["acceptWithExecpolicyAmendment"] as? JSONObject,
+                  let arguments = amendment["execpolicy_amendment"] as? [String], arguments == proposed,
+                  arguments[2].utf8.elementsEqual(unwrapped.utf8) else { return nil }
+        }
+        guard menu.matches(unwrapped ?? command) else { return nil }
         return FencedCodexVerification(home: home, threadID: threadID, turnID: turnID, itemID: itemID,
             serverCommand: command, serverCommandCWD: cwd)
     }

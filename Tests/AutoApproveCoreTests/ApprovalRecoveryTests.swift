@@ -4745,6 +4745,21 @@ extension ApprovalTests {
     }
 
     func testScrollingCodexApprovalDelivery() async throws {
+        try await exerciseScrollingApproval(clipped: false)
+    }
+
+    func testScrollingCodexApprovalHiddenTail() async throws {
+        try await exerciseScrollingApproval(clipped: true)
+    }
+
+    private func exerciseScrollingApproval(clipped: Bool) async throws {
+        final class Observations: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            var calls: Int { lock.withLock { count } }
+            func next() -> Int { lock.withLock { count += 1; return count } }
+        }
+        let observations = Observations()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-scrolling-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let records = ProcessDiscovery.parse("82042 1 ttys893 82042 82042 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
@@ -4760,12 +4775,22 @@ extension ApprovalTests {
         let transport = CodexReplyTransport(prepare: { _, _ in target }, send: { _, _ in "queued" },
             prepareMessage: { _ in target }, prepareQueue: { _, _ in target })
         var queue = CodexQueueTransport(list: { _ in [] }, delete: { _, _ in .init(removed: []) })
-        let protected = "sudo rm -rf /tmp/autoapprove-protected-fixture"
+        let protected = clipped ? "sudo rm -rf /tmp/fixture" : "sudo rm -rf /tmp/autoapprove-protected-fixture"
         queue.corroborateFencedApproval = { owner, cwd, prompt in
-            let command = prompt.dialog.contains(protected) ?
-                ScrollingApprovalFixture.serverCommand.replacingOccurrences(of: " end", with: " end && " + protected) :
-                ScrollingApprovalFixture.serverCommand
-            let request = ScrollingApprovalFixture.request(thread: owner.threadID, cwd: cwd, replacing: ["command": command])
+            let call = observations.next()
+            let request: JSONObject
+            if clipped {
+                // The full command is unchanged on screen. First hide a protected
+                // operand, then replace the pending item during pre-dispatch validation.
+                let argument = ScrollingApprovalFixture.command + (call == 1 ? " && " + protected : "")
+                request = ScrollingApprovalFixture.clippedRequest(thread: owner.threadID, cwd: cwd, argument: argument,
+                    replacing: call == 3 ? ["itemId": "other-item"] : [:])
+            } else {
+                let command = prompt.dialog.contains(protected) ?
+                    ScrollingApprovalFixture.serverCommand.replacingOccurrences(of: " end", with: " end && " + protected) :
+                    ScrollingApprovalFixture.serverCommand
+                request = ScrollingApprovalFixture.request(thread: owner.threadID, cwd: cwd, replacing: ["command": command])
+            }
             return CodexSubagentApprovals.verifyScrollingCommand(prompt: prompt, home: owner.home, threadID: owner.threadID,
                 turnID: "turn-1", activeItems: [], requests: [request], resolved: [])
         }
@@ -4774,13 +4799,20 @@ extension ApprovalTests {
         defer { engine.stop() }
         engine.updateDiscovery([session], records: records)
         try engine.setAutomatic(session.id, enabled: true)
-        let raw = ScrollingApprovalFixture.compactScreen
-        let danger = raw.replacingOccurrences(of: " end", with: " end && " + protected)
+        let raw = clipped ? ScrollingApprovalFixture.clippedScreen : ScrollingApprovalFixture.compactScreen
+        let danger = clipped ? raw : raw.replacingOccurrences(of: " end", with: " end && " + protected)
         engine.receiveScreen(sessionID: session.id, raw: danger, generation: "guarded")
         try await waitForRecovery({ engine.snapshot.sessions.first?.systemCommandRisk != nil }, "Check the entire command beyond the visible scope")
         try expect(probe.inputs.isEmpty)
+        if clipped {
+            engine.receiveScreen(sessionID: session.id, raw: raw, generation: "changed")
+            try await waitForRecovery({ observations.calls >= 3 }, "Recheck the hidden command before dispatch")
+            try await Task.sleep(nanoseconds: 150_000_000)
+            try expect(probe.inputs.isEmpty, "Never answer a different item with an identical visible prefix")
+        }
         engine.receiveScreen(sessionID: session.id, raw: raw, generation: "scroll")
         try await waitForRecovery({ probe.inputs.count == 1 }, "A verified scrolling menu must reach the terminal")
+        if clipped { try expectEqual(observations.calls, 5) }
         for frame in [raw, ScrollingApprovalFixture.screen, raw, ScrollingApprovalFixture.screen, raw] {
             engine.receiveScreen(sessionID: session.id, raw: frame, generation: "scroll")
         }

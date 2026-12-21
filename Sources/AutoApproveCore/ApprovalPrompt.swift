@@ -120,7 +120,7 @@ public enum PromptDetector {
                   heading.marker == "Would you like to run the following command?",
                   lines[..<promptIndex].filter({ $0.hasPrefix("```") }).count % 2 == 0,
                   let menu = CodexScreenCommand.ScrollingMenu(dialog: dialog, indents: indents,
-                                                              choices: rows, footer: footerStart) else { return nil }
+                      choices: rows, footer: footerStart, selectedWidth: rawLines[promptIndex + selectedYes].count) else { return nil }
             scrollingMenu = menu
         }
         let summary = dialog.prefix(selectedYes).filter { !$0.isEmpty }.joined(separator: "\n")

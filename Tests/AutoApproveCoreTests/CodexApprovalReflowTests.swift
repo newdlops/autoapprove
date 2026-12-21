@@ -35,6 +35,24 @@ enum ScrollingApprovalFixture {
     static let compactScreen = screen.replacingOccurrences(
         of: "     \(token.dropFirst(101).prefix(101))\n↓\n", with: "")
 
+    // Six heading rows, "$ printf", then 37 wrapped rows of command.
+    // Only the first few rows fit above Codex's view-all hint.
+    static let clippedScreen: String = {
+        let parts = compactScreen.components(separatedBy: "› 1. Yes, proceed (y)")
+        let selected = "› 1. Yes, proceed (y)".padding(toLength: 151, withPad: " ", startingAt: 0)
+        let lines = parts[0].components(separatedBy: "\n").prefix(18)
+        return lines.joined(separator: "\n") + "\n  [… 44 lines] ⌃a view all\n" + selected + parts[1]
+    }()
+
+    static func clippedRequest(thread: String, cwd: String, argument: String = command,
+                               replacing: JSONObject = [:]) -> JSONObject {
+        let argv = ["/bin/zsh", "-lc", argument]
+        let decisions: [Any] = ["accept", ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": argv]], "cancel"]
+        let fields: JSONObject = ["command": "/bin/zsh -lc '" + argument + "'", "reason": "Check the isolated fixture?",
+                                  "proposedExecpolicyAmendment": argv, "availableDecisions": decisions]
+        return request(thread: thread, cwd: cwd, replacing: fields.merging(replacing) { _, new in new })
+    }
+
     static func request(thread: String, cwd: String, replacing: JSONObject = [:]) -> JSONObject {
         let decisions: [Any] = ["accept", ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["/bin/zsh", "-lc", command]]], "cancel"]
         var params: JSONObject = ["threadId": thread, "turnId": "turn-1", "itemId": "item-1",
@@ -56,6 +74,42 @@ private func approvalCellWrap(_ text:String,width:Int)->String {
 private let reflowPermission="Would you like to run the following command?\n\n  $ echo synthetic_한글🙂\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `echo synthetic-long-command-prefix` (p)\n  3. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
 
 extension ApprovalTests {
+    func testScrollingCodexApprovalWithClippedCommand() throws {
+        let raw = ScrollingApprovalFixture.clippedScreen
+        let original = ScrollingApprovalFixture.command
+        let other = original.replacingOccurrences(of: " end", with: " alt")
+        let request = ScrollingApprovalFixture.clippedRequest(thread: "root", cwd: "/tmp")
+        func verify(_ frame: String, _ requests: [JSONObject]) -> FencedCodexVerification? {
+            guard let candidate = PromptDetector.detectServerVerifiedCodex(frame) else { return nil }
+            return CodexSubagentApprovals.verifyScrollingCommand(prompt: candidate, home: "/tmp",
+                threadID: "root", turnID: "turn-1", activeItems: [], requests: requests, resolved: [])
+        }
+        try expectNil(PromptDetector.detect(raw, agent: .codex))
+        try expectEqual(verify(raw, [request])?.serverCommand, ScrollingApprovalFixture.serverCommand)
+        try expectNil(verify(raw, []))
+        try expectNil(verify(raw, [request, request]))
+        try expectNil(verify(raw, [ScrollingApprovalFixture.request(thread: "root", cwd: "/tmp")]))
+        let changes: [JSONObject] = [
+            ["command": "/bin/zsh -lc '" + other + "'"],
+            ["proposedExecpolicyAmendment": ["/bin/zsh", "-lc", other]],
+            ["availableDecisions": ["accept", ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["/bin/zsh", "-lc", other]]], "cancel"] as [Any]],
+            ["reason": "A different question?"], ["reason": NSNull()], ["environmentId": "remote"]
+        ]
+        for change in changes {
+            try expectNil(verify(raw, [ScrollingApprovalFixture.clippedRequest(thread: "root", cwd: "/tmp", replacing: change)]))
+        }
+        for invalid in [
+            raw.replacingOccurrences(of: "44 lines", with: "43 lines"),
+            raw.replacingOccurrences(of: "⌃a view all", with: "view all"),
+            raw.replacingOccurrences(of: "[… 44 lines]", with: "[… 2 lines]\n  [… 44 lines]"),
+            raw.replacingOccurrences(of: "$ printf", with: "$ echo"),
+            raw.replacingOccurrences(of: "     synthetic_", with: "     different_"),
+            raw.replacingOccurrences(of: "Reason: Check", with: "Reason: Skip"),
+            raw.replacingOccurrences(of: "› 1.", with: "  1."),
+            raw + "\n› draft"
+        ] { try expectNil(verify(invalid, [request])) }
+    }
+
     func testScrollingCodexApprovalWithThreePickerRows() throws {
         let raw = ScrollingApprovalFixture.compactScreen
         let continuation = "     " + String(ScrollingApprovalFixture.token.prefix(101))
