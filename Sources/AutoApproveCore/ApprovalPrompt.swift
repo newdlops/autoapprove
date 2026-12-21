@@ -31,6 +31,7 @@ public struct ApprovalPrompt: Equatable, Sendable {
     public var hasRequestBoundary: Bool = true
     var fileEditDestination: String? = nil
     var serverVerifiedFence: Bool = false
+    var scrollingCodexCommand: CodexScreenCommand.ScrollingMenu? = nil
     var verifiedServerCommand: String? = nil
     var verifiedServerCommandCWD: String? = nil
     var verifiedServerItemKey: String? = nil
@@ -51,9 +52,8 @@ public enum PromptDetector {
         detect(screen, agent: agent, prepared: DetectionLines(screen))
     }
 
-    /// Parses a Codex permission dialog when preceding scrollback or the request body
-    /// contains triple backticks. Callers must corroborate an active `waitingOnApproval`
-    /// state from the owning Codex server before treating the screen as actionable.
+    /// Parses a candidate with code fences or a scrolling command menu. Callers must
+    /// corroborate the request with the owning Codex server before taking action.
     package static func detectServerVerifiedCodex(_ screen: String) -> ApprovalPrompt? {
         detectServerVerifiedCodex(screen, prepared: DetectionLines(screen))
     }
@@ -114,7 +114,15 @@ public enum PromptDetector {
             guard YesNoConfirmation.isToolPermissionMenu(labels) else { return nil }
         }
         let permissionLabels=agent == .codex ? labels.map(YesNoConfirmation.codexTerminalLabel):labels
-        guard YesNoConfirmation.singleApprovalIndex(permissionLabels) == 0 else { return nil }
+        var scrollingMenu: CodexScreenCommand.ScrollingMenu?
+        if YesNoConfirmation.singleApprovalIndex(permissionLabels) != 0 {
+            guard allowFencedCodex, agent == .codex,
+                  heading.marker == "Would you like to run the following command?",
+                  lines[..<promptIndex].filter({ $0.hasPrefix("```") }).count % 2 == 0,
+                  let menu = CodexScreenCommand.ScrollingMenu(dialog: dialog, indents: indents,
+                                                              choices: rows, footer: footerStart) else { return nil }
+            scrollingMenu = menu
+        }
         let summary = dialog.prefix(selectedYes).filter { !$0.isEmpty }.joined(separator: "\n")
         if allowFencedCodex && agent == .codex {
             // Even with server corroboration, reject menus whose choices or footer contain code fences.
@@ -141,7 +149,7 @@ public enum PromptDetector {
             dialog: rawLines[start...].joined(separator: "\n"), requestIdentity: fingerprint(compactIdentity),
             hasRequestBoundary: requestStart != nil,
             fileEditDestination: agent == .claude ? claudeEditDestination(lines, start: requestStart, heading: promptIndex, selected: promptIndex + selectedYes) : nil,
-            serverVerifiedFence: allowFencedCodex && agent == .codex)
+            serverVerifiedFence: allowFencedCodex && agent == .codex, scrollingCodexCommand: scrollingMenu)
     }
 
     public static func normalizedLines(_ screen: String) -> [String] {

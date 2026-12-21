@@ -2,6 +2,40 @@ import Foundation
 import JavaScriptCore
 import AutoApproveCore
 
+enum ScrollingApprovalFixture {
+    static let token = String(repeating: "synthetic_path_", count: 360)
+    static let command = "printf " + token + " end"
+    static let serverCommand = "/bin/zsh -lc '" + command + "'"
+    static let screen: String = {
+        let pieces = stride(from: 0, to: token.count, by: 147).map { String(token.dropFirst($0).prefix(147)) }
+        return """
+          Would you like to run the following command?
+
+          Environment: local
+
+          Reason: Check the isolated fixture?
+
+          $ printf
+          \(pieces.joined(separator: "\n  ")) end
+
+        › 1. Yes, proceed (y)
+          2. Yes, and don't ask again for commands that start with `printf
+             \(token.prefix(101))
+             \(token.dropFirst(101).prefix(101))
+        ↓
+          Press enter to confirm or esc to cancel
+        """
+    }()
+
+    static func request(thread: String, cwd: String, replacing: JSONObject = [:]) -> JSONObject {
+        let decisions: [Any] = ["accept", ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["/bin/zsh", "-lc", command]]], "cancel"]
+        var params: JSONObject = ["threadId": thread, "turnId": "turn-1", "itemId": "item-1",
+            "kind": "command", "command": serverCommand, "cwd": cwd, "environmentId": "local", "availableDecisions": decisions]
+        params.merge(replacing) { _, changed in changed }
+        return ["id": "fixture-rpc", "method": "item/commandExecution/requestApproval", "params": params]
+    }
+}
+
 private func approvalCellWrap(_ text:String,width:Int)->String {
     var result:[String]=[]
     for line in text.components(separatedBy:"\n") {
@@ -14,6 +48,80 @@ private func approvalCellWrap(_ text:String,width:Int)->String {
 private let reflowPermission="Would you like to run the following command?\n\n  $ echo synthetic_한글🙂\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `echo synthetic-long-command-prefix` (p)\n  3. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
 
 extension ApprovalTests {
+    func testScrollingCodexApprovalRequiresLiveMatchingCommand() throws {
+        let raw = ScrollingApprovalFixture.screen
+        let cwd = "/tmp/scrolling-codex"
+        let thread = "00000000-0000-4000-8000-000000000010"
+        try expectNil(PromptDetector.detect(raw, agent: .codex), "A missing cancel option never suffices on its own")
+        try expectNil(PromptDetector.detect(raw, agent: .claude))
+        guard let prompt = PromptDetector.detectServerVerifiedCodex(raw) else { throw AppError.message("Missing scrolling menu") }
+        try expectEqual(prompt.answer, "1")
+        let request = ScrollingApprovalFixture.request(thread: thread, cwd: cwd)
+        func verify(_ requests: [JSONObject], _ active: [JSONObject] = [], resolved: Set<String> = []) -> FencedCodexVerification? {
+            CodexSubagentApprovals.verifyScrollingCommand(prompt: prompt, home: cwd, threadID: thread,
+                turnID: "turn-1", activeItems: active, requests: requests, resolved: resolved)
+        }
+        let command = ScrollingApprovalFixture.serverCommand
+        let item: JSONObject = ["id": "item-1", "status": "inProgress", "type": "commandExecution", "command": command, "cwd": cwd]
+        try expectEqual(verify([request])?.serverCommand, command, "Keep the full command even when history omits the item")
+        try expectEqual(verify([request], [item])?.serverCommandCWD, cwd)
+        try expectNil(verify([]))
+        try expectNil(verify([request, request]))
+        try expectNil(verify([request], resolved: ["s:fixture-rpc"]))
+        try expectNil(verify([request], [item, item]))
+        try expectNil(verify([request], [item.merging(["processId": "123"]) { _, new in new }]))
+        try expectNil(verify([request], [item.merging(["id": "other"]) { _, new in new }]))
+        try expectNil(verify([request.merging(["method": "item/fileChange/requestApproval"]) { _, new in new }]))
+        let changes: [JSONObject] = [
+            ["threadId": "other"], ["turnId": "other"], ["itemId": ""], ["kind": "writeStdin"],
+            ["kind": "humanCommand"], ["environmentId": "remote"], ["cwd": "relative"],
+            ["command": command.replacingOccurrences(of: " end", with: " extra end")],
+            ["command": command.replacingOccurrences(of: " end", with: "\nend")],
+            ["command": command.replacingOccurrences(of: " end", with: "  end")],
+            ["availableDecisions": ["acceptForSession", "cancel"]], ["networkApprovalContext": ["host": "example.invalid"]],
+            ["additionalPermissions": ["network": true]]
+        ]
+        for change in changes {
+            try expectNil(verify([ScrollingApprovalFixture.request(thread: thread, cwd: cwd, replacing: change)]))
+        }
+    }
+
+    func testScrollingCodexApprovalChecksVisibleMenuAndFinalFrame() throws {
+        let raw = ScrollingApprovalFixture.screen
+        for invalid in [
+            raw.replacingOccurrences(of: "↓", with: ""),
+            raw.replacingOccurrences(of: "↓", with: "↑"),
+            raw.replacingOccurrences(of: "↓", with: "  3. Select model\n↓"),
+            raw.replacingOccurrences(of: "› 1.", with: "  1.").replacingOccurrences(of: "  2.", with: "› 2."),
+            raw.replacingOccurrences(of: "Yes, proceed (y)", with: "Yes, always (y)"),
+            raw.replacingOccurrences(of: "don't ask again", with: "save the session"),
+            raw.replacingOccurrences(of: "Environment: local", with: "Environment: unknown"),
+            raw.replacingOccurrences(of: "$ printf", with: "$ printf\n  [… 4 lines]"),
+            raw.replacingOccurrences(of: "or esc to cancel", with: "or esc to…"),
+            "```text\n" + raw, raw + "\n› unfinished draft"
+        ] { try expectNil(PromptDetector.detectServerVerifiedCodex(invalid)) }
+        let changed = raw.replacingOccurrences(of: "`printf", with: "`echo")
+        guard let mismatch = PromptDetector.detectServerVerifiedCodex(changed) else { throw AppError.message("Missing scope candidate") }
+        let request = ScrollingApprovalFixture.request(thread: "thread", cwd: "/tmp")
+        try expectNil(CodexSubagentApprovals.verifyScrollingCommand(prompt: mismatch, home: "/tmp", threadID: "thread",
+            turnID: "turn-1", activeItems: [], requests: [request], resolved: []))
+        let lease = FencedCodexApprovalLease(expiresAt: Date().addingTimeInterval(5))
+        let script = try TerminalAdapter.approvalScript(tty: "/dev/scroll", expectedScreen: raw, agent: .codex,
+            permit: nil, fencedLease: lease)
+        let js = JSContext()!
+        js.evaluateScript("""
+        var writes=[],tab={tty:()=>'/dev/scroll',contents:()=>current,processes:()=>['codex']};
+        function Application(){return {frontmost:()=>false,running:()=>true,windows:()=>[{tabs:()=>[tab]}],doScript:value=>writes.push(value)};}
+        """)
+        for frame in [changed, raw.replacingOccurrences(of: "$ printf", with: "$ echo"), raw + "\n› draft"] {
+            js.setObject(frame, forKeyedSubscript: "current" as NSString)
+            try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "screenChanged")
+        }
+        js.setObject(raw, forKeyedSubscript: "current" as NSString)
+        try expectEqual(js.evaluateTerminalFixture(script)?.toString(), "sent")
+        try expectEqual(js.evaluateScript("JSON.stringify(writes)")?.toString(), "[\"\"]", "Only confirm the selected first choice")
+    }
+
     func testCodexApprovalCellWrappedChoicesAndSubagentPreserveOneTimeScope() throws {
         for child in [false,true] {
             let raw=child ? reflowPermission.replacingOccurrences(of:"\n\n  $",with:"\n\nThread: synthetic [explorer]\n\n  $")+" or o to open thread":reflowPermission

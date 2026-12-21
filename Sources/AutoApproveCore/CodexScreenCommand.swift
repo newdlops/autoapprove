@@ -7,6 +7,58 @@ package enum CodexScreenCommand {
     private static let selectedFirst = #"^[›❯»>]\s*1\.\s+"#
     private static let clippedRows = #"^\[(?:…|\.\.\.)\s+\d+\s+lines?\]"#
 
+    /// A long repeated command can push Cancel below Codex's scrollable picker.
+    /// This is evidence for a server lookup only, never a complete permission menu.
+    struct ScrollingMenu: Equatable, Sendable {
+        private static let scope = "Yes, and don't ask again for commands that start with `"
+        private let commandRows: [String]
+        private let scopeRows: [String]
+
+        init?(dialog: [String], indents: [Int], choices: [Int], footer: Int) {
+            guard choices.count == 2, let first = choices.first, choices[1] == first + 1,
+                  dialog[first] == "› 1. Yes, proceed (y)", dialog[first + 1].hasPrefix("2. Yes,"),
+                  footer > first + 2, indents[footer - 1] == 0, dialog[footer - 1].hasPrefix("↓"),
+                  dialog[footer...].joined(separator: " ") == "Press enter to confirm or esc to cancel",
+                  !dialog.contains(where: { $0.contains("```") }),
+                  let marker = dialog[..<first].firstIndex(where: { $0.hasPrefix("$ ") }),
+                  dialog[..<marker].contains("Environment: local") else { return nil }
+
+            var body = Array(dialog[marker..<first])
+            body[0].removeFirst(2)
+            while body.last == "" { body.removeLast() }
+            guard !body.isEmpty, body.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("$ ") && $0 != "$"
+                && $0.range(of: clippedRows, options: .regularExpression) == nil }) else { return nil }
+            var scope = [String(dialog[first + 1].dropFirst(3))]
+            for index in (first + 2)..<(footer - 1) {
+                guard indents[index] >= 5, !dialog[index].isEmpty else { return nil }
+                scope.append(dialog[index])
+            }
+            let last = dialog[footer - 1].dropFirst().trimmingCharacters(in: .whitespaces)
+            if !last.isEmpty { scope.append(last) }
+            let visible = scope.joined(separator: " ")
+            guard visible.hasPrefix(Self.scope), visible.count > Self.scope.count else { return nil }
+            commandRows = body
+            scopeRows = scope
+        }
+
+        /// Codex wraps at a word boundary or splits a long token. Do not collapse
+        /// whitespace inside a row or infer any missing part of the command itself.
+        func matches(_ command: String) -> Bool {
+            guard !command.contains(where: { $0.isNewline }) else { return false }
+            func matchesRows(_ rows: [String], in text: String, allowSuffix: Bool) -> Bool {
+                var remaining = text[...]
+                for (index, row) in rows.enumerated() {
+                    if index > 0 { remaining = remaining.drop(while: { $0 == " " }) }
+                    guard remaining.hasPrefix(row) else { return false }
+                    remaining = remaining.dropFirst(row.count)
+                }
+                return allowSuffix || remaining.isEmpty
+            }
+            return matchesRows(commandRows, in: command, allowSuffix: false)
+                && matchesRows(scopeRows, in: Self.scope + command + "` (p)", allowSuffix: true)
+        }
+    }
+
     package enum Body {
         case other
         case incomplete

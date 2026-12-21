@@ -260,13 +260,11 @@ package enum CodexSubagentApprovals {
         return try activity(root: target.threadID, rows: currentSubtree(connection,root:root,loaded:loaded), loaded: loaded)
     }
 
-    /// Read-only server check used to corroborate a Codex approval screen whose
-    /// transcript or command body contains triple backticks. Never responds to RPCs,
-    /// ignores unloaded stored rows, rejects ambiguous sibling/parallel candidates,
-    /// and requires the unique pending `inProgress` item on the owning loaded thread
-    /// to match the exact request shown on screen with meaningful whitespace preserved.
+    /// Corroborate a fenced or scrolling approval with its loaded owner. Never
+    /// respond to a server request here. The terminal retains the single delivery.
     package static func corroborateFencedApproval(target: CodexReplyTarget, cwd: String, prompt: ApprovalPrompt) throws -> FencedCodexVerification? {
-        let connection = try CodexQueueConnection(home: target.home, captureApprovals: false, timeout: 4)
+        let scrolling = prompt.scrollingCodexCommand != nil
+        let connection = try CodexQueueConnection(home: target.home, captureApprovals: scrolling, timeout: 4)
         let root = try connection.request("thread/read", ["threadId": target.threadID, "includeTurns": false])["thread"] as? JSONObject
         guard let root, root["id"] as? String == target.threadID,
               let rootCWD = root["cwd"] as? String,
@@ -299,6 +297,23 @@ package enum CodexSubagentApprovals {
         // with a processId or output) so a parallel running item or stdin approval cannot
         // be hidden by filtering and confused with another item in the same turn.
         let activeExecutionItems = (turn["items"] as? [JSONObject] ?? []).filter(isActiveExecutionItem)
+        if scrolling {
+            // Codex can omit the pending command from turn history until it is
+            // accepted. Subscribe only to this already-loaded, waiting thread
+            // to see the outstanding request, just as in the child poller.
+            guard turn["items"] is [JSONObject], activeExecutionItems.count <= 1,
+                  activeExecutionItems.allSatisfy(isPendingApprovalItem), !Task.isCancelled,
+                  let attached = try connection.request("thread/resume", ["threadId": threadID, "excludeTurns": true])["thread"] as? JSONObject,
+                  attached["id"] as? String == threadID, attached["cwd"] as? String == threadCWD,
+                  attached["parentThreadId"] as? String == row["parentThreadId"] as? String,
+                  isWaitingApprovalStatus(attached) else { return nil }
+            try connection.collectRequests()
+            guard let refreshed = try connection.request("thread/read", ["threadId": threadID, "includeTurns": false])["thread"] as? JSONObject,
+                  refreshed["id"] as? String == threadID, refreshed["cwd"] as? String == threadCWD,
+                  isWaitingApprovalStatus(refreshed), !Task.isCancelled else { return nil }
+            return verifyScrollingCommand(prompt: prompt, home: target.home, threadID: threadID, turnID: turnID,
+                activeItems: activeExecutionItems, requests: connection.pendingRequests, resolved: connection.resolvedRequests)
+        }
         guard activeExecutionItems.count == 1, let item = activeExecutionItems.first,
               isPendingApprovalItem(item),
               let itemID = item["id"] as? String, !itemID.isEmpty,
@@ -314,6 +329,32 @@ package enum CodexSubagentApprovals {
         let serverCommandCWD = (item["cwd"] as? String) ?? threadCWD
         return FencedCodexVerification(home: target.home, threadID: threadID, turnID: turnID, itemID: itemID,
             serverCommand: serverCommand, serverCommandCWD: serverCommandCWD)
+    }
+
+    package static func verifyScrollingCommand(prompt: ApprovalPrompt, home: String, threadID: String, turnID: String,
+                                                activeItems: [JSONObject], requests: [JSONObject], resolved: Set<String>) -> FencedCodexVerification? {
+        guard let menu = prompt.scrollingCodexCommand, case .command = CodexScreenCommand.read(prompt.dialog),
+              requests.count == 1, let request = requests.first, let id = request["id"],
+              let key = CodexQueueConnection.requestKey(id), !resolved.contains(key),
+              request["method"] as? String == "item/commandExecution/requestApproval",
+              let params = request["params"] as? JSONObject, params["kind"] as? String == "command",
+              params["threadId"] as? String == threadID, params["turnId"] as? String == turnID,
+              let itemID = params["itemId"] as? String, !itemID.isEmpty,
+              params["environmentId"] as? String == "local",
+              params["networkApprovalContext"] == nil, params["additionalPermissions"] == nil,
+              let cwd = params["cwd"] as? String, cwd.hasPrefix("/"),
+              let command = params["command"] as? String, !command.isEmpty,
+              let decisions = params["availableDecisions"] as? [Any], decisions.count == 3,
+              decisions[0] as? String == "accept", decisions[2] as? String == "cancel",
+              (decisions[1] as? JSONObject)?["acceptWithExecpolicyAmendment"] is JSONObject,
+              activeItems.count <= 1 else { return nil }
+        if let item = activeItems.first {
+            guard isPendingApprovalItem(item), item["id"] as? String == itemID,
+                  item["command"] as? String == command, (item["cwd"] as? String ?? cwd) == cwd else { return nil }
+        }
+        guard menu.matches(unwrapShellCommand(command) ?? command) else { return nil }
+        return FencedCodexVerification(home: home, threadID: threadID, turnID: turnID, itemID: itemID,
+            serverCommand: command, serverCommandCWD: cwd)
     }
 
     /// A matching screen by itself is never evidence of another permission.

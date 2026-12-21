@@ -4744,6 +4744,48 @@ extension ApprovalTests {
         try expect(engine.snapshot.sessions.first?.pendingInTerminal == true, "The original review reservation remains visible")
     }
 
+    func testScrollingCodexApprovalDelivery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-scrolling-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("82042 1 ttys893 82042 82042 Mon Sep 21 09:00:00 2026 /usr/local/bin/codex")
+        var session = AgentSession(id: records[0].key, agent: .codex, pid: records[0].pid, started: records[0].started,
+            tty: "/dev/" + records[0].tty, cwd: directory.path, terminal: .terminal)
+        session.channel = .terminalScreen
+        let probe = ApprovalRecoveryProbe()
+        let adapter = ScreenHostAdapter(screens: { _ in TerminalSnapshot() }, approve: { target, raw, _ in
+            try expect(target.serverVerifiedCodexApproval)
+            return try probe.approve(target, raw)
+        }, reveal: { _ in nil })
+        let target = CodexReplyTarget(executable: "", home: directory.path, threadID: UUID().uuidString)
+        let transport = CodexReplyTransport(prepare: { _, _ in target }, send: { _, _ in "queued" },
+            prepareMessage: { _ in target }, prepareQueue: { _, _ in target })
+        var queue = CodexQueueTransport(list: { _ in [] }, delete: { _, _ in .init(removed: []) })
+        let protected = "sudo rm -rf /tmp/autoapprove-protected-fixture"
+        queue.corroborateFencedApproval = { owner, cwd, prompt in
+            let command = prompt.dialog.contains(protected) ?
+                ScrollingApprovalFixture.serverCommand.replacingOccurrences(of: " end", with: " end && " + protected) :
+                ScrollingApprovalFixture.serverCommand
+            let request = ScrollingApprovalFixture.request(thread: owner.threadID, cwd: cwd, replacing: ["command": command])
+            return CodexSubagentApprovals.verifyScrollingCommand(prompt: prompt, home: owner.home, threadID: owner.threadID,
+                turnID: "turn-1", activeItems: [], requests: [request], resolved: [])
+        }
+        let engine = try ApprovalEngine(paths: AppPaths(directory: directory), questionTransport: transport,
+            processReader: { records }, screenAdapters: [.terminal: adapter], codexQueue: queue)
+        defer { engine.stop() }
+        engine.updateDiscovery([session], records: records)
+        try engine.setAutomatic(session.id, enabled: true)
+        let raw = ScrollingApprovalFixture.screen
+        let danger = raw.replacingOccurrences(of: " end", with: " end && " + protected)
+        engine.receiveScreen(sessionID: session.id, raw: danger, generation: "guarded")
+        try await waitForRecovery({ engine.snapshot.sessions.first?.systemCommandRisk != nil }, "Check the entire command beyond the visible scope")
+        try expect(probe.inputs.isEmpty)
+        engine.receiveScreen(sessionID: session.id, raw: raw, generation: "scroll")
+        try await waitForRecovery({ probe.inputs.count == 1 }, "A verified scrolling menu must reach the terminal")
+        for _ in 0..<5 { engine.receiveScreen(sessionID: session.id, raw: raw, generation: "scroll") }
+        try await Task.sleep(nanoseconds: 250_000_000)
+        try expectEqual(probe.inputs.map { $0.1 }, [raw], "The same pending command must not be retried on repaint")
+    }
+
     func testServerVerifiedFencedCodexApprovalAndRiskGuards() async throws {
         final class ServerVerifier: @unchecked Sendable {
             private let lock = NSLock()
@@ -5194,6 +5236,13 @@ extension ApprovalTests {
                           let method = obj["method"] as? String else { continue }
                     guard let reqID = obj["id"] else { continue }
                     let params = obj["params"] as? JSONObject ?? [:]
+                    if method == "thread/resume", mode.hasPrefix("scrolling_"),
+                       params["threadId"] as? String == rootID, params["excludeTurns"] as? Bool == true {
+                        sendFrame(fd, ScrollingApprovalFixture.request(thread: rootID, cwd: cwd))
+                        if mode == "scrolling_resolved" {
+                            sendFrame(fd, ["method": "serverRequest/resolved", "params": ["requestId": "fixture-rpc"]])
+                        }
+                    }
                     sendFrame(fd, respond(id: reqID, method: method, params: params, mode: mode))
                 }
             }
@@ -5206,6 +5255,7 @@ extension ApprovalTests {
                 let runningWithPIDItem: JSONObject = ["id": "item-3", "type": "commandExecution", "status": "inProgress", "command": "tail -f /dev/null", "processId": "75522", "cwd": cwd]
                 let turnItems: [JSONObject]
                 switch mode {
+                case "scrolling_pending", "scrolling_resolved": turnItems = [["type": "userMessage", "id": "prompt"]]
                 case "parallel_items": turnItems = [parallelItem, matchingItem]
                 case "running_pid_plus_item": turnItems = [runningWithPIDItem, matchingItem]
                 default: turnItems = [matchingItem]
@@ -5235,7 +5285,7 @@ extension ApprovalTests {
                     }
                     let children = mode == "ambiguous_children" ? [childRowA, childRowB] : (mode == "unloaded_child" ? [childRowA] : [])
                     return ["id": id, "result": ["data": children]]
-                case "thread/read":
+                case "thread/read", "thread/resume":
                     let tid = params["threadId"] as? String ?? rootID
                     let includeTurns = params["includeTurns"] as? Bool == true
                     var row: JSONObject
@@ -5309,6 +5359,22 @@ extension ApprovalTests {
         let legacyChildResult = try await Task.detached { try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: childOverlayPrompt) }.value
         try expectEqual(legacyChildResult?.threadID, childA)
         try expectEqual(legacyChildResult?.serverCommand, payloadCmd)
+
+        // Codex can replay the pending RPC to an attached observer while the turn
+        // history still contains only a user message. Resolution must win the race.
+        guard let scrolling = PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.screen) else {
+            throw AppError.message("Expected scrolling command prompt")
+        }
+        server.mode = "scrolling_pending"
+        let pending = try await Task.detached {
+            try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: scrolling)
+        }.value
+        try expectEqual(pending?.serverCommand, ScrollingApprovalFixture.serverCommand)
+        server.mode = "scrolling_resolved"
+        let resolved = try await Task.detached {
+            try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: scrolling)
+        }.value
+        try expectNil(resolved)
     }
 
     func testStaticApprovalRecoversPartialProcessSnapshot() async throws {
