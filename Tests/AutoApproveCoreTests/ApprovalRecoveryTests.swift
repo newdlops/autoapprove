@@ -5238,7 +5238,8 @@ extension ApprovalTests {
                     let params = obj["params"] as? JSONObject ?? [:]
                     if method == "thread/resume", mode.hasPrefix("scrolling_"),
                        params["threadId"] as? String == rootID, params["excludeTurns"] as? Bool == true {
-                        sendFrame(fd, ScrollingApprovalFixture.request(thread: rootID, cwd: cwd))
+                        sendFrame(fd, ScrollingApprovalFixture.request(thread: rootID, cwd: cwd,
+                            replacing: ["command": ScrollingApprovalFixture.quotedServerCommand]))
                         if mode == "scrolling_resolved" {
                             sendFrame(fd, ["method": "serverRequest/resolved", "params": ["requestId": "fixture-rpc"]])
                         }
@@ -5255,7 +5256,6 @@ extension ApprovalTests {
                 let runningWithPIDItem: JSONObject = ["id": "item-3", "type": "commandExecution", "status": "inProgress", "command": "tail -f /dev/null", "processId": "75522", "cwd": cwd]
                 let turnItems: [JSONObject]
                 switch mode {
-                case "scrolling_pending", "scrolling_resolved": turnItems = [["type": "userMessage", "id": "prompt"]]
                 case "parallel_items": turnItems = [parallelItem, matchingItem]
                 case "running_pid_plus_item": turnItems = [runningWithPIDItem, matchingItem]
                 default: turnItems = [matchingItem]
@@ -5295,10 +5295,30 @@ extension ApprovalTests {
                     if includeTurns { row["turns"] = [activeTurn] }
                     return ["id": id, "result": ["thread": row]]
                 case "thread/turns/list":
+                    if mode.hasPrefix("scrolling_") {
+                        guard params["itemsView"] as? String == "notLoaded" else {
+                            return ["id": id, "error": ["code": -32600, "message": "Full history exceeds transport limit"]]
+                        }
+                        let changed = mode == "scrolling_changed" && params["limit"] as? Int == 1
+                        return ["id": id, "result": ["data": [["id": changed ? "turn-2" : "turn-1", "status": "inProgress"]]]]
+                    }
                     if mode == "fallback_32601" {
                         return ["id": id, "error": ["code": -32601, "message": "Method not found"]]
                     }
                     return ["id": id, "result": ["data": [activeTurn]]]
+                case "thread/items/list":
+                    guard params["turnId"] as? String == "turn-1", params["threadId"] as? String == rootID,
+                          params["deferOutput"] as? [String: Bool] == ["commandExecution": true, "mcpToolCall": true] else {
+                        return ["id": id, "error": ["code": -32602, "message": "Unexpected item query"]]
+                    }
+                    if params["cursor"] == nil || mode == "scrolling_loop" {
+                        let row: JSONObject = ["turnId": "turn-1", "item": ["type": "userMessage", "id": "prompt"]]
+                        return ["id": id, "result": ["data": [row], "nextCursor": "older"]]
+                    }
+                    let item: JSONObject = mode == "scrolling_parallel" ? runningWithPIDItem :
+                        ["id": "done", "type": "commandExecution", "status": "completed"]
+                    let row: JSONObject = ["turnId": mode == "scrolling_foreign" ? "turn-2" : "turn-1", "item": item]
+                    return ["id": id, "result": ["data": [row], "nextCursor": NSNull()]]
                 default:
                     return ["id": id, "error": ["code": -32601, "message": "Unsupported"]]
                 }
@@ -5360,21 +5380,23 @@ extension ApprovalTests {
         try expectEqual(legacyChildResult?.threadID, childA)
         try expectEqual(legacyChildResult?.serverCommand, payloadCmd)
 
-        // Codex can replay the pending RPC to an attached observer while the turn
-        // history still contains only a user message. Resolution must win the race.
-        guard let scrolling = PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.screen) else {
+        // Turn output exceeds the frame limit. Check the pending quoted command
+        // only after looking for competing operations on every page.
+        guard let scrolling = PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.quotedScreen) else {
             throw AppError.message("Expected scrolling command prompt")
         }
         server.mode = "scrolling_pending"
         let pending = try await Task.detached {
             try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: scrolling)
         }.value
-        try expectEqual(pending?.serverCommand, ScrollingApprovalFixture.serverCommand)
-        server.mode = "scrolling_resolved"
-        let resolved = try await Task.detached {
-            try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: scrolling)
-        }.value
-        try expectNil(resolved)
+        try expectEqual(pending?.serverCommand, ScrollingApprovalFixture.quotedServerCommand)
+        for mode in ["scrolling_resolved", "scrolling_parallel", "scrolling_changed", "scrolling_loop", "scrolling_foreign"] {
+            server.mode = mode
+            let result = try await Task.detached {
+                try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: scrolling)
+            }.value
+            try expectNil(result, "Must hold \(mode)")
+        }
     }
 
     func testStaticApprovalRecoversPartialProcessSnapshot() async throws {

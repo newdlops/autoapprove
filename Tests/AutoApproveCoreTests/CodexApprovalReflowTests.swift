@@ -6,6 +6,9 @@ enum ScrollingApprovalFixture {
     static let token = String(repeating: "synthetic_path_", count: 360)
     static let command = "printf " + token + " end"
     static let serverCommand = "/bin/zsh -lc '" + command + "'"
+    // The command sent by Codex has three adjacent spans around the awk argument.
+    static let quotedServerCommand = #"/bin/zsh -lc '\#(command) | awk '"'{print "'$1}'"'""#
+    static let quotedScreen = screen.replacingOccurrences(of: " end", with: " end | awk '{print $1}'")
     static let screen: String = {
         let pieces = stride(from: 0, to: token.count, by: 147).map { String(token.dropFirst($0).prefix(147)) }
         return """
@@ -48,6 +51,25 @@ private func approvalCellWrap(_ text:String,width:Int)->String {
 private let reflowPermission="Would you like to run the following command?\n\n  $ echo synthetic_한글🙂\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `echo synthetic-long-command-prefix` (p)\n  3. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
 
 extension ApprovalTests {
+    func testScrollingCodexApprovalDecodesOneQuotedArgument() throws {
+        guard let prompt = PromptDetector.detectServerVerifiedCodex(ScrollingApprovalFixture.quotedScreen) else {
+            throw AppError.message("Missing quoted scroll candidate")
+        }
+        func verify(_ command: String) -> String? {
+            let request = ScrollingApprovalFixture.request(thread: "root", cwd: "/tmp", replacing: ["command": command])
+            return CodexSubagentApprovals.verifyScrollingCommand(prompt: prompt, home: "/tmp", threadID: "root",
+                turnID: "turn-1", activeItems: [], requests: [request], resolved: [])?.serverCommand
+        }
+        let mixed = ScrollingApprovalFixture.quotedServerCommand
+        let escaped = #"/bin/bash -lc '\#(ScrollingApprovalFixture.command) | awk '\''{print $1}'\'''"#
+        try expectEqual(verify(mixed), mixed)
+        try expectEqual(verify(escaped), escaped)
+        for bad in [String(mixed.dropLast()), mixed + " extra", mixed + "; echo other",
+                    mixed + " > output", mixed + "'unfinished", mixed.replacingOccurrences(of: "$1", with: "$2")] {
+            try expectNil(verify(bad), "Only a complete single shell argument matching the entire screen is valid")
+        }
+    }
+
     func testScrollingCodexApprovalRequiresLiveMatchingCommand() throws {
         let raw = ScrollingApprovalFixture.screen
         let cwd = "/tmp/scrolling-codex"

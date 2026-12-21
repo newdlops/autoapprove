@@ -288,7 +288,16 @@ package enum CodexSubagentApprovals {
         }
         // Ambiguous ownership (e.g. two loaded siblings sharing a label) must fail closed.
         guard candidates.count == 1, let (threadID, row) = candidates.first else { return nil }
-        let turns = try activeTurns(connection, threadID: threadID)
+        let turns: [JSONObject]
+        if scrolling {
+            // Long-lived Codex sessions can exceed the transport limit even for
+            // two turns. Inspect the active turn without loading historical output.
+            turns = try autoApproveTurns(threadID: threadID, permission: nil) {
+                try connection.request($0, $1)
+            }
+        } else {
+            turns = try activeTurns(connection, threadID: threadID)
+        }
         let activeTurns = turns.filter { $0["status"] as? String == "inProgress" }
         guard activeTurns.count == 1, let turn = activeTurns.first,
               let turnID = turn["id"] as? String, !turnID.isEmpty else { return nil }
@@ -310,7 +319,9 @@ package enum CodexSubagentApprovals {
             try connection.collectRequests()
             guard let refreshed = try connection.request("thread/read", ["threadId": threadID, "includeTurns": false])["thread"] as? JSONObject,
                   refreshed["id"] as? String == threadID, refreshed["cwd"] as? String == threadCWD,
-                  isWaitingApprovalStatus(refreshed), !Task.isCancelled else { return nil }
+                  isWaitingApprovalStatus(refreshed), !Task.isCancelled,
+                  let latest = try connection.latestTurn(threadID: threadID, summary: refreshed),
+                  latest["id"] as? String == turnID, latest["status"] as? String == "inProgress" else { return nil }
             return verifyScrollingCommand(prompt: prompt, home: target.home, threadID: threadID, turnID: turnID,
                 activeItems: activeExecutionItems, requests: connection.pendingRequests, resolved: connection.resolvedRequests)
         }
@@ -385,8 +396,9 @@ package enum CodexSubagentApprovals {
 
     // Loading the full turn can exceed the queue's per-message limit. Walk
     // the active turn with deferred outputs. Missing or incomplete pages
-    // cannot establish that there is only one pending tool.
-    package static func autoApproveTurns(threadID: String, permission: AutoApproveToolPermission,
+    // cannot establish that there is only one pending tool. Only the MCP
+    // repeat-delivery check needs completed calls matching its permission.
+    package static func autoApproveTurns(threadID: String, permission: AutoApproveToolPermission?,
                                          request: (String, JSONObject) throws -> JSONObject) throws -> [JSONObject] {
         let response = try request("thread/turns/list", ["threadId": threadID, "limit": 2,
             "sortDirection": "desc", "itemsView": "notLoaded"])
@@ -401,7 +413,7 @@ package enum CodexSubagentApprovals {
             guard let entries = page["data"] as? [JSONObject], entries.count <= 100 else { return [] }
             for entry in entries {
                 guard entry["turnId"] as? String == turnID, var item = entry["item"] as? JSONObject else { return [] }
-                guard isActiveExecutionItem(item) || permission.matches(item) else { continue }
+                guard isActiveExecutionItem(item) || permission?.matches(item) == true else { continue }
                 if item["status"] as? String != "inProgress" {
                     item.removeValue(forKey: "result")
                     item.removeValue(forKey: "error")
@@ -583,51 +595,35 @@ package enum CodexSubagentApprovals {
         guard let prefix = prefixes.first(where: { trimmed.hasPrefix($0) }) else { return nil }
         let body = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         guard !body.isEmpty else { return nil }
-        if body.first == "'" {
-            var result = ""
-            var index = body.index(after: body.startIndex)
-            while index < body.endIndex {
-                if body[index] == "'" {
-                    let after = body.index(after: index)
-                    if after == body.endIndex { return result }
-                    if body[after...].hasPrefix("\\''") {
-                        result.append("'")
-                        index = body.index(after, offsetBy: 3)
+        guard body.first == "'" || body.first == "\"" else { return body }
+        // Codex formats a single -lc argument as adjacent quoted spans, switching
+        // delimiters around literal quotes and dollar signs. Decode just that
+        // argument. Do not consume trailing words, operators or partial quotes.
+        var rest = body[...], result = ""
+        while let quote = rest.first {
+            guard quote == "'" || quote == "\"" else { return nil }
+            rest.removeFirst()
+            while let ch = rest.first, ch != quote {
+                rest.removeFirst()
+                if quote == "\"", ch == "\\" {
+                    guard let escaped = rest.first else { return nil }
+                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
+                        rest.removeFirst()
+                        result.append(escaped)
                         continue
                     }
-                    return nil
-                }
-                result.append(body[index])
-                index = body.index(after: index)
-            }
-            return nil
-        }
-        if body.first == "\"" {
-            var result = ""
-            var index = body.index(after: body.startIndex)
-            while index < body.endIndex {
-                let ch = body[index]
-                if ch == "\\" {
-                    let next = body.index(after: index)
-                    guard next < body.endIndex else { return nil }
-                    let escaped = body[next]
-                    if escaped == "\"" || escaped == "\\" || escaped == "$" || escaped == "`" {
-                        result.append(escaped)
-                    } else {
-                        result.append("\\"); result.append(escaped)
-                    }
-                    index = body.index(after: next)
-                    continue
-                }
-                if ch == "\"" {
-                    return body.index(after: index) == body.endIndex ? result : nil
                 }
                 result.append(ch)
-                index = body.index(after: index)
             }
-            return nil
+            guard !rest.isEmpty else { return nil }
+            rest.removeFirst()
+            // Also accept the traditional single-quote splice: 'one'\''two'.
+            if quote == "'", rest.hasPrefix("\\''") {
+                result.append("'")
+                rest.removeFirst(2)
+            }
         }
-        return body
+        return result
     }
 
     private static func matchesSingleClip(groups: [[String]], omittedCount: Int, in serverLines: [String]) -> Bool {
