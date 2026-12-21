@@ -759,5 +759,13 @@ extension ApprovalTests {
         let expired = titles.plan(ttys: [tty], sources: b, fresh: false, deferred: true, now: 308)
         try expect(expired.cached.isEmpty && expired.read.isEmpty)
         try expectEqual(titles.plan(ttys: [tty], sources: b, fresh: true, deferred: true, now: 308).read, [tty])
+        let sibling = "/dev/ttys722"
+        titles.record(tty: tty, source: b[tty]!, value: "Old title", now: 309)
+        titles.record(tty: sibling, source: "22:other", value: "Other", now: 309)
+        titles.invalidate(tty: tty)
+        let renamed = titles.plan(ttys: [tty, sibling], sources: [tty: b[tty]!, sibling: "22:other"],
+                                  fresh: false, deferred: true, now: 310)
+        try expectEqual(renamed.read, [tty])
+        try expectEqual(renamed.cached, [sibling: "Other"])
     }
 }

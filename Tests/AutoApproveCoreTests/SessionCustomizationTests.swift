@@ -1,5 +1,6 @@
 import Foundation
 import AutoApproveCore
+import os
 
 @MainActor private final class CustomizationFixture {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("aa-customization-" + UUID().uuidString)
@@ -24,6 +25,93 @@ import AutoApproveCore
 }
 
 extension ApprovalTests {
+    func testSessionTabTitleTargetsOnlyTheOriginalTab() async throws {
+        let records = ProcessDiscovery.parse("""
+        95181 1 ttys811 95181 95181 Wed Oct 28 22:00:00 2026 /fixture/codex
+        95182 1 ttys812 95182 95182 Wed Oct 28 22:01:00 2026 /fixture/claude
+        """)
+        for host in [ScreenHost.terminal, .iterm] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let gate = ObservationReadGate(blocking: 1)
+            let writes = OSAllocatedUnfairLock(initialState: [ScreenTarget]())
+            var adapter = gate.adapter
+            adapter.setTabLabel = { target, label in
+                writes.withLock { $0.append(target) }
+                return label.rendered
+            }
+            let engine = try ApprovalEngine(paths: .init(directory: root), claudeRegistryReader: { _ in [] },
+                processReader: { records }, screenAdapters: [host: adapter], isolateByDefault: true, nativeKeyboardActivity: .inactive)
+            defer { gate.release(0); engine.stop() }
+            await engine.connectScreenHost(host)
+            var sessions = records.map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid,
+                started: $0.started, tty: "/dev/" + $0.tty, cwd: "/shared", terminal: host.kind) }
+            sessions[0].terminalTitle = "🔵 기존 이름"
+            let first = sessions[0], second = sessions[1]
+            engine.updateDiscovery(sessions, records: records)
+            let metadata = SessionCustomization(title: "표시 이름", note: "유지", color: .red)
+            try engine.setCustomization(first.id, value: metadata)
+            try expect(first.canRenameTerminalTab)
+            try expectEqual(first.editableTabTitle, "기존 이름")
+            let read = Task { await engine.refreshScreenHost(host) }
+            try await gate.waitForReads(1)
+            try await engine.renameTerminalTab(first, title: "  🔵 새 '제목'  ")
+            try expectEqual(engine.snapshot.sessions.first { $0.id == first.id }?.terminalTitle, "🔵 새 '제목'")
+            try expectNil(engine.snapshot.sessions.first { $0.id == second.id }?.terminalTitle)
+            gate.release(0)
+            await read.value
+            let updated = engine.snapshot.sessions.first { $0.id == first.id }
+            try expectEqual(updated?.terminalTitle, "🔵 새 '제목'", "A pending screen read must not undo an edit")
+            try expectEqual(updated?.customization, metadata)
+            try expectEqual(updated?.displayedTerminalTitle, metadata.title)
+            try expectEqual(writes.withLock { $0 }, [ScreenTarget(tty: first.tty, jobPIDs: [first.pid],
+                sourcePID: first.pid, sourceStarted: first.started)])
+        }
+    }
+
+    func testSessionTabTitleRejectsStaleOrUnconfirmedEdits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse("95183 1 ttys813 95183 95183 Wed Oct 28 22:00:00 2026 /fixture/codex")
+        let process = records[0], live = OSAllocatedUnfairLock(initialState: records)
+        let writes = OSAllocatedUnfairLock(initialState: [String]())
+        var adapter = ObservationReadGate(blocking: 0).adapter
+        adapter.setTabLabel = { _, label in
+            writes.withLock { $0.append(label.rendered) }
+            if label.title == "busy" { throw AutomationIPC.Failure.busy }
+            return label.title == "mismatch" ? "unexpected" : label.rendered
+        }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { live.withLock { $0 } },
+            screenAdapters: [.terminal: adapter], isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        let session = AgentSession(id: process.key, agent: .codex, pid: process.pid, started: process.started,
+                                   tty: "/dev/" + process.tty, cwd: "/shared", terminal: .terminal)
+        engine.updateDiscovery([session], records: records)
+        func reject(_ original: AgentSession, _ title: String) async throws {
+            do { try await engine.renameTerminalTab(original, title: title) }
+            catch { return }
+            throw AppError.message("Unexpected tab title success")
+        }
+        var stale = session
+        stale.started = "different"; try await reject(stale, "stale")
+        stale = session; stale.tty = "/dev/ttys814"; try await reject(stale, "wrong tab")
+        stale = session; stale.terminal = .vscode; try expect(!stale.canRenameTerminalTab)
+        stale = session; stale.phase = .ended; try expect(!stale.canRenameTerminalTab)
+        live.withLock { $0[0].started = "reused" }
+        try await reject(session, "reused")
+        live.withLock { $0 = records }
+        for title in [" ", "a\nb", "bad\u{1b}input", String(repeating: "가", count: 81), "busy", "mismatch"] {
+            try await reject(session, title)
+        }
+        try expectNil(engine.snapshot.sessions.first?.terminalTitle)
+        let valid = String(repeating: "가", count: 80)
+        try await engine.renameTerminalTab(session, title: valid)
+        try expectEqual(engine.snapshot.sessions.first?.terminalTitle, valid)
+        engine.updateDiscovery([], records: [])
+        try await reject(session, "ended")
+        try expectEqual(writes.withLock { $0 }, ["busy", "mismatch", valid], "Failures cannot queue a delayed write")
+    }
+
     func testCustomizationPersistsAndStaysInItsSession() async throws {
         let fixture = try CustomizationFixture(), engine = fixture.engine, first = fixture.sessions[0], second = fixture.sessions[1]
         try engine.setAutomatic(first.id, enabled: true)

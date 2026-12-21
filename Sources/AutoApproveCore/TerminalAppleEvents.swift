@@ -513,6 +513,8 @@ package struct TerminalMonitorTitles {
         entries[tty] = Entry(source: source, value: value, at: now)
         if entries.count > 512 { entries = entries.filter { now - $0.value.at < lifetime } }
     }
+
+    package mutating func invalidate(tty: String) { entries.removeValue(forKey: tty) }
 }
 
 enum TerminalAppleEvents {
@@ -539,6 +541,7 @@ enum TerminalAppleEvents {
     static func applyTitle(_ title: String, tty: String) throws -> String {
         let owner = try TerminalProcessLookup.running()
         let reader = TerminalAppleEventReader(timeout: 5) { try inputEvent(owner: owner, subject: $0, timeout: $1) }
+        defer { lock.withLock { titles.invalidate(tty: tty) } }
         return try reader.applyTitle(title, tty: tty) { subject, value, timeout in
             _ = try inputEvent(owner: owner, subject: subject, value: value, timeout: timeout)
         }

@@ -1218,7 +1218,52 @@ extension ApprovalEngine {
         return requests.count
     }
 
-    private func applyPendingTabLabel(_ id: String, token: UUID) async throws -> String? {
+    /// Native user edits share the group writer's per-session serialization.
+    /// A failed edit stays in the sheet and must never be retried after Cancel.
+    public func renameTerminalTab(_ original: AgentSession, title: String) async throws {
+        let id = original.id
+        func currentTab() -> AgentSession? {
+            guard let current = sessions[id], current.canRenameTerminalTab,
+                  current.pid == original.pid, current.started == original.started,
+                  current.tty == original.tty, current.terminal == original.terminal,
+                  current.agent == original.agent else { return nil }
+            return current
+        }
+        guard let current = currentTab(), let host = ScreenHost(kind: current.terminal),
+              let write = screenAdapters[host]?.setTabLabel else {
+            throw AppError.message("원래 Terminal 또는 iTerm2 탭을 찾지 못했습니다. 목록에서 세션을 다시 선택해주세요.")
+        }
+        let label = try current.editedTabLabel(title)
+        guard pendingTabLabels[id] == nil, !tabLabelChanges.contains(id) else {
+            throw AppError.message("이 탭의 제목을 변경하는 중입니다. 잠시 후 다시 시도해주세요.")
+        }
+        let token = UUID()
+        pendingTabLabels[id] = (token, { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.writeTabLabel(label, session: current, write: write)
+        })
+        guard let actual = try await applyPendingTabLabel(id, token: token, retryTransient: false),
+              currentTab() != nil else {
+            throw AppError.message("탭이나 제목 변경 요청이 바뀌었습니다. 현재 탭을 다시 확인해주세요.")
+        }
+        sessions[id]?.terminalTitle = actual
+        publish()
+    }
+
+    private func writeTabLabel(_ label: TerminalTabLabel, session: AgentSession,
+                               write: @escaping @Sendable (ScreenTarget, TerminalTabLabel) throws -> String) async throws -> String {
+        let validate = nativeIdentity(session)
+        let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: [session.pid],
+                                  sourcePID: session.pid, sourceStarted: session.started)
+        return try await Task.detached(priority: .utility) {
+            guard try validate() else { throw AppError.message("원래 터미널 프로세스가 바뀌었습니다.") }
+            let actual = try write(target, label)
+            guard try validate(), actual == label.rendered else { throw AppError.message("원래 탭의 제목을 확인하지 못했습니다.") }
+            return actual
+        }.value
+    }
+
+    private func applyPendingTabLabel(_ id: String, token: UUID, retryTransient: Bool = true) async throws -> String? {
         guard let job = pendingTabLabels[id], job.token == token, tabLabelChanges.insert(id).inserted else { return nil }
         defer {
             tabLabelChanges.remove(id)
@@ -1245,7 +1290,7 @@ extension ApprovalEngine {
             pendingTabLabels.removeValue(forKey: id)
             return result
         } catch {
-            if TerminalAppleEvents.isTransientReadFailure(error) || (error as? AutomationIPC.Failure) == .busy { return nil }
+            if retryTransient, TerminalAppleEvents.isTransientReadFailure(error) || (error as? AutomationIPC.Failure) == .busy { return nil }
             if pendingTabLabels[id]?.token == token { pendingTabLabels.removeValue(forKey: id) }
             throw error
         }
@@ -2870,12 +2915,10 @@ extension ApprovalEngine {
             }
             customization.title = label.title
             try setCustomization(session.id, value: customization)
-            let validate = nativeIdentity(session)
-            let target = ScreenTarget(tty: session.tty, handle: session.screenHandle, jobPIDs: [session.pid], sourcePID: session.pid, sourceStarted: session.started)
             let token = UUID()
             pendingTabLabels[session.id] = (token, { [weak self] in
                 guard let self, let current = self.sessions[session.id], current.pid == session.pid, current.started == session.started,
-                      current.tty == target.tty, current.terminal == session.terminal, current.phase != .ended,
+                      current.tty == session.tty, current.terminal == session.terminal, current.phase != .ended,
                       current.customization?.title == label.title, current.customization?.color?.rawValue == label.color else {
                     throw AppError.message("원래 터미널 세션이 바뀌었습니다.")
                 }
@@ -2887,12 +2930,7 @@ extension ApprovalEngine {
                         || (tool == "set_group_member_title" && callerMember.id == memberID) else {
                     throw AppError.message("그룹 구성이나 탭 표시 변경 권한이 바뀌었습니다.")
                 }
-                return try await Task.detached(priority: .utility) {
-                    guard try validate() else { throw AppError.message("원래 터미널 프로세스가 바뀌었습니다.") }
-                    let actual = try write(target, label)
-                    guard try validate(), actual == label.rendered else { throw AppError.message("원래 탭의 제목을 확인하지 못했습니다.") }
-                    return actual
-                }.value
+                return try await self.writeTabLabel(label, session: current, write: write)
             })
             guard let actual = try await applyPendingTabLabel(session.id, token: token) else {
                 return ["groupID": groupID.uuidString, "memberID": memberID.uuidString, "title": label.title,

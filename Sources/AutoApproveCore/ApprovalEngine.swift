@@ -8192,7 +8192,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         let same = previous.flatMap { ScreenTextEquality.identical($0.raw, screen.contents) ? $0.observedAt : nil }
                         recordScreenModel(screen.contents, session: target, host: host, at: reusedDates[target.id] ?? observation.dates[target.id] ?? readStartedAt, identicalTo: same)
                     }
-                    if let title = screen.title, sessions[target.id]?.terminalTitle != title {
+                    // A monitor read started before a verified rename must not undo it.
+                    if let title = screen.title, sessions[target.id]?.terminalTitle == target.terminalTitle,
+                       target.terminalTitle != title {
                         sessions[target.id]?.terminalTitle = title
                         sessionProjectionChanged = true
                     }

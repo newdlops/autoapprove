@@ -3,6 +3,7 @@ import TerminalInputSupport
 
 /// Absolute tab label, separate from command input and terminal text colors.
 public struct TerminalTabLabel: Codable, Equatable, Sendable {
+    public static let titleLimit = 80
     public var title: String
     public var color: String?
     public init(title: String, color: String? = nil) { self.title = title; self.color = color }
@@ -14,13 +15,35 @@ public struct TerminalTabLabel: Codable, Equatable, Sendable {
     }
     public func validated() throws -> Self {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, title.count <= 80, !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.union(.newlines).contains),
-              color.map({ Self.markers[$0] != nil }) ?? true else { throw AppError.message("탭 이름은 한 줄로 1~80자, 색상은 red·orange·yellow·green·blue·purple·gray 또는 default를 사용해주세요.") }
+        guard !title.isEmpty else { throw AppError.message("탭 제목을 입력해주세요.") }
+        guard title.count <= Self.titleLimit else { throw AppError.message("탭 제목은 \(Self.titleLimit)자까지 입력할 수 있습니다.") }
+        guard !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.union(.newlines).contains) else {
+            throw AppError.message("탭 제목은 제어 문자 없이 한 줄로 입력해주세요.")
+        }
+        guard color.map({ Self.markers[$0] != nil }) ?? true else {
+            throw AppError.message("색상은 red·orange·yellow·green·blue·purple·gray 또는 default를 사용해주세요.")
+        }
         return .init(title: title, color: color)
     }
     public var rendered: String {
         if let color, let marker = Self.markers[color] { return marker + " " + title }
         return title
+    }
+}
+
+extension AgentSession {
+    public var canRenameTerminalTab: Bool {
+        phase != .ended && (terminal == .terminal || terminal == .iterm) && tty.hasPrefix("/dev/") && pid > 0
+    }
+
+    public var editableTabTitle: String { TerminalTabLabel.baseTitle(terminalTitle ?? "") }
+
+    /// Keep any existing native marker independent of AutoApprove's display color.
+    func editedTabLabel(_ title: String) throws -> TerminalTabLabel {
+        let marker = TerminalTabLabel.markers.first { terminalTitle?.hasPrefix($0.value + " ") == true }
+        let value = try TerminalTabLabel(title: title).validated()
+        return try TerminalTabLabel(title: marker == nil ? value.title : TerminalTabLabel.baseTitle(value.title),
+                                    color: marker?.key).validated()
     }
 }
 

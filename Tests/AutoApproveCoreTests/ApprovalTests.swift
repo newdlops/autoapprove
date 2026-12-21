@@ -905,6 +905,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Claude background stop, reminders, new work and final completion", tests.testClaudeMonitoringHookLifecycle),
             ("Session order, identity, discovery and restart persistence", tests.testSessionOrderPersistsAcrossDiscoveryAndRestart),
             ("Session names, notes and colors persist without crossing session identities", tests.testCustomizationPersistsAndStaysInItsSession),
+            ("Session customization: native title edits survive late reads on Terminal and iTerm2", tests.testSessionTabTitleTargetsOnlyTheOriginalTab),
+            ("Session customization: native title edits reject stale or unconfirmed writes", tests.testSessionTabTitleRejectsStaleOrUnconfirmedEdits),
             ("Session customization reset and original/name/note search", tests.testCustomizationResetAndSearch),
             ("Session customization validation and old snapshot compatibility", tests.testCustomizationValidationAndCompatibility),
             ("Claude final response, duplicate Stop, new work and pause", tests.testClaudeCompletionLifecycle),

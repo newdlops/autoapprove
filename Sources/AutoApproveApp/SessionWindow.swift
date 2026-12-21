@@ -71,6 +71,8 @@ private enum SessionListSort: String, CaseIterable {
     @State private var refreshing = false
     @State private var openingTerminal = false
     @State private var editingSession: AgentSession?
+    @State private var renamingTab: AgentSession?
+    @State private var previousTabTitles: [String: String] = [:]
     @State private var showing = false
     /// Collapsed group and member rows, kept across launches. Everything starts expanded.
     @AppStorage("sessionListCollapsed") private var collapsedRows = ""
@@ -253,6 +255,9 @@ private enum SessionListSort: String, CaseIterable {
                                 Button("터미널 열기") { reveal(session) }
                                     .disabled(!session.canReveal || openingTerminal)
                                     .help(AppHelp.reveal(session, opening: openingTerminal))
+                                Button("터미널 탭 제목 변경…", systemImage: "pencil") { renamingTab = session }
+                                    .disabled(!session.canRenameTerminalTab)
+                                    .help("실행 중인 Terminal 또는 iTerm2 탭의 제목을 변경합니다.")
                                 Button("이 세션 다시 시작", systemImage: "arrow.triangle.2.circlepath") { confirmingRestart = [session.id] }
                                     .disabled(restartableIDs([session]).isEmpty)
                                     .help("원래 터미널에서 CLI를 종료하고 같은 대화를 다시 엽니다. 작업 중이면 작업이 끝난 뒤 다시 시작합니다.")
@@ -392,6 +397,7 @@ private enum SessionListSort: String, CaseIterable {
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
         SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), position: viewUpdates.position(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
             setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
+            rename: { renamingTab = session },
             reveal: { reveal(session) })
             .tag(session.id)
             .padding(.vertical, 2)
@@ -605,10 +611,17 @@ private enum SessionListSort: String, CaseIterable {
                 isAvailable: engine.snapshot.sessions.contains { $0.id == session.id && $0.phase != .ended },
                 save: { try engine.setCustomization(session.id, value: $0) })
         }
+        .sheet(item: $renamingTab) { session in
+            SessionTabTitleEditor(session: session, previousTitle: previousTabTitles[session.id],
+                isAvailable: engine.snapshot.sessions.contains { $0.id == session.id && $0.canRenameTerminalTab }) { title in
+                    try await engine.renameTerminalTab(session, title: title)
+                    previousTabTitles[session.id] = try? TerminalTabLabel(title: session.editableTabTitle).validated().title
+                }
+        }
     }
-    var body: some View {
+    private var monitoredWindow: some View {
         let targets = viewUpdates.isVisible ? Set(engine.snapshot.sessions.compactMap(WindowViewUpdates.PositionTarget.init)) : []
-        windowContent
+        return windowContent
         .task(id: targets) { await viewUpdates.observePositions(targets) }
         .task(id: viewUpdates.isVisible ? engine.snapshot.sessions.filter { $0.agent != .shell && $0.phase != .ended }
             .map { $0.id + "/" + ($0.codexApprovalBinding?.threadID ?? $0.providerID ?? "") }.sorted() : []) {
@@ -617,7 +630,15 @@ private enum SessionListSort: String, CaseIterable {
         .onChange(of: visible.map(\.id)) { _, ids in
             selection.formIntersection(ids)
             if selection.isEmpty, let first = ids.first { selection = [first] }
+            if !previousTabTitles.isEmpty {
+                let live = Set(engine.snapshot.sessions.filter(\.canRenameTerminalTab).map(\.id))
+                previousTabTitles = previousTabTitles.filter { live.contains($0.key) }
+            }
         }
+    }
+
+    var body: some View {
+        monitoredWindow
         .onAppear { showing = true; questionDrafts.retain(liveQuestionIDs); readVisibleNotifications() }
         .onDisappear { showing = false }
         .onChange(of: viewUpdates.isVisible) { _, visible in if visible { readVisibleNotifications() } }
@@ -625,7 +646,7 @@ private enum SessionListSort: String, CaseIterable {
         .onChange(of: liveQuestionIDs) { _, keys in questionDrafts.retain(keys) }
         .onChange(of: selectedUnreadIDs) { _, _ in readVisibleNotifications() }
         .onChange(of: selectedNotificationKeys) { _, _ in readVisibleNotifications() }
-        .onChange(of: editingSession?.id) { _, id in if id == nil { readVisibleNotifications() } }
+        .onChange(of: editingSession?.id ?? renamingTab?.id) { _, id in if id == nil { readVisibleNotifications() } }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in readVisibleNotifications() }
     }
     @ViewBuilder private var detail: some View {
@@ -702,7 +723,7 @@ private enum SessionListSort: String, CaseIterable {
     private func readVisibleNotifications() {
         Task { @MainActor in
             await Task.yield()
-            guard showing, viewUpdates.isVisible, editingSession == nil, error == nil, NSApp.isActive,
+            guard showing, viewUpdates.isVisible, editingSession == nil, renamingTab == nil, error == nil, NSApp.isActive,
                   NSApp.keyWindow?.identifier?.rawValue == "main", selection.count == 1,
                   let id = selection.first else { return }
             perform { try engine.markNotificationsRead(id) }
@@ -729,13 +750,14 @@ private struct SessionRow: View {
     let paused: Bool
     let selected: Bool
     let setAutomatic: (Bool) -> Void
+    let rename: () -> Void
     let reveal: () -> Void
     @StateObject private var actions = SessionRowActions()
 
     var body: some View {
         // Update the live handlers even when the display value is unchanged.
         // The box belongs to this row, not to the parent captured by a handler.
-        let _ = actions.update(automatic: setAutomatic, reveal: reveal)
+        let _ = actions.update(automatic: setAutomatic, rename: rename, reveal: reveal)
         SessionRowDisplay(session: session, modelLabel: modelLabel, position: position, paused: paused, selected: selected, actions: actions).equatable()
     }
 }
@@ -743,12 +765,14 @@ private struct SessionRow: View {
 @MainActor
 private final class SessionRowActions: ObservableObject, Equatable {
     private var automaticHandler: ((Bool) -> Void)?
+    private var renameHandler: (() -> Void)?
     private var revealHandler: (() -> Void)?
 
-    func update(automatic: @escaping (Bool) -> Void, reveal: @escaping () -> Void) {
-        automaticHandler = automatic; revealHandler = reveal
+    func update(automatic: @escaping (Bool) -> Void, rename: @escaping () -> Void, reveal: @escaping () -> Void) {
+        automaticHandler = automatic; renameHandler = rename; revealHandler = reveal
     }
     func setAutomatic(_ value: Bool) { automaticHandler?(value) }
+    func rename() { renameHandler?() }
     func reveal() { revealHandler?() }
     nonisolated static func == (lhs: SessionRowActions, rhs: SessionRowActions) -> Bool { lhs === rhs }
 }
@@ -790,15 +814,29 @@ private struct SessionRowDisplay: View, Equatable {
                 }
             }
             HStack(spacing: 5) {
-                Text(session.agent.title).fixedSize()
+                Text(session.agent.title).fixedSize().help(modelLabel)
                 if session.agent != .shell {
                     let fields = modelLabel.components(separatedBy: " · ")
-                    Text(fields.first ?? modelLabel).lineLimit(1).truncationMode(.middle)
+                    Text(fields.first ?? modelLabel).lineLimit(1).truncationMode(.middle).help(modelLabel)
                     if fields.count > 1 {
-                        Text(fields.dropFirst().joined(separator: " · ")).lineLimit(1).layoutPriority(1)
+                        Text(fields.dropFirst().joined(separator: " · ")).lineLimit(1).layoutPriority(1).help(modelLabel)
                     }
                 }
-            }.font(.caption).foregroundStyle(.secondary).help(modelLabel)
+                if session.canRenameTerminalTab {
+                    Spacer(minLength: 1)
+                    Button(action: actions.rename) {
+                        HStack(spacing: 4) {
+                            Text(session.terminalTitle ?? "탭 제목").lineLimit(1).truncationMode(.tail)
+                            Image(systemName: "pencil").fixedSize()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("터미널 탭 제목 변경")
+                    .accessibilityValue(session.terminalTitle ?? "제목 없음")
+                    .help((session.terminalTitle.map { $0 + "\n" } ?? "") + "터미널 탭 제목 변경")
+                }
+            }.font(.caption).foregroundStyle(.secondary)
         }.contentShape(Rectangle())
             .accessibilityElement(children: .contain)
             .accessibilityAction(named: Text("터미널 열기")) { actions.reveal() }

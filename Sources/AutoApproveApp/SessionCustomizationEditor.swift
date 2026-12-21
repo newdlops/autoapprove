@@ -33,6 +33,106 @@ struct SessionColorTag: View {
     }
 }
 
+/// Editing the native tab is an explicit action, separate from display metadata.
+struct SessionTabTitleEditor: View {
+    let session: AgentSession
+    let previousTitle: String?
+    let isAvailable: Bool
+    let save: (String) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var draft: String
+    @State private var saving = false
+    @State private var error: String?
+
+    init(session: AgentSession, previousTitle: String?, isAvailable: Bool,
+         save: @escaping (String) async throws -> Void) {
+        self.session = session
+        self.previousTitle = previousTitle
+        self.isAvailable = isAvailable
+        self.save = save
+        _draft = State(initialValue: session.editableTabTitle)
+    }
+
+    private var title: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validationError: String? {
+        do { _ = try TerminalTabLabel(title: draft).validated(); return nil }
+        catch { return error.localizedDescription }
+    }
+    private var canSave: Bool {
+        isAvailable && !saving && validationError == nil && title != session.editableTabTitle
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("터미널 탭 제목 변경").font(.title2.weight(.semibold))
+                HStack(spacing: 6) {
+                    Text(session.project).lineLimit(1).truncationMode(.middle)
+                    Text("· \(session.terminal.title) · \(session.tty)").fixedSize()
+                }
+                .font(.callout).foregroundStyle(.secondary).help(session.cwd)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("탭 제목").font(.headline)
+                    Spacer()
+                    Text("\(title.count)/\(TerminalTabLabel.titleLimit)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                TextField("예: 결제 API 수정", text: $draft)
+                    .textFieldStyle(.roundedBorder).focused($focused)
+                    .accessibilityLabel("탭 제목").disabled(saving)
+                    .onChange(of: draft) { _, _ in error = nil }
+                Text(session.terminal == .iterm
+                     ? "같은 iTerm2 탭의 분할 패널은 탭 제목을 공유합니다. AutoApprove 표시 이름은 유지됩니다."
+                     : "Terminal의 실제 탭 제목을 변경합니다. AutoApprove 표시 이름은 유지됩니다.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !isAvailable {
+                notice("세션이 종료되었거나 원래 탭과의 연결이 끊겼습니다.")
+            } else if let message = error ?? (draft == session.editableTabTitle ? nil : validationError) {
+                notice(message)
+            }
+            Divider()
+            HStack(spacing: 10) {
+                if let previousTitle, previousTitle != session.editableTabTitle {
+                    Button("이전 제목") { draft = previousTitle; focused = true }
+                        .disabled(saving || !isAvailable || title == previousTitle)
+                        .help("이전 제목을 불러옵니다. 변경을 누르면 적용됩니다.\n" + previousTitle)
+                }
+                Spacer()
+                if saving { ProgressView().controlSize(.small).accessibilityLabel("제목 변경 중") }
+                Button("취소") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button(saving ? "변경 중…" : "변경") {
+                    guard canSave else { return }
+                    saving = true
+                    error = nil
+                    Task { @MainActor in
+                        do {
+                            try await save(title)
+                            dismiss()
+                        } catch {
+                            saving = false
+                            self.error = error.localizedDescription
+                            focused = true
+                        }
+                    }
+                }.keyboardShortcut(.defaultAction).disabled(!canSave)
+            }
+        }
+        .padding(24).frame(width: 520)
+        .interactiveDismissDisabled(saving)
+        .onAppear { focused = true }
+    }
+
+    private func notice(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+
 struct SessionCustomizationEditor: View {
     let session: AgentSession
     let isAvailable: Bool
