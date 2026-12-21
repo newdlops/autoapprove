@@ -316,30 +316,19 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                     state.phase = .waiting
                     let server = state.serverID, interrupt = services.interrupt
                     let started = Date()
-                    var iterator = newlyActive.makeIterator()
                     var failure: Error?
-                    try await withThrowingTaskGroup(of: (String, Error?).self) { group in
-                        @MainActor func scheduleNext() throws {
-                            try Task.checkCancellation()
-                            guard let thread = iterator.next() else { return }
-                            state.reservations[thread.id] = thread.stopToken
-                            state.detail = "현재 로그인 서버의 작업 \(state.reservations.count)개에 중단 요청 중"
-                            try persist()
-                            group.addTask { @MainActor in
-                                do {
-                                    try await interrupt(target, server, thread.id, thread.stopToken)
-                                    return (thread.id, nil)
-                                } catch { return (thread.id, error) }
-                            }
-                        }
-                        for _ in 0..<min(4, newlyActive.count) { try scheduleNext() }
-                        while let (id, error) = try await group.next() {
+                    try await runBounded(newlyActive[...]) { thread in
+                        state.reservations[thread.id] = thread.stopToken
+                        state.detail = "현재 로그인 서버의 작업 \(state.reservations.count)개에 중단 요청 중"
+                        try persist()
+                        do {
+                            try await interrupt(target, server, thread.id, thread.stopToken)
+                        } catch {
                             if error is CodexTransitionNotSent {
-                                state.reservations.removeValue(forKey: id)
+                                state.reservations.removeValue(forKey: thread.id)
                                 try persist()
                             }
-                            if failure == nil { failure = error }
-                            try scheduleNext()
+                            failure = failure ?? error
                         }
                     }
                     state.since = now.addingTimeInterval(max(0, Date().timeIntervalSince(started)))
@@ -464,6 +453,35 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         try requireReview("원래 Codex 서버·창을 찾지 못했습니다. 자동 명령을 반복하지 않고 대기합니다.")
     }
     private func persist() throws { try save(state); changed(state) }
+
+    // Keep the cursor and journal on the main actor. Each worker records its
+    // own reply before claiming another thread. No result-bearing task group
+    // crosses the boundary between Goal and conversation continuations.
+    private func runBounded(_ threads: ArraySlice<CodexAccountTransitionThread>,
+                            operation: @MainActor (CodexAccountTransitionThread) async throws -> Void) async throws {
+        var next = threads.startIndex
+        @MainActor @Sendable func consume() async throws {
+            while next < threads.endIndex {
+                try Task.checkCancellation()
+                let thread = threads[next]
+                next += 1
+                do {
+                    try await operation(thread)
+                } catch {
+                    // A failed journal write must stop new dispatches.
+                    next = threads.endIndex
+                    throw error
+                }
+            }
+        }
+        if threads.count <= 1 { return try await consume() }
+        async let first: Void = consume()
+        async let second: Void = consume()
+        async let third: Void = consume()
+        async let fourth: Void = consume()
+        _ = try await (first, second, third, fourth)
+    }
+
     private var continuations:[CodexAccountTransitionThread] {
         state.threads.filter{$0.continuable==true && ($0.active || $0.goal?.status == .active) && state.reservations[$0.id]==$0.stopToken}.sorted{$0.id<$1.id}
     }
@@ -479,42 +497,33 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
         var originalTarget = operationTarget
         originalTarget.witnesses = state.witnesses
         state.phase = .resuming
-        typealias Completion = (String, Result<CodexAccountContinuationResult, Error>)
-        try await withThrowingTaskGroup(of: Completion.self) { group in
-            var next = 0, running = 0
-            var resumingGoals = false
-            while next < pending.count || running > 0 {
-                while next < pending.count && running < 4 {
-                    try Task.checkCancellation()
-                    let original = pending[next]
-                    // Keep parent/child work in order, and drain Goal changes
-                    // before starting plain turns (and vice versa).
-                    let isolated = original.subagent != nil || roots.contains(original.id)
-                    let goal = original.goal?.status == .active
-                    if running > 0 && (isolated || goal != resumingGoals) { break }
-                    let receipt = UUID().uuidString
-                    state.resumeReservations = (state.resumeReservations ?? [:]).merging([original.id:receipt]) { _, new in new }
-                    state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
-                    try persist()
-                    group.addTask { @MainActor [originalTarget] in
-                        do { return (original.id, .success(try await resume(originalTarget, observed, original, receipt))) }
-                        catch { return (original.id, .failure(error)) }
-                    }
-                    running += 1
-                    next += 1
-                    resumingGoals = goal
-                    if isolated { break }
-                }
-                guard let (id, outcome) = try await group.next() else { break }
-                running -= 1
-                switch outcome {
-                case .success(let result):
-                    state.resumeResults = (state.resumeResults ?? [:]).merging([id:result]) { _, new in new }
-                case .failure(let error):
+        if state.resumeReservations == nil { state.resumeReservations = [:] }
+        if state.resumeResults == nil { state.resumeResults = [:] }
+        func isolated(_ thread: CodexAccountTransitionThread) -> Bool {
+            thread.subagent != nil || roots.contains(thread.id)
+        }
+        var remaining = pending[...]
+        while let first = remaining.first {
+            // Preserve the original order. Parents and children run alone,
+            // and a Goal batch must finish before a plain turn can start.
+            let goal = first.goal?.status == .active
+            let batch = isolated(first) ? remaining.prefix(1) : remaining.prefix {
+                !isolated($0) && ($0.goal?.status == .active) == goal
+            }
+            try await runBounded(batch) { original in
+                let id = original.id
+                let receipt = UUID().uuidString
+                state.resumeReservations?[id] = receipt
+                state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
+                try persist()
+                do {
+                    let result = try await resume(originalTarget, observed, original, receipt)
+                    state.resumeResults?[id] = result
+                } catch {
                     if let unsent = error as? CodexTransitionNotSent,
                        let rejection = unsent.cause as? CodexControlRPCError, rejection.isTurnHistoryRejection {
                         // Do not re-arm a rejected history read on every poll.
-                        state.resumeResults = (state.resumeResults ?? [:]).merging([id: .skipped]) { _, new in new }
+                        state.resumeResults?[id] = .skipped
                         state.unavailableHistoryCount = (state.unavailableHistoryCount ?? 0) + 1
                     } else {
                         if error is CodexTransitionNotSent { state.resumeReservations?.removeValue(forKey: id) }
@@ -524,6 +533,7 @@ public struct CodexAccountTransitionState: Codable, Equatable, Sendable {
                 state.detail = "전환으로 중단한 작업 이어가기 · \(state.resumeResults?.count ?? 0)/\(originals.count)개"
                 try persist()
             }
+            remaining = remaining.dropFirst(batch.count)
         }
         let results = state.resumeResults ?? [:]
         if originals.contains(where: { results[$0.id] == nil && state.resumeReservations?[$0.id] == nil }) {
