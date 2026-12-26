@@ -630,12 +630,9 @@ enum TerminalAppleEvents {
                         purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
                         deferTitles: Bool = false, titleSources: [String: String] = [:], observed: ((TerminalScreen) -> Void)? = nil,
                         fallback: ((Set<String>) throws -> TerminalSnapshot)? = nil) throws -> TerminalSnapshot? {
-        guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else {
-            throw AppError.message("Terminal 앱을 먼저 실행해주세요.")
-        }
+        let owner = try TerminalProcessLookup.automation.resolve()
         guard !ttys.isEmpty else { return TerminalSnapshot() }
-        let pid = application.processIdentifier
-        guard let owner = TerminalProcessLookup.identity(pid:pid) else { throw AutomationIPC.Failure.invalidated }
+        let pid = owner.pid
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         if cacheOwner != owner {
@@ -716,18 +713,14 @@ enum TerminalAppleEvents {
         catch TerminalReadEventError.timedOut { throw AutomationIPC.Failure.timeout }
     }
     static func readPermission() throws -> Bool {
-        guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else {
-            throw AppError.message("Terminal 앱을 먼저 실행해주세요.")
-        }
-        guard let access = try HostAutomationPermission.status(.terminal,application:application,eventClass:aeCode("core"),eventID:aeCode("getd"),cacheOnly:false) else { throw AutomationIPC.Failure.busy }
+        guard let access = try HostAutomationPermission.status(.terminal,eventClass:aeCode("core"),eventID:aeCode("getd"),cacheOnly:false) else { throw AutomationIPC.Failure.busy }
         if access == errAEEventNotPermitted || access == errAEEventWouldRequireUserConsent { return false }
         guard access == noErr else { throw AppError.message("Terminal 자동화 상태를 확인하지 못했습니다. (\(access))") }
         return true
     }
     static func history(tty:String) throws -> String {
-        guard let app=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Terminal").first else {throw AppError.message("Terminal 앱을 먼저 실행해주세요.")}
-        let pid=app.processIdentifier
-        guard let owner = TerminalProcessLookup.identity(pid:pid) else { throw AutomationIPC.Failure.invalidated }
+        let owner = try TerminalProcessLookup.automation.resolve()
+        let pid = owner.pid
         let reader=TerminalAppleEventReader(timeout:5) {subject,timeout in
             let event=NSAppleEventDescriptor(eventClass:aeCode("core"),eventID:aeCode("getd"),targetDescriptor:.init(processIdentifier:pid),returnID:-1,transactionID:0)
             event.setParam(subject,forKeyword:aeCode("----"))

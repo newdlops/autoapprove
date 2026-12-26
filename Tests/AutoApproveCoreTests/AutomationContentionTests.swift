@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 #if DEBUG
 @testable import AutoApproveCore
 #else
@@ -7,6 +8,88 @@ import AutoApproveCore
 #endif
 
 extension ApprovalTests {
+    func testBackgroundTerminalOwnerFollowsProcessLifetime() throws {
+        let resolver = TerminalProcessLookup.AutomationOwner()
+        let first = TerminalProcessIdentity(pid: 91, startedSeconds: 100, startedMicroseconds: 1)
+        let reused = TerminalProcessIdentity(pid: 91, startedSeconds: 100, startedMicroseconds: 2)
+        let other = TerminalProcessIdentity(pid: 92, startedSeconds: 101, startedMicroseconds: 1)
+        var live = [first.pid: first], scans = 0, checks = 0
+        let source = TerminalProcessLookup.Source(candidates: {
+            scans += 1
+            return Array(live.keys) + [0, 99]
+        }, identity: { pid in
+            if pid == first.pid { checks += 1 }
+            return live[pid]
+        })
+        // No running-app registry or frontmost window is needed, even at cold start.
+        for _ in 0..<24 { try expectEqual(try resolver.resolve(source: source), first) }
+        try expectEqual(scans, 1)
+        try expectEqual(checks, 24, "The cached PID is revalidated on every poll")
+        live[first.pid] = reused
+        try expectEqual(try resolver.resolve(source: source), reused)
+        try expectEqual(scans, 2, "Reusing a PID requires fresh process discovery")
+        live.removeAll()
+        do {
+            _ = try resolver.resolve(source: source)
+            throw AppError.message("An exited Terminal must not remain connected")
+        } catch TerminalProfileAccessError.terminalNotRunning {}
+        live = [first.pid: first, other.pid: other]
+        try expectThrows(try resolver.resolve(source: source))
+        live.removeValue(forKey: first.pid)
+        try expectEqual(try resolver.resolve(source: source), other)
+        live.removeAll()
+        let unavailable = TerminalProcessLookup.Source(candidates: { throw AutomationIPC.Failure.invalidated }, identity: { _ in nil })
+        try expectThrows(try resolver.resolve(source: unavailable))
+    }
+
+    @MainActor func testTerminalRecoveryCountsOnlyRevalidatedTabs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse((0..<24).map { index in
+            let pid = 95400 + index
+            return "\(pid) 1 ttys\(800 + index) \(pid) \(pid) Wed Oct 28 22:01:00 2026 /fixture/claude"
+        }.joined(separator: "\n"))
+        let tabs = records.map { AgentSession(id: $0.key, agent: .claude, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/fixture", terminal: .terminal) }
+        try expectEqual(tabs.count, 24)
+        enum Mode { case available, denied, busy }
+        let mode = OSAllocatedUnfairLock(initialState: Mode.available)
+        let adapter = ScreenHostAdapter(screens: { targets in
+            switch mode.withLock({ $0 }) {
+            case .denied: throw TerminalAdapterError.permissionDenied
+            case .busy: throw AutomationIPC.ReadNotStarted(.busy)
+            case .available:
+                return .init(screens: targets.map { .init(tty: $0.tty, contents: "Working\nesc to interrupt") })
+            }
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil })
+        let engine = try ApprovalEngine(paths: .init(directory: root), claudeRegistryReader: { _ in [] },
+            processReader: { records }, screenAdapters: [.terminal: adapter], isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery(tabs, records: records, claudeRegistrations: [])
+        await engine.connectTerminal()
+        try expectEqual(engine.snapshot.sessions.filter { $0.channel == .terminalScreen }.count, 24)
+        try engine.setAutomatic(tabs[0].id, enabled: true)
+        mode.withLock { $0 = .denied }
+        await engine.refresh(sessionIDs: [tabs[0].id])
+        try expect(!engine.snapshot.health.terminalConnected)
+        try expect(engine.snapshot.sessions.allSatisfy { $0.channel == .none })
+        try expectEqual(engine.snapshot.sessions.filter(\.automaticWaitingForConnection).count, 1)
+        // Reconnect admission is initially busy. Only the first eight tabs have
+        // fresh observations when the first available refresh finishes.
+        mode.withLock { $0 = .busy }
+        await engine.connectTerminal()
+        mode.withLock { $0 = .available }
+        // Honor the connection's admission backoff before simulating the next poll.
+        try await Task.sleep(for: .milliseconds(350))
+        await engine.refresh(sessionIDs: Set(tabs.prefix(8).map(\.id)))
+        try expectEqual(engine.snapshot.sessions.filter { $0.channel == .terminalScreen }.count, 8)
+        try expectEqual(engine.snapshot.health.terminal, "연결됨 · 8개 세션 · 16개 탭 확인 필요")
+        try expect(engine.snapshot.sessions.first { $0.id == tabs[0].id }?.automatic == true)
+        await engine.refreshTerminal()
+        try expectEqual(engine.snapshot.health.terminal, "연결됨 · 24개 세션")
+        try expect(engine.snapshot.sessions.allSatisfy { $0.channel == .terminalScreen })
+    }
+
     func testProfileSaveCompletesWhileTerminalIsOccupied() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:root) }

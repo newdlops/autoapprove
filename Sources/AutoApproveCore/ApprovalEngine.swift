@@ -7878,6 +7878,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         unchangedScreenReads[host] = 0
         if host == .tmux { tmuxRelay.stop() }
         for id in sessions.keys where sessions[id]?.terminal == host.kind {
+            screenReadSucceeded.remove(id)
+            lastConfirmedScreenRead.removeValue(forKey: id)
             profileConversations.removeValue(forKey: id)
             profileConversationQueries.removeValue(forKey: id)
             cancelRemoteInitialRead(id)
@@ -8285,14 +8287,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
             screenConnections[host]?.permissionBlocked = blocked
             screenConnections[host]?.retryAfter = Date().addingTimeInterval(5)
             updateHealth(host) { $0.connected = false; $0.status = error.localizedDescription + (blocked ? "" : " · 자동 재연결 대기") }
-            for id in (selectedOnly ? targets.map(\.id) : Array(sessions.keys)) where sessions[id]?.channel == host.channel && sessions[id]?.phase != .ended {
+            // A host failure clears more channels than just the failed batch.
+            // Count each affected tab again only when its own screen returns.
+            let affected = Set((selectedOnly && !blocked ? targets : pollingTargets(host)).map(\.id))
+            for id in affected {
+                screenReadSucceeded.remove(id)
+                lastConfirmedScreenRead.removeValue(forKey: id)
+                unchangedSessionReads[id] = 0
+                guard sessions[id]?.channel == host.channel, sessions[id]?.phase != .ended else { continue }
                 let contention = error is AutomationIPC.Failure
                 sessions[id]?.channel = .none
                 if !contention { sessions[id]?.setPhase(.unknown,detail:"\(title) 연결이 끊겨 현재 상태를 확인할 수 없습니다.") }
                 clearScreen(id,keepRemote:!blocked && !contention,preserveSummary:contention)
             }
-            let agyCleanupIDs = (selectedOnly && !blocked) ? targets.map(\.id) : Array(sessions.keys)
-            for id in agyCleanupIDs where sessions[id]?.agent == .agy && sessions[id]?.terminal == host.kind && sessions[id]?.phase != .ended {
+            for id in affected where sessions[id]?.agent == .agy && sessions[id]?.terminal == host.kind && sessions[id]?.phase != .ended {
                 let contention = error is AutomationIPC.Failure
                 automationNeedsFreshScreen.insert(id)
                 automationRuntime.cancelScreenApprovals(id)
@@ -8311,8 +8319,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             publish()
             unchangedScreenReads[host] = 0
-            for target in targets { screenReadSucceeded.remove(target.id); unchangedSessionReads[target.id] = 0 }
-            requestScreenRefresh(host, ids: Set(targets.map(\.id)))
+            requestScreenRefresh(host, ids: affected)
             return nil
         }
     }

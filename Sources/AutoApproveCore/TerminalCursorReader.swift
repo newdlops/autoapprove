@@ -12,9 +12,9 @@ enum TerminalCursorReader {
     }
     static func snapshot(screen: String, windowID: UInt32, title: String?, inspect: ((AXUIElement, String, Int) -> Void)? = nil) -> TerminalTextSnapshot? {
         guard AXIsProcessTrusted(), !screen.isEmpty,
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else { return nil }
+              let owner = try? TerminalProcessLookup.automation.resolve() else { return nil }
         guard let currentBounds = visibleWindowBounds(windowInfo(windowID: windowID), windowID: windowID,
-            ownerPID: app.processIdentifier) else { return nil }
+            ownerPID: owner.pid) else { return nil }
         let bounds = TerminalWindowBounds(x: currentBounds.minX, y: currentBounds.minY, width: currentBounds.width, height: currentBounds.height)
         let deadline = Date().addingTimeInterval(0.35)
         func attributes(_ element: AXUIElement, _ names: [String]) -> [Any]? {
@@ -25,10 +25,11 @@ enum TerminalCursorReader {
                   let fields = values as? [Any], fields.count == names.count else { return nil }
             return fields
         }
-        let application = AXUIElementCreateApplication(app.processIdentifier)
+        let application = AXUIElementCreateApplication(owner.pid)
         AXUIElementSetMessagingTimeout(application, 0.2)
-        return accessibilitySnapshot(screen: screen, title: title, bounds: bounds, application: application,
+        let result = accessibilitySnapshot(screen: screen, title: title, bounds: bounds, application: application,
             deadline: deadline, attributes: attributes, inspect: inspect)
+        return TerminalProcessLookup.identity(pid: owner.pid) == owner ? result : nil
     }
 
     static func windowInfo(windowID: UInt32) -> [[String: Any]] {
@@ -115,21 +116,19 @@ extension TerminalCursor {
 /// A browser subscription reads the original terminal when its native text or
 /// insertion range changes. It never focuses a window or posts keyboard events.
 final class TerminalCursorObservation: @unchecked Sendable {
-    private struct Identity: Equatable { let pid: Int32; let started: Date }
-    @MainActor private static let pool = TerminalObservationPool<Identity,TerminalCursorObserver>()
+    @MainActor private static let pool = TerminalObservationPool<TerminalProcessIdentity,TerminalCursorObserver>()
     private let lease: TerminalObservationLease<TerminalCursorObserver>
 
     @MainActor init?(changed: @escaping @Sendable () -> Void) {
-        guard AXIsProcessTrusted(), let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first,
-              !app.isTerminated, let targets = TerminalCursorObserver.targets(application:app) else { return nil }
-        let identity = app.launchDate.map { Identity(pid:app.processIdentifier,started:$0) }
-        guard AXIsProcessTrusted(), !app.isTerminated else { return nil }
+        guard AXIsProcessTrusted(), let identity = try? TerminalProcessLookup.automation.resolve(),
+              let targets = TerminalCursorObserver.targets(pid: identity.pid),
+              AXIsProcessTrusted(), TerminalProcessLookup.identity(pid: identity.pid) == identity else { return nil }
         guard let lease = Self.pool.subscribe(identity:identity,canReuse:{
             let matches = $0.matches(targets)
             if matches { RemoteTerminalPerformance.shared.increment(.sharedNativeObservers) }
             return matches
         },
-            make:{ TerminalCursorObserver(application:app,targets:targets,changed:$0) },changed:changed) else { return nil }
+            make:{ TerminalCursorObserver(owner:identity,targets:targets,changed:$0) },changed:changed) else { return nil }
         self.lease = lease
     }
 }
@@ -154,8 +153,8 @@ private final class TerminalCursorObserver {
 
     /// Enumerate on every new subscription, even when a native observer can be
     /// shared. New tabs/windows must retain the old fresh-target coverage.
-    @MainActor static func targets(application app: NSRunningApplication) -> [AXUIElement]? {
-        let application = AXUIElementCreateApplication(app.processIdentifier)
+    @MainActor static func targets(pid: Int32) -> [AXUIElement]? {
+        let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.1)
         let deadline = Date().addingTimeInterval(0.3)
         func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -177,10 +176,10 @@ private final class TerminalCursorObserver {
     func matches(_ targets: [AXUIElement]) -> Bool {
         elements.count == targets.count && zip(elements,targets).allSatisfy { CFEqual($0.0,$0.1) }
     }
-    @MainActor init?(application app: NSRunningApplication, targets: [AXUIElement], changed: @escaping @Sendable () -> Void) {
-        guard AXIsProcessTrusted(), !app.isTerminated, !targets.isEmpty else { return nil }
+    @MainActor init?(owner: TerminalProcessIdentity, targets: [AXUIElement], changed: @escaping @Sendable () -> Void) {
+        guard AXIsProcessTrusted(), TerminalProcessLookup.identity(pid: owner.pid) == owner, !targets.isEmpty else { return nil }
         var value: AXObserver?
-        guard AXObserverCreate(app.processIdentifier, { observer, _, _, _ in TerminalCursorObserver.callbacks.notify(observer) }, &value) == .success,
+        guard AXObserverCreate(owner.pid, { observer, _, _, _ in TerminalCursorObserver.callbacks.notify(observer) }, &value) == .success,
               let value else { return nil }
         observer = value; elements = targets
         Self.callbacks.set(value, changed)

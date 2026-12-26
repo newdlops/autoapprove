@@ -602,13 +602,35 @@ package final class AutomationIPC: @unchecked Sendable {
 }
 
 enum HostAutomationPermission {
+    /// Resolve once per operation so a retry or a cached permission cannot
+    /// silently follow a PID that was reassigned while the query was pending.
+    private struct Target {
+        let pid: Int32
+        let generation: String
+        let isCurrent: @Sendable () -> Bool
+
+        init?(_ host: ScreenHost, application: NSRunningApplication? = nil) throws {
+            if host == .terminal {
+                let owner = try TerminalProcessLookup.automation.resolve()
+                pid = owner.pid
+                generation = "\(owner.startedSeconds).\(owner.startedMicroseconds)"
+                isCurrent = { TerminalProcessLookup.identity(pid: owner.pid) == owner }
+            } else {
+                guard let app = application ?? NSRunningApplication.runningApplications(withBundleIdentifier: host.bundleID).first,
+                      app.processIdentifier > 0, !app.isTerminated else { return nil }
+                pid = app.processIdentifier
+                generation = String(app.launchDate?.timeIntervalSince1970 ?? 0)
+                isCurrent = { !app.isTerminated }
+            }
+        }
+    }
+
     /// A single non-interactive Apple event proves the original host can reply again.
     /// Permission status alone can be answered by TCC while the terminal is stalled.
     static func countWindows(_ name:String) throws {
         guard let host = ScreenHost.allCases.first(where: { $0.title == name }),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier:host.bundleID).first,
-              !app.isTerminated else { throw AutomationIPC.Failure.open }
-        let event = NSAppleEventDescriptor(eventClass:kAECoreSuite,eventID:kAECountElements,targetDescriptor:.init(processIdentifier:app.processIdentifier),returnID:-1,transactionID:0)
+              let owner = try Target(host), owner.isCurrent() else { throw AutomationIPC.Failure.open }
+        let event = NSAppleEventDescriptor(eventClass:kAECoreSuite,eventID:kAECountElements,targetDescriptor:.init(processIdentifier:owner.pid),returnID:-1,transactionID:0)
         event.setParam(.null(),forKeyword:keyDirectObject)
         event.setParam(.init(typeCode:UInt32(cWindow)),forKeyword:UInt32(keyAEObjectClass))
         let options = NSAppleEventDescriptor.SendOptions(rawValue:UInt(kAEDoNotPromptForUserConsent))
@@ -616,13 +638,13 @@ enum HostAutomationPermission {
         let reply = try event.sendEvent(options:[.waitForReply,.neverInteract,options],timeout:remaining)
         let status = reply.paramDescriptor(forKeyword:keyErrorNumber)?.int32Value ?? 0
         guard status == 0 else { throw NSError(domain:NSOSStatusErrorDomain,code:Int(status)) }
-        guard !app.isTerminated, let count = reply.paramDescriptor(forKeyword:keyDirectObject), count.coerce(toDescriptorType:typeSInt32) != nil, count.int32Value >= 0 else { throw AutomationIPC.Failure.open }
+        guard owner.isCurrent(), let count = reply.paramDescriptor(forKeyword:keyDirectObject), count.coerce(toDescriptorType:typeSInt32) != nil, count.int32Value >= 0 else { throw AutomationIPC.Failure.open }
     }
 
     static func check(_ host:ScreenHost) async throws -> Bool {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:host.bundleID).first else { return false }
+        guard let owner = try Target(host) else { return false }
         return try await check(gate: .shared) {
-            try status(host, application: app, eventClass: typeWildCard, eventID: typeWildCard, cacheOnly: true)
+            try status(host, owner: owner, eventClass: typeWildCard, eventID: typeWildCard, cacheOnly: true)
         }
     }
     static func check(gate: AutomationIPC, probe: () throws -> OSStatus?) async throws -> Bool {
@@ -640,25 +662,32 @@ enum HostAutomationPermission {
         throw AutomationIPC.Failure.timeout
     }
     static func request(_ host:ScreenHost) throws {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:host.bundleID).first else { return }
+        guard let owner = try Target(host) else { return }
         let status = try AutomationIPC.shared.run(host:host.title,readOnly:false,budget:45) {
-            guard !app.isTerminated else { throw AutomationIPC.Failure.invalidated }
-            let target = NSAppleEventDescriptor(processIdentifier:app.processIdentifier)
+            guard owner.isCurrent() else { throw AutomationIPC.Failure.invalidated }
+            let target = NSAppleEventDescriptor(processIdentifier:owner.pid)
             return AEDeterminePermissionToAutomateTarget(target.aeDesc,typeWildCard,typeWildCard,true)
         }
         AutomationIPC.shared.revokePermission(host.title)
+        guard owner.isCurrent() else { throw AutomationIPC.Failure.invalidated }
         guard status == noErr else { throw TerminalAdapterError.automationDenied(host.title) }
     }
 
-    static func status(_ host:ScreenHost, application:NSRunningApplication, eventClass:AEEventClass, eventID:AEEventID, cacheOnly:Bool) throws -> OSStatus? {
-        let pid = application.processIdentifier
-        guard pid > 0, !application.isTerminated else { throw AutomationIPC.Failure.invalidated }
-        let key = "\(pid):\(application.launchDate?.timeIntervalSince1970 ?? 0):\(eventClass):\(eventID)"
-        return try AutomationIPC.shared.permission(host:host.title,key:key,cacheOnly:cacheOnly) {
-            guard !application.isTerminated else { return OSStatus(procNotFound) }
-            let target = NSAppleEventDescriptor(processIdentifier:pid)
+    static func status(_ host:ScreenHost, application:NSRunningApplication? = nil, eventClass:AEEventClass, eventID:AEEventID, cacheOnly:Bool) throws -> OSStatus? {
+        guard let owner = try Target(host, application: application) else { throw AutomationIPC.Failure.invalidated }
+        return try status(host, owner: owner, eventClass: eventClass, eventID: eventID, cacheOnly: cacheOnly)
+    }
+
+    private static func status(_ host:ScreenHost, owner:Target, eventClass:AEEventClass, eventID:AEEventID, cacheOnly:Bool) throws -> OSStatus? {
+        guard owner.isCurrent() else { throw AutomationIPC.Failure.invalidated }
+        let key = "\(owner.pid):\(owner.generation):\(eventClass):\(eventID)"
+        let result = try AutomationIPC.shared.permission(host:host.title,key:key,cacheOnly:cacheOnly) {
+            guard owner.isCurrent() else { return OSStatus(procNotFound) }
+            let target = NSAppleEventDescriptor(processIdentifier:owner.pid)
             let status = AEDeterminePermissionToAutomateTarget(target.aeDesc,eventClass,eventID,false)
-            return application.isTerminated ? OSStatus(procNotFound) : status
+            return owner.isCurrent() ? status : OSStatus(procNotFound)
         }
+        guard owner.isCurrent() else { throw AutomationIPC.Failure.invalidated }
+        return result
     }
 }

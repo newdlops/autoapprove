@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Darwin
+import os
 
 /// Kernel identity of the built-in Terminal. AppKit's running-app registry is
 /// not an authority for whether an existing process is alive.
@@ -62,6 +63,25 @@ public enum TerminalProcessLookup {
         guard identities.count==1 else {throw AppError.message("Terminal 프로세스가 여러 개라 탭 묶음을 구분하지 못했습니다. 사용할 Terminal만 남긴 뒤 다시 불러와주세요.")}
         return identities[0]
     }
+
+    /// AppKit can omit an active Terminal when queried from a background worker.
+    /// Keep only a lookup hint. Every use verifies the executable, UID and exact
+    /// process start again, without enumerating every process on every poll.
+    package struct AutomationOwner: Sendable {
+        private let hint = OSAllocatedUnfairLock<TerminalProcessIdentity?>(initialState: nil)
+        package init() {}
+
+        package func resolve(source: Source = .live) throws -> TerminalProcessIdentity {
+            if let previous = hint.withLock({ $0 }), source.identity(previous.pid) == previous {
+                return previous
+            }
+            let owner = try TerminalProcessLookup.running(source: source)
+            hint.withLock { $0 = owner }
+            return owner
+        }
+    }
+    package static let automation = AutomationOwner()
+
     public static func ownerBundle(pid:Int32)->String? {
         if identity(pid:pid) != nil {return bundleID}
         let app=NSRunningApplication(processIdentifier:pid)

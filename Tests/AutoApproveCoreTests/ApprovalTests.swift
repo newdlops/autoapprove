@@ -818,6 +818,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Terminal typing guard: minimized and non-document front windows preserve background approval", tests.testTerminalTypingGuardHandlesNonDocumentAndMinimizedWindows),
             ("Automation IPC: background monitoring covers engine lifetime and wake",tests.testMonitoringActivityFollowsEngineLifetime),
             ("Native typing: cold input worker obtains fresh focus and modifier state",tests.testColdKeyboardSampleOnInputWorker),
+            ("Automation IPC: background Terminal process survives registry gaps and rejects stale PIDs",tests.testBackgroundTerminalOwnerFollowsProcessLifetime),
+            ("Automation IPC: background Terminal recovery counts only revalidated tabs",tests.testTerminalRecoveryCountsOnlyRevalidatedTabs),
             ("Automation IPC: verified connection recovers after a monitor timeout",tests.testMonitorRecoversVerifiedConnectionAfterTimeout),
             ("Automation IPC: refused monitor preserves approval and delayed monitor preserves viewer",tests.testUnsentMonitorKeepsScheduledApprovalAndDelayedMonitorKeepsViewer),
             ("Automation IPC: session off withdraws its held permission and preserves siblings",tests.testDisablingOneSessionWithdrawsOnlyItsPendingApprovalPermit),
