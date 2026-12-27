@@ -90,6 +90,10 @@ import AutoApproveCore
         return settings[id]?.mergingDisplay(screen) ?? screen
     }
 
+    func modelTarget(_ id: String) -> SessionGroupLiveSession? {
+        modelSessions.first { $0.id == id }
+    }
+
     static func currentSetting(_ values: [String?], expectedCount: Int) -> String? {
         guard expectedCount > 0, values.count == expectedCount, !values.contains(nil) else { return nil }
         let known = Set(values.compactMap { $0 })

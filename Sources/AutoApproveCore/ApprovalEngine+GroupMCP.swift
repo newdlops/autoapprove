@@ -2070,10 +2070,11 @@ extension ApprovalEngine {
         }
     }
 
-    private static func groupComposerIdle(_ frame: RemoteTerminalFrame, agent: AgentKind) -> Bool {
+    static func groupComposerIdle(_ frame: RemoteTerminalFrame, agent: AgentKind, forSettings: Bool = false) -> Bool {
         frame.inputReason == nil && frame.outputReason == nil && !RemoteMessageReadiness.hasMenu(frame.screen, agent: agent)
             && !(agent == .agy && ActivityDetector.nonemptyTail(frame.screen).suffix(6).joined(separator:" ").range(of:#"(?i)esc(?:ape)? to (?:cancel|interrupt|stop)"#,options:.regularExpression) != nil)
-            && ActivityDetector.detect(frame.screen, agent: agent).phase != .working && emptyGroupComposer(frame.screen, agent: agent)
+            && ActivityDetector.detect(frame.screen, agent: agent).phase != .working
+            && (forSettings && agent == .agy ? LiveSessionSetting.emptyAgyComposer(frame.screen) : emptyGroupComposer(frame.screen, agent: agent))
     }
 
     private static func taskOwnershipConflict(_ task: SessionGroupAssignment) -> RemoteHTTPError {

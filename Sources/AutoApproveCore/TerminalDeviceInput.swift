@@ -34,7 +34,8 @@ public enum TerminalDeviceInput {
         let codexReady = agent == .codex && CodexProgressScreen.emptyComposer(screen)
         let claudeCommand = agent == .claude && TerminalSlashCommand.commandName(in: input.text) != nil &&
             ClaudeComposerReadiness.isEmpty(screen) && ActivityDetector.detect(screen,agent:agent).phase != .working
-        let agyReady = agent == .agy && AgyComposerReadiness.isEmpty(screen)
+        let changesSettings = [.claude, .agy].contains(agent) && ["model", "effort", "fast"].contains(TerminalSlashCommand.commandName(in: input.text) ?? "")
+        let agyReady = agent == .agy && (changesSettings ? LiveSessionSetting.emptyAgyComposer(screen) : AgyComposerReadiness.isEmpty(screen))
         guard [.message, .submit].contains(input.kind), codexReady || claudeCommand || agyReady,
               !RemoteMessageReadiness.hasMenu(screen, agent: agent) else { return .agentMissing }
         let checkTargetTyping = claudeCommand || (agyReady && ActivityDetector.detect(screen, agent: .agy).phase == .idle)
@@ -43,8 +44,9 @@ public enum TerminalDeviceInput {
         let text = claudeCommand && input.text == "/clear" ? input.text : RemoteTerminalInput.bracketedPaste(input.text)
         // Require the same unambiguous tab when opening a modal as when closing it.
         let opensStatus = agent == .codex && input.text == "/status"
+        let uniqueTab = opensStatus || changesSettings
         return try writeToTab(target: target, screen: screen, agent: agent, text: text,
-                              uniqueTab: opensStatus, checkTargetTyping: !opensStatus && checkTargetTyping,
+                              uniqueTab: uniqueTab, checkTargetTyping: !uniqueTab && checkTargetTyping,
                               captureIdentity: captureIdentity, run: run)
     }
 

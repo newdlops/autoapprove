@@ -668,6 +668,17 @@ extension ApprovalEngine {
                 settings[live.id] = setting
             }
         }
+        // The last provider turn (and resume argv) can predate a successful
+        // local command. A later turn becomes authoritative again.
+        for live in targets where !live.providerIdentityAmbiguous {
+            guard let applied = appliedModels[live.id], let date = applied.value.recordedAt,
+                  let host = ScreenHost(kind: live.session.terminal),
+                  applied.generation == remoteGeneration(live.session, host: host),
+                  applied.conversation == (live.conversationID ?? live.session.providerID),
+                  (groupConversationStarts[live.id]?.since ?? .distantPast) <= date,
+                  (settings[live.id]?.recordedAt ?? .distantPast) < date else { continue }
+            settings[live.id] = applied.value
+        }
         return settings
     }
 

@@ -54,6 +54,7 @@ struct SessionRestartModelPicker: View {
     @ObservedObject var modelUpdates: WindowViewUpdates
     @Environment(\.dismiss) private var dismiss
     @State private var options: [String: CodexSessionModelOptions] = [:]
+    @State private var targets: [String: SessionGroupLiveSession] = [:]
     @State private var errors: [String: String] = [:]
     @State private var applied = Set<String>()
     @State private var loading = true
@@ -74,7 +75,7 @@ struct SessionRestartModelPicker: View {
     @State private var agyRequest = 0
 
     private func count(_ agent: AgentKind) -> Int { sessions.filter { $0.agent == agent && $0.phase != .ended }.count }
-    private func restartSettings(_ agent: AgentKind) -> TerminalProfileExecutionSettings {
+    private func selectedSettings(_ agent: AgentKind) -> TerminalProfileExecutionSettings {
         let name = (agent == .claude ? claudeModel : agyModel).trimmingCharacters(in: .whitespacesAndNewlines)
         let level = agent == .claude ? claudeEffort : agyEffort
         return .init(model: name.isEmpty ? nil : name, reasoningEffort: level.isEmpty ? nil : level,
@@ -82,7 +83,7 @@ struct SessionRestartModelPicker: View {
     }
     private var codexChanged: Bool { !options.isEmpty && (!model.isEmpty || !effort.isEmpty || !speed.isEmpty) }
     private var hasChanges: Bool {
-        codexChanged || [.claude, .agy].contains { count($0) > 0 && !restartSettings($0).isEmpty }
+        codexChanged || [.claude, .agy].contains { count($0) > 0 && !selectedSettings($0).isEmpty }
     }
 
     private func common(_ values: [[String]]) -> [String] {
@@ -173,7 +174,7 @@ struct SessionRestartModelPicker: View {
                 if !speedIDs.contains(speed) { speed = "" }
             }
             if count(.claude) + count(.agy) > 0 {
-                Text("Claude Code와 Antigravity는 대기 중인 세션을 같은 대화로 다시 엽니다. 작성 중인 입력은 먼저 저장하세요.")
+                Text("Claude Code와 Antigravity는 대기 중인 탭에서 바로 변경합니다. 새 세션의 기본값도 바뀔 수 있습니다.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if loading || applying {
@@ -186,7 +187,7 @@ struct SessionRestartModelPicker: View {
                             if let reason = errors[session.id] {
                                 Label(session.project + " · " + session.tty + " · " + reason, systemImage: "exclamationmark.circle")
                             } else if applied.contains(session.id) {
-                                Label(session.project + " · " + session.tty + (session.agent == .codex ? " · 적용 완료" : " · 같은 대화 재시작 요청"), systemImage: "checkmark.circle")
+                                Label(session.project + " · " + session.tty + " · 적용 완료", systemImage: "checkmark.circle")
                             }
                         }
                     }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
@@ -207,7 +208,10 @@ struct SessionRestartModelPicker: View {
                 guard session.phase != .ended, session.agent != .shell else {
                     errors[session.id] = "실행 설정을 변경할 수 없는 세션입니다."; continue
                 }
-                guard session.agent == .codex else { continue }
+                guard session.agent == .codex else {
+                    targets[session.id] = modelUpdates.modelTarget(session.id)
+                    continue
+                }
                 do { options[session.id] = try await engine.codexModelOptions(session.id) }
                 catch { errors[session.id] = error.localizedDescription }
             }
@@ -249,9 +253,12 @@ struct SessionRestartModelPicker: View {
                     options[session.id] = try await engine.applyCodexModelSettings(session.id, expected: expected,
                         model: model.isEmpty ? nil : model, effort: effort.isEmpty ? nil : effort, speed: CodexProcessingSpeed(rawValue: speed))
                 } else {
-                    let settings = restartSettings(session.agent)
+                    let settings = selectedSettings(session.agent)
                     guard !settings.isEmpty else { continue }
-                    try engine.restartSessionApplyingSettings(session.id, settings: settings)
+                    guard let target = targets[session.id] else {
+                        throw AppError.message("현재 세션을 확인할 수 없습니다. 설정 창을 다시 열어주세요.")
+                    }
+                    try await engine.applyLiveModelSettings(target, settings: settings, choices: session.agent == .agy ? agyChoices : claudeChoices)
                 }
                 errors.removeValue(forKey: session.id)
                 applied.insert(session.id)

@@ -36,6 +36,13 @@ enum TerminalModelDisplay {
         guard efforts.contains(effort) else { return nil }
         let base = String(name[..<suffix.lowerBound])
         if base.hasPrefix("claude "), let id = claudeID(base) { return id + "-" + effort }
+        // agy 1.6 omits the generation in its catalog and status line.
+        switch base {
+        case "gemini neon", "gemini carbon", "gemini hydrogen":
+            return "gemini-4-" + base.dropFirst("gemini ".count) + "-" + effort
+        case "gemini helium": return "gemini-helium-" + effort
+        default: break
+        }
         let words = base.split(separator: " ")
         guard words.count == 3, words[0] == "gemini", let number = version(words[1]),
               ["neon", "carbon", "hydrogen", "pro", "flash"].contains(words[2]) else { return nil }

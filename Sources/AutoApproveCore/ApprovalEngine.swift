@@ -112,6 +112,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let conversation: String?
     }
     var observedModels: [String: ObservedModel] = [:]
+    var appliedModels: [String: ObservedModel] = [:]
     var textObservationFlights: [String: (key: TextObservationKey, flight: TextObservationFlight)] = [:]
     var textObservationFrames: [String: (key: TextObservationKey, source: TextObservationSource, screen: TerminalScreen, date: Date)] = [:]
     var remoteMonitorFrames: [String: RemoteObservedScreen] = [:]
@@ -1576,6 +1577,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         for pending in remoteInitialReads.values { pending.read.task.cancel() }; remoteInitialReads.removeAll()
         remoteMonitorFrames.removeAll()
         observedModels.removeAll()
+        appliedModels.removeAll()
         claudeFeedbackDismissals.removeAll()
         remoteInputReplies.removeAll(); remoteFrames.removeAll(); remoteObservedScreens.removeAll(); remoteScreenReads.removeAll(); remoteStreams.removeAll(); remoteOrcaBindings.removeAll(); screenAnalyses.removeAll(); screenAnalysisCacheBytes = 0
         remoteTerminalChanges.values.forEach { $0.notify() }; remoteTerminalChanges.removeAll()
@@ -7684,7 +7686,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // allocated by many previous sessions. Delivery receipts stay live.
             screens.removeAll(); screenAnalyses.removeAll(); screenAnalysisCacheBytes = 0
             activityTrackers.removeAll(); screenObservedAt.removeAll()
-            remoteStreams.removeAll(); remoteMonitorFrames.removeAll(); observedModels.removeAll()
+            remoteStreams.removeAll(); remoteMonitorFrames.removeAll(); observedModels.removeAll(); appliedModels.removeAll()
             remoteObservedScreens.removeAll(); remoteFrames.removeAll()
             remoteScreenReads.removeAll(); remoteInitialReads.removeAll()
             capacityStates.removeAll(); exitRecoveries.removeAll(); exitRecoveryTasks.removeAll()
@@ -7887,6 +7889,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             textObservationFlights.removeValue(forKey: id); textObservationFrames.removeValue(forKey: id)
             remoteMonitorFrames.removeValue(forKey: id)
             observedModels.removeValue(forKey: id)
+            appliedModels.removeValue(forKey: id)
         }
         updateHealth(host) { $0.status = "연결 해제됨"; $0.requested = false; $0.connected = false; $0.connecting = false }
         do { try store.set(Self.enabledKey(host), "false") }
