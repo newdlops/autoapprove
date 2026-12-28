@@ -22,7 +22,7 @@ public enum MCPToolProfile: String {
             parts.append("같은 Mac의 그룹 도구로 통신하세요. Codex 서브에이전트는 get_session_groups를 인자 없이 호출하고 conversationID를 생략하세요. 메시지는 원래 구성원 명의로 전달됩니다. 다른 스레드·전송 경로로 우회하지 마세요. 필수 대기는 wait_group_dependencies 또는 ask_group_question(blocksProgress=true), 자유 질문 회신은 reply_group_question(inReplyTo: 원래 messageID)입니다. 터미널 본문은 그대로 사용하고 참조만 받으면 get_group_messages로 원문을 읽으세요. 상태 점검은 get_group_status(view: overview), 장문 발신은 includeReceiptText=false를 쓰세요. 배정·재개에 연결된 최종 응답은 자동 보고됩니다. 그룹장은 권한 요청을 category=permissionRequest로 구분하고 priority=urgent부터 처리하세요. 첫 줄에 결과와 남은 문제를 적으세요.")
         }
         if self == .all || self == .orchestrator {
-            parts.append("그룹장 본인이 직속 구성원의 현재 응답만 중단하려면 interrupt_group_member를 사용하세요. Esc 전달 후 get_group_status로 상태를 확인하세요.")
+            parts.append("그룹장 본인이 직속 구성원의 현재 응답만 중단하려면 interrupt_group_member를 사용하세요. Terminal의 Codex Session status만 닫을 때는 dismissStatusOnly=true를 지정하세요. Esc 전달 후 get_group_status로 상태를 확인하세요.")
             parts.append("그룹장의 서브에이전트도 assign_group_task로 직속 작업을 배정할 수 있습니다. 그룹장 본인은 다음 과제 전에 보고에서 결과·도구 파일 경로를 확인하고 clear_group_member를 호출하세요. clear_group_member가 completed이면 newConversationID로 초기화가 확인됩니다. running이어도 인계 경로와 다음 과제를 바로 배정하세요. queued 응답은 예약 완료이며 새 대화가 확인되면 자동으로 전달됩니다. 초기화 상태가 필요하면 get_group_clear_status로 조회하세요. 승인 응답은 본인이 처리하세요. 현재 선택지·위임된 승인만 answer_group_question으로 처리하세요. ask_user 뒤 get_user_answers에서 명시적 응답을 확인하세요.")
         }
         if self != .orchestrator { parts.append("desktop_ 도구로 사용자 포커스·마우스를 유지하며 백그라운드에서 조작하세요.") }
@@ -94,8 +94,9 @@ public enum AutoApproveMCPServer {
             tool("clear_group_composer", "그룹장이 입력 중인 초안을 확인합니다. 반환된 draftToken을 다시 지정하면 해당 초안만 비웁니다.", ["groupID":string,"memberID":string,"draftToken":string,"conversationID":string], ["groupID","memberID"], destructive:true),
             tool("interrupt_group_task", "그룹장이 현재 작업 ID와 실행 중 화면을 확인하고 마지막 화면을 저장한 뒤 Esc를 한 번 전달합니다. Claude 빈 입력창에 셸이 남으면 해당 셸 종료를 시도합니다. workerStopRequested는 Claude에 TaskStop 확인을 요청한 상태이며 종료 확인은 stopped입니다.",
                  ["groupID": string, "memberID": string, "taskID": string, "conversationID": string], ["groupID","memberID","taskID"], destructive: true),
-            tool("interrupt_group_member", "그룹장 본인이 taskID 없이 직속 구성원의 진행 중인 대화에 Esc를 한 번 보냅니다. 배정과 메시지를 유지하며 대화를 초기화하거나 셸을 종료하지 않습니다. escapeSent=true는 키 전달만 확인합니다. 중단 여부는 get_group_status에서 확인하세요.",
+            tool("interrupt_group_member", "그룹장 본인이 taskID 없이 직속 구성원의 진행 중인 대화에 Esc를 한 번 보냅니다. 대기 중인 Terminal에서 Codex Session status만 닫으려면 dismissStatusOnly=true를 지정하세요. 배정과 메시지를 유지하며 대화를 초기화하거나 셸을 종료하지 않습니다. escapeSent=true는 키 전달만 확인합니다. 결과는 get_group_status에서 확인하세요.",
                  ["groupID": string, "memberID": string, "conversationID": string,
+                  "dismissStatusOnly": ["type": "boolean", "description": "true이면 원래 Codex 탭에 Session status가 보일 때만 닫습니다. 작업 중단으로 전환하지 않습니다."],
                   "expectedConversationID": ["type": "string", "format": "uuid", "description": "지정하면 대상 구성원의 현재 대화 ID가 일치할 때만 보냅니다."],
                   "requestID": ["type": "string", "format": "uuid", "description": "같은 요청을 재시도할 때는 처음 지정한 UUID를 유지하세요."]],
                  ["groupID", "memberID"], destructive: true),

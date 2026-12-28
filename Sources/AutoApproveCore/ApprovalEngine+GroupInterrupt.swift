@@ -1,8 +1,22 @@
 import Foundation
 
 /// A task interruption can also cancel queued work or stop a shell. A member
-/// interruption is limited to one Escape on the currently visible response.
+/// request sends at most one Escape. The two purposes never fall back to each other.
 enum GroupMemberInterrupt {
+    enum Action: String, Codable, Sendable {
+        case interrupt, dismissStatus
+
+        func accepts(_ screen: String, agent: AgentKind, conversation: UUID) -> Bool {
+            switch self {
+            case .interrupt: return GroupMemberInterrupt.ready(screen, agent: agent)
+            case .dismissStatus:
+                guard agent == .codex, let page = CodexStatusIdentity.modalPage(screen) else { return false }
+                if case .session(let visible) = page { return visible == conversation }
+                return true
+            }
+        }
+    }
+
     static func ready(_ screen: String, agent: AgentKind) -> Bool {
         let tail = ActivityDetector.nonemptyTail(screen).suffix(8)
         guard !tail.contains(where: { $0.contains("```") }),
@@ -42,12 +56,13 @@ enum GroupMemberInterrupt {
         let leader: UUID
         let member: UUID
         let conversation: UUID
+        var action: Action? // Older receipts were all response interrupts.
         var sent = false
 
         func reply(repeated: Bool) -> JSONObject {
             ["requestID": request.uuidString, "groupID": group.uuidString, "memberID": member.uuidString,
              "targetConversationID": conversation.uuidString.lowercased(), "alreadyRequested": repeated,
-             "escapeSent": sent, "stage": sent ? "interruptRequested" : "unconfirmed"]
+             "escapeSent": sent, "stage": sent ? (action == .dismissStatus ? "statusCloseRequested" : "interruptRequested") : "unconfirmed"]
         }
     }
 }
@@ -74,6 +89,7 @@ extension ApprovalEngine {
             throw RemoteHTTPError(400, "그룹 ID와 중단할 구성원 ID를 지정해주세요.")
         }
         let expected = try GroupWaitRequest.uuid(object, "expectedConversationID")
+        let action: GroupMemberInterrupt.Action = try GroupWaitRequest.flag(object, "dismissStatusOnly") ? .dismissStatus : .interrupt
         let request = try GroupWaitRequest.uuid(object, "requestID") ?? UUID()
         let (group, leader, member, live) = try await groupLeaderEvidence(object, groupID: groupID, memberID: memberID, workerControl: true)
         guard group.canDirect(leader.id, worker: memberID) else {
@@ -86,10 +102,17 @@ extension ApprovalEngine {
         func previous() throws -> JSONObject? {
             guard let receipt = try memberInterrupts().first(where: { $0.request == request }) else { return nil }
             guard receipt.group == groupID, receipt.member == memberID, receipt.leader == leader.id,
-                  receipt.conversation == thread else { throw RemoteHTTPError(409, "다른 대화에서 사용한 중단 요청 ID입니다.") }
+                      receipt.conversation == thread, (receipt.action ?? .interrupt) == action else {
+                    throw RemoteHTTPError(409, "다른 대화 또는 동작에서 사용한 요청 ID입니다.")
+                }
             return receipt.reply(repeated: true)
         }
         if let reply = try previous() { return reply }
+        if action == .dismissStatus {
+            guard session.agent == .codex, session.terminal == .terminal, screenAdapters[.terminal]?.backgroundStatusInput != nil else {
+                throw RemoteHTTPError(409, "Terminal의 원래 Codex 탭에서만 Session status를 닫을 수 있습니다.")
+            }
+        }
         guard groupWorkerActions.insert(id).inserted else { throw RemoteHTTPError(409, "구성원의 기존 요청이 진행 중입니다.") }
         defer { groupWorkerActions.remove(id) }
 
@@ -126,18 +149,20 @@ extension ApprovalEngine {
         }
         let frame = try await remoteTerminal(sessionID: id, realtime: true, textOnly: true, requireFresh: true)
         guard frame.inputReason == nil, frame.outputReason == nil, frame.question == nil,
-              GroupMemberInterrupt.ready(frame.screen, agent: session.agent), !(await userInputHasPriority(id, backgroundOnly: true)) else {
+              action.accepts(frame.screen, agent: session.agent, conversation: thread), !(await userInputHasPriority(id, backgroundOnly: true)) else {
+            if action == .dismissStatus { throw RemoteHTTPError(409, "대상 대화의 Session status를 확인하지 못해 Esc를 보내지 않았습니다.") }
             throw RemoteHTTPError(409, "실행 중인 응답과 빈 입력창, Esc 중단 안내를 함께 확인할 수 없어 중단하지 않았습니다.")
         }
         try validate()
         if let reply = try previous() { return reply }
         var input: JSONObject = ["sessionID": id, "revision": frame.revision, "kind": "escape"]
         if usesOrcaSnapshot(session), let stream = frame.streamID { input["relay"] = true; input["streamID"] = stream }
-        var receipt = GroupMemberInterrupt.Receipt(request: request, group: groupID, leader: leader.id, member: memberID, conversation: thread)
+        var receipt = GroupMemberInterrupt.Receipt(request: request, group: groupID, leader: leader.id, member: memberID, conversation: thread, action: action)
         try saveMemberInterrupt(receipt)
         do {
             _ = try await remoteInput(input, automaticAuthorization: { try validate() },
-                                      authorizationSource: "그룹장 대화 중단", backgroundOnly: true, memberInterrupt: true)
+                                      authorizationSource: action == .dismissStatus ? "그룹장 상태 창 닫기" : "그룹장 대화 중단",
+                                      backgroundOnly: true, memberInterrupt: action)
         } catch {
             if (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" {
                 try saveMemberInterrupt(receipt, remove: true)

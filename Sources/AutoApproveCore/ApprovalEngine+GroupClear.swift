@@ -253,14 +253,14 @@ extension ApprovalEngine {
     }
     // Retry a busy read inside its current phase, especially between opening
     // and closing /status. Never repeat a write to recover a missing frame.
-    func groupClearFrame(_ original: AgentSession) async throws -> RemoteTerminalFrame {
+    func readGroupTerminalFrame(_ original: AgentSession) async throws -> RemoteTerminalFrame {
         var retry = 0
         while true {
             try Task.checkCancellation()
             guard !remoteInputStopped, !snapshot.paused, let current = sessions[original.id],
                   current.pid == original.pid, current.started == original.started, current.tty == original.tty,
                   current.terminal == original.terminal, current.cwd == original.cwd, current.agent == original.agent,
-                  current.phase != .ended else { throw AppError.message("초기화 중 원래 터미널의 연결이나 입력 상태가 바뀌었습니다.") }
+                  current.phase != .ended else { throw AppError.message("원래 터미널의 연결이나 입력 상태가 바뀌었습니다.") }
             do {
                 return try await remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
             } catch {
@@ -297,7 +297,7 @@ extension ApprovalEngine {
                 guard !(await userInputHasPriority(current.id,backgroundOnly:true)), !snapshot.paused, !automaticInputBusy(current.id),
                       sessions[current.id]?.pendingInTerminal == false, sessions[current.id]?.phase != .approval,
                       !sendingMessages.contains(current.id), !groupStatusQueries.contains(current.id) else { return nil }
-                let frame = try await groupClearFrame(current)
+                let frame = try await readGroupTerminalFrame(current)
                 if current.agent == .codex, CodexStatusIdentity.modalPage(frame.screen) != nil {
                     throw AppError.message("원래 Terminal 탭에 상태 창이 열려 있습니다. 상태 창을 닫고 초기화 결과를 확인해주세요.")
                 }

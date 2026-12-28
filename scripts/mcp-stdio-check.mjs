@@ -61,7 +61,8 @@ try {
     assert.deepEqual(values[2].result.tools.map(tool => tool.name), expectedTools);
     const {inputSchema,annotations} = values[2].result.tools.find(tool => tool.name === 'interrupt_group_member');
     assert.deepEqual(inputSchema.required, ['groupID','memberID']);
-    assert.deepEqual(Object.keys(inputSchema.properties).sort(), ['conversationID','expectedConversationID','groupID','memberID','requestID']);
+    assert.deepEqual(Object.keys(inputSchema.properties).sort(), ['conversationID','dismissStatusOnly','expectedConversationID','groupID','memberID','requestID']);
+    assert.equal(inputSchema.properties.dismissStatusOnly.type, 'boolean');
     assert.equal(inputSchema.additionalProperties, false);
     assert.equal(inputSchema.properties.expectedConversationID.format, 'uuid');
     assert.equal(inputSchema.properties.requestID.format, 'uuid');

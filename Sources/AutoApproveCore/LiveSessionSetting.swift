@@ -2,7 +2,7 @@ import Foundation
 
 /// Only single-argument, built-in settings commands. In agy a second argument
 /// to /model would submit a prompt instead of changing the session model.
-package enum LiveSessionSetting: Equatable {
+package enum LiveSessionSetting: Equatable, Sendable {
     case model(String), effort(String), fast(Bool)
 
     package var command: String {
@@ -69,6 +69,41 @@ package enum LiveSessionSetting: Equatable {
         return steps
     }
 
+    func accepts(_ input: RemoteTerminalInput, screen: String) -> Bool {
+        switch input.kind {
+        case .submit: return input.text == command && ClaudeComposerReadiness.acceptsSetting(screen)
+        case .enter: return !input.isRelay && input.text.isEmpty && confirmsClaudeSwitch(screen)
+        default: return false
+        }
+    }
+
+    /// A cached conversation may prompt once after /model. Require the entire
+    /// selected confirmation, including the same model in the cost notice.
+    package func confirmsClaudeSwitch(_ screen: String) -> Bool {
+        guard case .model(let requested) = self else { return false }
+        let lines = DetectionLines(screen), suffix = lines.normalizedSuffix(48)
+        let rows = suffix.rows.map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let header = rows.lastIndex(of: "Switch model?"), header > 0,
+              !lines.hasOpenCodeFence(beforeSuffixRow: header, in: suffix),
+              let rule = rows[..<header].last(where: { !$0.isEmpty }), rule.count >= 5,
+              rule.allSatisfy({ $0 == "▔" || $0 == "─" }) else { return false }
+        let panel = rows.dropFirst(header + 1).joined().filter { !$0.isWhitespace }
+        guard let choice = rows.dropFirst(header + 1).first(where: { $0.hasPrefix("❯ 1. Yes, switch to ") }) else { return false }
+        let label = String(choice.dropFirst("❯ 1. Yes, switch to ".count))
+        guard let id = TerminalModelDisplay.claudeID(label) else { return false }
+        let alias = ["opus", "sonnet", "haiku", "fable"].contains(requested) && id.hasPrefix("claude-\(requested)-")
+        let dated = requested.hasPrefix(id + "-") && requested.dropFirst(id.count).range(of: #"^-[0-9]{8}$"#, options: .regularExpression) != nil
+        guard requested == id || alias || dated else { return false }
+        let expected = """
+        Your next response will be slower and use more tokens
+        This conversation is cached for the current model. Switching to \(label) means the full history gets re-read.
+        ❯ 1. Yes, switch to \(label)
+        2. No, go back
+        enter to confirm · esc to cancel
+        """
+        return panel == expected.filter { !$0.isWhitespace }
+    }
+
     /// A write, an echoed command and a reappearing empty composer are all
     /// insufficient. Require a new result row or a transition in the agy footer.
     package func receipt(agent: AgentKind, before: String, after: String, at date: Date) throws -> SessionGroupModelSettings? {
@@ -86,13 +121,21 @@ package enum LiveSessionSetting: Equatable {
             return false
         }
         let visible = SessionGroupModelSettings.terminalDisplay(after, agent: agent, at: date)
+        // In a live turn Claude renders a transient, unprefixed result in the
+        // status slot immediately above the composer instead of a ⎿ transcript.
+        let status: String? = {
+            guard agent == .claude, let prompt = current.lastIndex(of: "❯"), prompt >= 2,
+                  ClaudeComposerReadiness.acceptsSetting(after),
+                  current.dropFirst(prompt + 2).contains(where: { $0.contains("esc to interrupt") }) else { return nil }
+            return current[prompt - 2]
+        }()
         var value = SessionGroupModelSettings(model: nil, reasoningEffort: nil, source: "live_session_command", recordedAt: date)
         let trim = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "⎿✓✔✗●•⚡ℹ️"))
         for row in added.reversed() {
-            guard agent == .agy || row.hasPrefix("⎿") else { continue }
+            guard agent == .agy || row.hasPrefix("⎿") || row == status else { continue }
             let result = row.trimmingCharacters(in: trim).lowercased()
             if result.hasPrefix("invalid ") || result.hasPrefix("unrecognized command") || result.hasPrefix("unknown command") ||
-               result.contains("model not changed") || result.contains("couldn't switch model") ||
+               result.contains("model not changed") || result.contains("couldn't switch model") || result.hasPrefix("unable to validate model") ||
                result.contains("couldn't set effort") || result.hasPrefix("not applied:") ||
                result.hasPrefix("fast mode unavailable") || result.hasPrefix("fast mode is not available") ||
                result.hasPrefix("fast mode requires") || result.hasPrefix("fast mode has been disabled") ||

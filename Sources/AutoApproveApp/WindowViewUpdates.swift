@@ -13,15 +13,18 @@ import AutoApproveCore
     private var modelRequest = UUID()
     private weak var modelEngine: ApprovalEngine?
 
-    func refreshModels(_ engine: ApprovalEngine, sessions: [SessionGroupLiveSession]? = nil) async {
+    @discardableResult
+    func refreshModels(_ engine: ApprovalEngine, sessions: [SessionGroupLiveSession]? = nil) async -> [SessionGroupLiveSession] {
         modelEngine = engine
         let request = UUID()
         modelRequest = request
         let observed: [SessionGroupLiveSession]
         do { observed = try await engine.modelDisplaySessions(sessions) }
-        catch { return }
+        catch { return [] }
         var values = await engine.displayModelSettings(observed)
-        guard !Task.isCancelled, request == modelRequest else { return }
+        // A concurrent list refresh may supersede the display update, but the
+        // settings sheet still needs the identities from its own observation.
+        guard !Task.isCancelled, request == modelRequest else { return observed }
         for session in engine.snapshot.sessions where session.phase == .ended && values[session.id] == nil {
             values[session.id] = settings[session.id]
         }
@@ -30,6 +33,7 @@ import AutoApproveCore
             modelSessions = observed
             settings = values
         }
+        return observed
     }
 
     struct PositionTarget: Hashable {
@@ -88,10 +92,6 @@ import AutoApproveCore
     func displayValue(_ id: String) -> SessionGroupModelSettings? {
         guard let screen = modelEngine?.recentScreenModel(id) else { return settings[id] }
         return settings[id]?.mergingDisplay(screen) ?? screen
-    }
-
-    func modelTarget(_ id: String) -> SessionGroupLiveSession? {
-        modelSessions.first { $0.id == id }
     }
 
     static func currentSetting(_ values: [String?], expectedCount: Int) -> String? {

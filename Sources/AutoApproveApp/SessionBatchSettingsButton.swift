@@ -174,7 +174,7 @@ struct SessionRestartModelPicker: View {
                 if !speedIDs.contains(speed) { speed = "" }
             }
             if count(.claude) + count(.agy) > 0 {
-                Text("Claude Code와 Antigravity는 대기 중인 탭에서 바로 변경합니다. 새 세션의 기본값도 바뀔 수 있습니다.")
+                Text(settingsNotice)
                     .font(.callout).foregroundStyle(.secondary)
             }
             if loading || applying {
@@ -202,14 +202,14 @@ struct SessionRestartModelPicker: View {
             }
         }.padding(20).frame(width: 480, height: min(660, 350 + CGFloat([AgentKind.codex, .claude, .agy].filter { count($0) > 0 }.count) * 115)).interactiveDismissDisabled(applying)
         .task {
-            if count(.claude) + count(.agy) > 0 { await modelUpdates.refreshModels(engine) }
+            let observed = count(.claude) + count(.agy) > 0 ? await modelUpdates.refreshModels(engine) : []
             for session in sessions {
                 guard !Task.isCancelled else { return }
                 guard session.phase != .ended, session.agent != .shell else {
                     errors[session.id] = "실행 설정을 변경할 수 없는 세션입니다."; continue
                 }
                 guard session.agent == .codex else {
-                    targets[session.id] = modelUpdates.modelTarget(session.id)
+                    targets[session.id] = observed.first { $0.id == session.id }
                     continue
                 }
                 do { options[session.id] = try await engine.codexModelOptions(session.id) }
@@ -217,6 +217,13 @@ struct SessionRestartModelPicker: View {
             }
             loading = false
         }
+    }
+    private var settingsNotice: String {
+        let timing: String
+        if count(.claude) == 0 { timing = "Antigravity는 대기 중인 탭에서 바로 변경합니다." }
+        else if count(.agy) == 0 { timing = "Claude Code는 입력창이 비어 있으면 응답 중에도 변경할 수 있습니다." }
+        else { timing = "Claude Code는 입력창이 비었을 때, Antigravity는 대기 중에 변경합니다." }
+        return timing + " 새 세션의 기본값도 바뀔 수 있습니다."
     }
     @ViewBuilder private func speedControl(_ agent: AgentKind) -> some View {
         switch agent {

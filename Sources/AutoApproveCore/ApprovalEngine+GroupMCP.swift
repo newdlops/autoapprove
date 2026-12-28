@@ -202,7 +202,7 @@ extension ApprovalEngine {
         refreshSessionGroupBadges()
     }
 
-    @discardableResult public func refreshSessionGroupMemberID(groupID: UUID, memberID: UUID, expectedGroup: SessionGroup? = nil, expectedMember: SessionGroupMember? = nil, selectedReplacement: String? = nil, expectedConversationID: String? = nil, expectedRuntimeID: String? = nil, remainingLeaderOnly: Bool = false, requireIdleIdentityProbe: Bool = false) async throws -> SessionGroupIdentityRefresh {
+    @discardableResult public func refreshSessionGroupMemberID(groupID: UUID, memberID: UUID, expectedGroup: SessionGroup? = nil, expectedMember: SessionGroupMember? = nil, selectedReplacement: String? = nil, expectedConversationID: String? = nil, expectedRuntimeID: String? = nil, remainingLeaderOnly: Bool = false, requireIdleIdentityProbe: Bool = false, allowStatusCommand: Bool = true) async throws -> SessionGroupIdentityRefresh {
         let store = SessionGroupStore(directory: paths.directory), saved = try store.load()
         if let expectedGroup, saved.first(where: { $0.id == groupID })?.sameMembership(as: expectedGroup) != true {
             throw RemoteHTTPError(409, "그룹 구성이 바뀌어 갱신하지 않았습니다. get_session_groups로 다시 확인해주세요.")
@@ -272,6 +272,9 @@ extension ApprovalEngine {
             verifiedInTab = true
         } else {
             if original.agent == .agy { throw AppError.message("agy에서 대화를 시작하거나 재개한 뒤 ID를 다시 갱신해주세요.") }
+            guard !isCodex || allowStatusCommand else {
+                throw AppError.message("원래 탭의 대화 ID가 확인되면 자동으로 다시 시도합니다.")
+            }
             if !isCodex && (original.phase != .idle || original.pendingInTerminal || automaticInputBusy(runtime) || userInputHasPriority(runtime)) {
                 throw AppError.message("원래 터미널이 대기 중일 때 갱신할 수 있습니다. 작업·질문·승인 상태를 확인해주세요.")
             }
@@ -435,9 +438,12 @@ extension ApprovalEngine {
                 throw RemoteHTTPError(409, "수신 탭이 다른 작업이나 입력을 기다리고 있어 세션 ID 조회를 보류했습니다.", diagnostics: ["delivery": "not_started"])
             }
         }
-        let backgroundModal = forGroupClear && backgroundOnly && original.agent == .codex && original.terminal == .terminal &&
+        // The selected tab can change while Codex renders. Use the original
+        // tab for navigation even if the query started in the selected tab.
+        let exactTab = original.agent == .codex && original.terminal == .terminal &&
             screenAdapters[.terminal]?.backgroundStatusInput != nil
-        let before = backgroundModal ? try await groupClearFrame(original) :
+        let backgroundModal = backgroundOnly && exactTab
+        let before = backgroundModal ? try await readGroupTerminalFrame(original) :
             try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
         try checkIdle(before)
         if original.agent == .codex {
@@ -451,11 +457,12 @@ extension ApprovalEngine {
                 }
                 return id.uuidString.lowercased()
             }
-            if backgroundModal {
+            if exactTab {
                 guard before.streamID != nil, remoteStreams[runtime]?.identity != nil else {
                     throw AppError.message("상태 조회 전 원래 Terminal 탭의 입력 연결을 확인하지 못했습니다.")
                 }
-            } else if original.terminal == .terminal, screenAdapters[.terminal]?.canNavigateStatusModal != nil,
+            }
+            if !backgroundModal, original.terminal == .terminal, screenAdapters[.terminal]?.canNavigateStatusModal != nil,
                !(await canNavigateCodexStatus(original)) {
                 throw AppError.message("이 Terminal 탭에서는 상태 창을 닫을 수 없습니다. 해당 탭의 Session status → Session을 표시한 뒤 갱신해주세요.")
             }
@@ -510,8 +517,8 @@ extension ApprovalEngine {
             guard let current = self.sessions[runtime] else { throw RemoteHTTPError(409, "원래 터미널 연결이 바뀌었습니다.") }
             if backgroundModal {
                 guard frame.streamID == before.streamID, CodexStatusIdentity.modalPage(frame.screen) == nil,
-                      ActivityDetector.detect(frame.screen, agent: .codex).phase != .working else {
-                    throw RemoteHTTPError(409, "초기화 상태 조회 전에 원래 탭의 입력 상태가 바뀌었습니다.")
+                      !forGroupClear || ActivityDetector.detect(frame.screen, agent: .codex).phase != .working else {
+                    throw RemoteHTTPError(409, "상태 조회 전에 원래 탭의 입력 상태가 바뀌었습니다.")
                 }
             } else if original.terminal == .terminal, self.screenAdapters[.terminal]?.canNavigateStatusModal != nil,
                !(await self.canNavigateCodexStatus(original)) { throw AppError.message("상태 창을 닫을 수 있는 원래 Terminal 탭을 확인해주세요.") }
@@ -525,7 +532,7 @@ extension ApprovalEngine {
         if original.agent == .codex {
             let result = try await Task { @MainActor in
                 try await collectStatusConversation(original, stream: before.streamID, baseline: baseline, visibleBefore: visibleBefore,
-                                                    historyBefore: historyBefore, hasDirectoryBoundary: hasDirectoryBoundary, backgroundModal: backgroundModal)
+                                                    historyBefore: historyBefore, hasDirectoryBoundary: hasDirectoryBoundary, backgroundModal: exactTab)
             }.value
             try Task.checkCancellation()
             return result
@@ -543,7 +550,7 @@ extension ApprovalEngine {
                   current.cwd == original.cwd, current.tty == original.tty, current.phase != .ended else {
                 throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다. 저장하지 않았습니다.")
             }
-            let frame = backgroundModal ? try await groupClearFrame(original) :
+            let frame = original.agent == .codex ? try await readGroupTerminalFrame(original) :
                 try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
             if let visibleBefore {
                 guard frame.streamID == stream else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
@@ -575,23 +582,43 @@ extension ApprovalEngine {
                                         page: CodexStatusIdentity.ModalPage, restoreOverview: Bool = false, backgroundModal: Bool = false) async throws -> String {
         var current = frame
         func read() async throws -> RemoteTerminalFrame {
-            if backgroundModal { return try await groupClearFrame(original) }
-            return try await remoteTerminal(sessionID: original.id, realtime: true, textOnly: true, requireFresh: true)
+            try await readGroupTerminalFrame(original)
         }
         func key(_ kind: RemoteTerminalInput.Kind) async throws {
-            try await waitForGroupStatusInput(original, backgroundOnly: true)
-            let latest = try await read()
-            guard ScreenTextEquality.identical(latest.screen, current.screen), latest.streamID == frame.streamID,
-                  CodexStatusIdentity.modalPage(latest.screen) != nil else { throw AppError.message("조회 중 상태 화면이 바뀌었습니다.") }
-            _ = try await remoteInput(["sessionID": original.id, "revision": latest.revision, "kind": kind.rawValue],
-                                      automaticAuthorization: {
-                guard !self.remoteInputStopped, !self.snapshot.paused, self.groupStatusQueries.contains(original.id),
-                      let live = self.sessions[original.id], live.pid == original.pid, live.started == original.started,
-                      live.tty == original.tty, live.cwd == original.cwd, live.terminal == original.terminal,
-                      backgroundModal || !self.nativeUserInputHasPriority(original.id) else {
-                    throw AppError.message("조회 중 원래 탭이나 입력 상태가 바뀌었습니다.")
+            let changed = AppError.message("조회 중 상태 화면이 바뀌었습니다.")
+            guard let expected = CodexStatusIdentity.modalPage(current.screen) else { throw changed }
+            // A repaint (e.g. limits arriving) can race the adapter's final
+            // comparison. Reacquire a stable frame only within our own query.
+            // Never repeat a sent or uncertain Escape on the underlying turn.
+            let retries = restoreOverview || frame.streamID == nil ? 0 : 3
+            for attempt in 0...retries {
+                if attempt > 0 { try await Task.sleep(for: .milliseconds(120)) }
+                try await waitForGroupStatusInput(original, backgroundOnly: true)
+                let latest = try await read()
+                guard latest.streamID == frame.streamID, latest.question == nil,
+                      CodexStatusIdentity.modalPage(latest.screen) == expected else { throw changed }
+                guard ScreenTextEquality.identical(latest.screen, current.screen) else {
+                    guard attempt < retries else { throw changed }
+                    current = latest
+                    continue
                 }
-            }, authorizationSource: "Codex 세션 ID 조회", codexStatusQuery: backgroundModal, backgroundOnly: backgroundModal)
+                do {
+                    _ = try await remoteInput(["sessionID": original.id, "revision": latest.revision, "kind": kind.rawValue],
+                                              automaticAuthorization: {
+                        guard !self.remoteInputStopped, !self.snapshot.paused, self.groupStatusQueries.contains(original.id),
+                              let live = self.sessions[original.id], live.pid == original.pid, live.started == original.started,
+                              live.tty == original.tty, live.cwd == original.cwd, live.terminal == original.terminal,
+                              backgroundModal || !self.nativeUserInputHasPriority(original.id) else {
+                            throw AppError.message("조회 중 원래 탭이나 입력 상태가 바뀌었습니다.")
+                        }
+                    }, authorizationSource: "Codex 세션 ID 조회", codexStatusQuery: backgroundModal, backgroundOnly: backgroundModal)
+                    return
+                } catch let error as RemoteHTTPError where attempt < retries &&
+                            error.diagnostics?["delivery"] == "not_started" && error.diagnostics?["reason"] == "screen_changed" {
+                    continue
+                }
+            }
+            throw changed
         }
         func nextFrame() async throws -> RemoteTerminalFrame {
             try await Task.sleep(for: .milliseconds(100))
@@ -2084,7 +2111,9 @@ extension ApprovalEngine {
     }
 
     static func groupComposerIdle(_ frame: RemoteTerminalFrame, agent: AgentKind, forSettings: Bool = false) -> Bool {
-        frame.inputReason == nil && frame.outputReason == nil && !RemoteMessageReadiness.hasMenu(frame.screen, agent: agent)
+        guard frame.inputReason == nil, frame.outputReason == nil else { return false }
+        if forSettings, agent == .claude { return ClaudeComposerReadiness.acceptsSetting(frame.screen) }
+        return !RemoteMessageReadiness.hasMenu(frame.screen, agent: agent)
             && !(agent == .agy && ActivityDetector.nonemptyTail(frame.screen).suffix(6).joined(separator:" ").range(of:#"(?i)esc(?:ape)? to (?:cancel|interrupt|stop)"#,options:.regularExpression) != nil)
             && ActivityDetector.detect(frame.screen, agent: agent).phase != .working
             && (forSettings && agent == .agy ? LiveSessionSetting.emptyAgyComposer(frame.screen) : emptyGroupComposer(frame.screen, agent: agent))
@@ -2442,7 +2471,10 @@ extension ApprovalEngine {
                   (try? groupOrchestration().queue?.contains { $0.assignment.id == task.id && $0.waitingForClear == jobID }) == true
             else { continue }
             nextQueuedClearProbe[runtime] = Date().addingTimeInterval(60)
-            do { _ = try await refreshSessionGroupMemberID(groupID: owner.groupID, memberID: binding.memberID, expectedRuntimeID: runtime) }
+            // Finish the original explicit clear's delayed identity check.
+            // Never query a busy composer or reissue the clear itself.
+            do { _ = try await refreshSessionGroupMemberID(groupID: owner.groupID, memberID: binding.memberID,
+                                                           expectedRuntimeID: runtime, requireIdleIdentityProbe: true) }
             catch { /* Keep the reservation until this same terminal confirms its new conversation. */ }
             break
         }

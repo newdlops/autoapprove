@@ -78,6 +78,23 @@ public enum ClaudeComposerReadiness {
         return border(rows[index - 1]) && border(rows[index + 1])
     }
 
+    /// Claude handles local settings while streaming. A busy indicator is not
+    /// a draft, but the composer must still be the last intact input box.
+    static func acceptsSetting(_ screen: String) -> Bool {
+        let rows = ActivityDetector.nonemptyTail(screen)
+        guard let prompt = rows.lastIndex(where: { $0.hasPrefix("❯") }), prompt > 0,
+              prompt + 1 < rows.count, border(rows[prompt - 1]), border(rows[prompt + 1]),
+              !RemoteMessageReadiness.hasMenu(screen, agent: .claude) else { return false }
+        let footer = rows.dropFirst(prompt + 2)
+        guard footer.count <= 8, !footer.contains(where: { border($0) || $0.contains("```") }),
+              !footer.joined(separator: " ").lowercased().contains("esc to cancel") else { return false }
+        let prepared = DetectionLines(screen), suffix = prepared.normalizedSuffix(64)
+        guard let index = suffix.rows.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("❯") }),
+              !prepared.hasOpenCodeFence(beforeSuffixRow: index, in: suffix) else { return false }
+        let text = rows[prompt].dropFirst().trimmingCharacters(in: .whitespaces)
+        return text.isEmpty || text.range(of: #"^Try ["“].+["”]$"#, options: .regularExpression) != nil
+    }
+
     static func feedbackToDismiss(_ screen: String, tail: [String]? = nil) -> String? {
         let rows = tail ?? ActivityDetector.nonemptyTail(screen)
         guard let feedback = feedbackShortcut(rows) else { return nil }

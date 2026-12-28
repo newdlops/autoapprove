@@ -298,6 +298,10 @@ public struct RemoteTerminalInput: Codable, Equatable, Sendable {
     public var kind: Kind
     public var text: String
     public var relay: Bool? = nil
+    // Only the local settings transaction can attach this capability. Never
+    // accept or forward it through remote control or a terminal bridge.
+    enum CodingKeys: CodingKey { case kind, text, relay }
+    var claudeSetting: LiveSessionSetting?
     public init(kind: Kind, text: String = "", relay: Bool = false) { self.kind = kind; self.text = text; self.relay = relay ? true : nil }
     public var isRelay: Bool { relay == true && ![.text, .submit].contains(kind) }
     static func bracketedPaste(_ text: String) -> String { "\u{1b}[200~" + text + "\u{1b}[201~" }

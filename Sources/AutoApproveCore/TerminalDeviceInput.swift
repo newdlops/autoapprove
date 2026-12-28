@@ -7,6 +7,14 @@ public enum TerminalDeviceInput {
         captureIdentity: @escaping @Sendable (Int32) throws -> TTYInputIdentity = { try TTYInputIdentity.capture(pid: $0) },
         run: (@Sendable (String) throws -> String)? = nil) throws -> TerminalDelivery {
         try input.validate()
+        if let step = input.claudeSetting {
+            guard agent == .claude, step.accepts(input, screen: screen) else { return .screenChanged }
+            // doScript adds one Return. An empty payload confirms only this
+            // transaction's selected model in the original tab.
+            let text = input.kind == .enter ? "" : RemoteTerminalInput.bracketedPaste(input.text)
+            return try writeToTab(target: target, screen: screen, agent: agent, text: text, uniqueTab: true,
+                                  claudeSetting: true, captureIdentity: captureIdentity, run: run)
+        }
         if input.kind == .choice {
             guard agent == .codex, let question = TerminalChoiceQuestion.detect(screen, agent: agent),
                   let movement = question.backgroundSelection(for: input.text) else { return .screenChanged }
@@ -89,7 +97,7 @@ public enum TerminalDeviceInput {
     }
 
     private static func writeToTab(target: ScreenTarget, screen: String, agent: AgentKind, text: String, uniqueTab: Bool = false, checkTargetTyping: Bool = false,
-                                   codexInterrupt: Bool = false,
+                                   codexInterrupt: Bool = false, claudeSetting: Bool = false,
                                    captureIdentity: @Sendable (Int32) throws -> TTYInputIdentity,
                                    run: (@Sendable (String) throws -> String)?) throws -> TerminalDelivery {
         guard let pid = target.sourcePID, target.jobPIDs.contains(pid), let original = target.sourceIdentity,
@@ -112,6 +120,10 @@ public enum TerminalDeviceInput {
           /\([^()]*\besc to interrupt\b[^()]*\)\s*$/i.test(line)
             ? line.replace(/^(\s*)[•◦\u2800-\u28ff](?=\s)/u,'$1•').replace(/\(\d+(?:\.\d+)?s (?=• esc to interrupt\)\s*$)/i,'(time ')
             : line).join('\n');
+        """# : claudeSetting ? #"""
+        const compare = value => normalize(value).split('\n').map(line =>
+          line.replace(/^(\s*)[·✢✳✶✻✽✼](\s+[^()]+…) \(\d+(?:m \d+)?s(?: · [↑↓↕] [\d.,k]+ tokens?)?\)(\s*)$/u, '$1·$2$3')
+        ).join('\n');
         """# : "const compare = normalize;"
         let script = """
         (() => {

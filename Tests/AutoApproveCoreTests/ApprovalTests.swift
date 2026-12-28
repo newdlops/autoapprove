@@ -620,6 +620,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: clipped and repeated Codex status requires fresh history",tests.testCodexGroupStatusUsesFreshHistoryWhenFrameClips),
             ("Terminal commands: slash execution requires a CLI receipt",tests.testSlashCommandExecutionReceipt),
             ("Live session settings: validated model variants and commands", tests.testLiveSettingsPlan),
+            ("Live session settings: Claude streaming results and exact switch confirmation", tests.testClaudeSettingConfirmation),
             ("Live session settings: only fresh matching results confirm a command", tests.testLiveSettingsReceipts),
             ("Live session settings: original tab, partial results and draft protection", tests.testLiveSettingsInOriginalTab),
             ("Session groups: Codex status used by clear honors input priority",tests.testCodexGroupStatusWaitsForInputCooldownWithoutBypass),
@@ -1113,6 +1114,9 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Session groups: status recovery mailbox identity never opens a modal", tests.testMailboxDoesNotOpenStatus),
+            ("Session groups: status recovery rechecks repaint, process and delivery", tests.testStatusRepaintDuringDismissal),
+            ("Session groups: status recovery leader dismisses only visible Codex status", tests.testLeaderDismissesOnlyVisibleStatus),
             ("Session groups: member interrupt protects Codex and Antigravity composers and targets one tab", tests.testGroupInterruptInput),
             ("Session groups: background member clear verifies both Codex status modals without focus", tests.testMCPMemberClearBackgroundStatusModal),
             ("Session groups: background member clear keys require an exact modal and original tab", tests.testBackgroundStatusKeysRequireOriginalModal),

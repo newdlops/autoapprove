@@ -544,7 +544,9 @@ extension ApprovalEngine {
                 mailboxIdentityRetryAfter = mailboxIdentityRetryAfter.filter { $0.value > Date() }
                 mailboxIdentityRetryAfter[original.id] = Date().addingTimeInterval(120)
                 do {
-                    _ = try await refreshSessionGroupMemberID(groupID: group.id, memberID: recipient.id, expectedGroup: group, expectedRuntimeID: original.id, requireIdleIdentityProbe: true)
+                    // A mailbox retry must never put a modal in front of the message it is delivering.
+                    _ = try await refreshSessionGroupMemberID(groupID: group.id, memberID: recipient.id, expectedGroup: group,
+                        expectedRuntimeID: original.id, allowStatusCommand: false)
                 } catch {
                     throw RemoteHTTPError(409, "수신 탭의 세션 ID 갱신을 보류했습니다. " + error.localizedDescription, diagnostics: ["delivery": "not_started"])
                 }
