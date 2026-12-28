@@ -62,7 +62,8 @@ extension ApprovalEngine {
 
     public func restoreTerminalProfileGroups(_ profile:TerminalSessionProfile,results:[TerminalProfileRestoreResult],
                                             previous:[TerminalProfileCandidate]) async throws {
-        let profile=try profile.validated(),store=SessionGroupStore(directory:paths.directory),saved=try store.load()
+        let profile = try profile.validated().applyingRestoredDirectories(results)
+        let store = SessionGroupStore(directory:paths.directory), saved = try store.load()
         let savedSnapshots=profile.groups ?? TerminalProfileGroup.capture(saved,candidates:profile.entries.map {.init(id:$0.id.uuidString,entry:$0)})
         let snapshots = try TerminalProfileGroupRestore.resolveMemberIDs(savedSnapshots, in: saved)
         let successful=results.filter {$0.phase == .opened || $0.phase == .alreadyOpen}

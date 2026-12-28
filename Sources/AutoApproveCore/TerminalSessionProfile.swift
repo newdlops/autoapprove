@@ -374,6 +374,7 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
     public var detail: String
     public var tty: String?
     public var missingConversationID: String?
+    var restoredDirectory: String?
     public init(id:UUID,phase:Phase,detail:String,tty:String?=nil,missingConversationID:String?=nil) {
         self.id=id;self.phase=phase;self.detail=detail;self.tty=tty;self.missingConversationID=missingConversationID
     }
@@ -401,7 +402,7 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
 
     public func restore(_ profile: TerminalSessionProfile,selected: Set<UUID>,active: [TerminalProfileEntry],
                         activeTerminalTTYs:[String:String]=[:],
-                        directoryExists: @Sendable (String)->Bool = {var directory:ObjCBool=false;return FileManager.default.fileExists(atPath:$0,isDirectory:&directory)&&directory.boolValue},
+                        directoryExists: (@Sendable (String)->Bool)? = nil,
                         terminalIsOpen: (@Sendable (String) async throws -> Bool)? = nil,
                         openTerminalTTYs: @Sendable () async throws -> Set<String> = {
                             try await Task.detached(priority:.userInitiated) { Set(try ProcessDiscovery.read().map { "/dev/" + $0.tty }) }.value
@@ -480,10 +481,26 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                 }
             }
         }
-        let selectedEntries=entries.filter {selected.contains($0.id)}
-        let batch = CodexProfileLaunchBatch(entries: entries, pendingEntries: selectedEntries.filter {
-            !activeKeys.contains($0.key) && dispatched[$0.key] == nil
-        })
+        let check: TerminalProfileDirectories.Check = directoryExists ?? { TerminalProfileDirectories.accessible($0) }
+        let pending = entries.filter { selected.contains($0.id) && !activeKeys.contains($0.key) && dispatched[$0.key] == nil }
+        let directories = await TerminalProfileDirectories.resolve(pending, check: check)
+        let pendingIDs = Set(pending.map(\.id))
+        let unavailable = pendingIDs.subtracting(directories.keys)
+        let planned = entries.map { entry in
+            var copy = entry
+            if let path = directories[entry.id] { copy.cwd = path }
+            return copy
+        }
+        func conflicts(_ entry: TerminalProfileEntry) -> Bool {
+            entry.resumesConversation && active.contains {
+                $0.agent == entry.agent && $0.cwd == entry.cwd && $0.providerHome == entry.providerHome && UUID(uuidString:$0.conversationID) == nil
+            }
+        }
+        let selectedEntries = planned.filter { selected.contains($0.id) }
+        // Omitted entries must not require a tab bar, anchor a window or take
+        // a slot from a healthy sibling. Keep the original tab ordinals.
+        let batch = CodexProfileLaunchBatch(entries: planned.filter { !unavailable.contains($0.id) },
+                                           pendingEntries: selectedEntries.filter { directories[$0.id] != nil && !conflicts($0) })
         struct Job {
             let entry: TerminalProfileEntry
             let anchor: String?
@@ -515,11 +532,14 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                 if prepareTerminal == nil { anchors[key] = tty }
                 openedGroups.insert(key)
             }
-            let detail = "원래 탭에서 \(entry.agent) 실행을 확인했습니다."
+            let moved = entries.first { $0.id == entry.id }?.cwd != entry.cwd
+            let detail = moved ? "같은 대화 ID로 확인한 폴더에서 \(entry.agent)를 실행했습니다. \(entry.cwd)" : "원래 탭에서 \(entry.agent) 실행을 확인했습니다."
             let placementDetail: String
             if let staged = placementNotes[entry.id] { placementDetail = staged }
             else { placementDetail = await place(entry, tty: tty, anchor: anchor, locations: locations) }
-            return .init(id:entry.id,phase:.opened,detail:detail+placementDetail,tty:tty)
+            var result = TerminalProfileRestoreResult(id:entry.id,phase:.opened,detail:detail+placementDetail,tty:tty)
+            if moved { result.restoredDirectory = entry.cwd }
+            return result
         }
         func failed(_ entry: TerminalProfileEntry, error: Error, afterPreparation: Bool = false) async -> TerminalProfileRestoreResult {
             let key = group(entry)
@@ -560,12 +580,15 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                 result = .init(id:entry.id,phase:.needsReview,detail:"이전 복원 결과를 확인하지 못했습니다. 같은 항목을 다시 열기 전에 터미널을 확인해주세요."+(receipt.failure.map {" 원인: "+$0.message} ?? ""))
             } else if activeKeys.contains(entry.key) || dispatched[entry.key] != nil {
                 result = .init(id:entry.id,phase:.alreadyOpen,detail:"이미 실행 중인 세션입니다.",tty:knownTTYs[entry.key])
-            } else if entry.resumesConversation && active.contains(where:{$0.agent == entry.agent && $0.cwd == entry.cwd && $0.providerHome == entry.providerHome && UUID(uuidString:$0.conversationID)==nil}) {
+            } else if conflicts(entry) {
                 result = .init(id:entry.id,phase:.needsReview,detail:"같은 폴더의 CLI가 실행 중입니다. 원래 대화를 확인한 뒤 복원해주세요.")
-            } else if !directoryExists(entry.cwd) {
-                result = .init(id:entry.id,phase:.failed,detail:"작업 폴더가 없습니다. 프로필의 폴더 경로를 확인해주세요.")
             } else if Task.isCancelled {
                 result = .init(id:entry.id,phase:.needsReview,detail:"복원이 중단되었습니다. 이 항목은 실행하지 않았습니다.")
+            } else if unavailable.contains(entry.id) {
+                let external = entry.cwd.hasPrefix("/Volumes/")
+                result = .init(id:entry.id,phase:external ? .needsReview : .failed,
+                               detail:external ? "외장 볼륨의 작업 폴더를 열 수 없습니다. 드라이브를 연결한 뒤 이 항목을 다시 복원해주세요." :
+                                "작업 폴더를 열 수 없습니다. 프로필에서 폴더 경로를 확인한 뒤 이 항목을 다시 복원해주세요.")
             } else if let key,unconfirmedTabs.contains(key) || (anchors[key]==nil && unresolvedGroups.contains(key)) {
                 result = .init(id:entry.id,phase:.needsReview,detail:"같은 창의 이전 복원 위치를 확인하지 못해 이 탭은 열지 않았습니다. 원래 Terminal 창을 확인해주세요.")
             } else {
@@ -610,6 +633,9 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
             }
         }
         if prepareTerminal != nil {
+            // Volumes can disappear while other windows are being prepared.
+            // Recheck the exact planned path before any CLI or recovery command.
+            let reachable = await TerminalProfileDirectories.resolve(jobs.map(\.entry), check: check, allowMoved: false)
             var next = jobs.makeIterator()
             await withTaskGroup(of: (Job, Result<String, Error>).self) { tasks in
                 func submit(_ job: Job) {
@@ -617,6 +643,10 @@ public struct TerminalProfileRestoreResult: Identifiable, Sendable {
                         do {
                             guard !Task.isCancelled else {
                                 throw TerminalProfileLaunchFailure(.notSent, job.tty.map(TerminalProfileLaunchFailure.Tab.located) ?? .unchanged, "복원이 중단되었습니다.")
+                            }
+                            guard reachable[job.entry.id] == job.entry.cwd else {
+                                throw TerminalProfileLaunchFailure(.notSent, job.tty.map(TerminalProfileLaunchFailure.Tab.located) ?? .unchanged,
+                                                                   "복원 중에 작업 폴더 연결이 끊겼습니다. 폴더를 확인하고 이 항목을 다시 복원해주세요.")
                             }
                             let tty = try await CodexProfileLaunchBatch.$current.withValue(job.locations) { try await launch(job.entry, job.anchor) }
                             return (job, .success(tty))

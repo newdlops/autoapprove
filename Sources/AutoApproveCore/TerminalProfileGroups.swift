@@ -1,5 +1,20 @@
 import Foundation
 
+extension TerminalSessionProfile {
+    /// Apply a verified move only to this launch's group attachment snapshot.
+    /// The saved profile still points at the user's original directory.
+    func applyingRestoredDirectories(_ results: [TerminalProfileRestoreResult]) -> Self {
+        var copy = self
+        for result in results where result.phase == .opened {
+            guard let directory = result.restoredDirectory, TerminalProfileEntry.path(directory),
+                  let index = entries.firstIndex(where: { $0.id == result.id && $0.agent == "codex" && $0.resumesConversation }) else { continue }
+            copy.entries[index].cwd = directory
+        }
+        if let groups, copy.entries != entries { copy.groups = TerminalProfileGroup.selecting(groups, entries: copy.entries) }
+        return copy
+    }
+}
+
 /// Portable group definitions link to profile entries, never saved PIDs or TTYs.
 public struct TerminalProfileGroup: Codable, Equatable, Sendable {
     public struct Link: Codable, Equatable, Sendable {
