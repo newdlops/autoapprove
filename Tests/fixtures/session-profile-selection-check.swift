@@ -190,6 +190,7 @@ private actor LaunchLog {
         let oldProfile=try store.save(.init(name:"Pinned",entries:[pinned]))
         var liveEntry=pinned
         liveEntry.id=UUID()
+        liveEntry.cwd=api
         liveEntry.terminalTab=nil
         var requests:[Bool]=[]
         let captures=SessionProfilesController(store:store,capture:{throw AppError.message("Unexpected restoration")},
@@ -205,6 +206,8 @@ private actor LaunchLog {
         try await captures.save(.init(id:quick.profileID,name:quick.name,entries:quick.candidates.map(\.entry)))
         let retained=try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(quick.profileID)))
         try check(retained.entries[0].terminalTab==pinned.terminalTab,"Quick save retains only a matching arrangement")
+        try check(retained.entries[0].cwd == api && retained.entries[0].conversationID == pinned.conversationID,
+                  "Quick save follows the same conversation into the current directory")
         try check(requests == [false],"Save uses the captured rows without another read")
         await captures.captureCurrent(replacing:retained)
         let changing=captures.draft!

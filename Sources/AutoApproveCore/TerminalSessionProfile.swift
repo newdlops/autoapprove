@@ -71,7 +71,7 @@ public struct TerminalProfileEntry: Codable, Equatable, Identifiable, Sendable {
         if copy.executionSettings?.isEmpty == true { copy.executionSettings = nil }
         return copy
     }
-    private static func path(_ value: String) -> Bool {
+    static func path(_ value: String) -> Bool {
         value.hasPrefix("/") && value.utf8.count <= 4096 && !value.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)
     }
     public func resumeCommand(nativeRuntimeRoot:String?=nil) throws -> String {

@@ -1776,8 +1776,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let runtime = candidate.id
         let changed = AppError.message("조회하는 동안 원래 탭이나 대화가 바뀌었습니다. 현재 세션을 다시 불러와주세요.")
         guard let original = sessions[runtime], original.agent == .codex, original.phase != .ended,
-              original.cwd == candidate.entry.cwd, original.agent.rawValue == candidate.entry.agent,
-              candidate.tty.map({ $0 == original.tty }) ?? true,
+              original.agent.rawValue == candidate.entry.agent, TerminalProfileEntry.path(original.cwd),
+              candidate.tty.map({ $0 == original.tty }) ?? (original.cwd == candidate.entry.cwd),
               (original.terminal == .iterm && candidate.entry.host == .iterm ||
                 original.terminal == .terminal && candidate.entry.host == .terminal) else { throw changed }
         guard profileConversationQueries[runtime] == nil else { throw AppError.message("이미 이 탭의 대화를 조회하고 있습니다.") }
@@ -1814,7 +1814,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 var target = try await questionTransport.queueHome(original)
                 guard first.providerHome == nil || target.home == first.providerHome else { throw changed }
                 target.threadID = visible.uuidString.lowercased()
-                if target.queueAvailable { try await codexQueue.validate(target, original.cwd) }
+                if target.queueAvailable {
+                    if let validateVisible = codexQueue.validateVisibleSession { try await validateVisible(target) }
+                    else { try await codexQueue.validate(target, original.cwd) }
+                }
                 confirmedHome = target.home
                 modalID = visible
                 id = target.threadID
@@ -1834,7 +1837,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw AppError.message("이 탭의 대화 ID를 확인하지 못했습니다. 프로필에서 이어갈 대화를 선택하거나 대화 ID를 입력해주세요.")
             }
         }
-        guard let uuid = UUID(uuidString: id) else { throw changed }
+        guard let uuid = UUID(uuidString: id), invalidatedGroupConversationIDs[runtime]?.contains(uuid) != true else { throw changed }
         var evidence = first
         evidence.providerHome = confirmedHome
         evidence.conversationID = uuid.uuidString.lowercased()
@@ -1861,6 +1864,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                                                                confirmedInStatus: modalID != nil || queriedStatus)
         }
         var result = candidate
+        if result.entry.cwd != original.cwd {
+            result.entry.cwd = original.cwd
+            result.conversations = []
+        }
         result.entry.conversationID = uuid.uuidString.lowercased()
         result.entry.providerHome = confirmedHome
         result.entry.executionSettings = settings
@@ -2032,7 +2039,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                    !identity.providerIdentityAmbiguous || proof.confirmedInStatus,
                    remoteCanRead(session) {
                     if !entry.conversationID.isEmpty, UUID(uuidString: entry.conversationID) != proof.id {
-                        let row = TerminalProfileCandidate(id: session.id, entry: entry, tty: session.terminal == .terminal ? session.tty : nil, canQueryConversation: true)
+                        let row = TerminalProfileCandidate(id: session.id, entry: entry, tty: session.tty, canQueryConversation: true)
                         result.append(try unresolved(row, "저장할 대화와 탭의 대화 이름이 다릅니다. 현재 탭의 대화 ID를 다시 확인해주세요."))
                         continue
                     }
@@ -2051,7 +2058,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if ![TerminalKind.terminal,.iterm].contains(session.terminal) {
                 detail=(detail.map {$0+" "} ?? "")+"이 세션은 새 Terminal 창에서 복원합니다."
             }
-            result.append(.init(id:session.id,entry:entry,conversations:choices,detail:detail,tty:session.terminal == .terminal ? session.tty:nil, canQueryConversation: session.agent == .codex && [.terminal,.iterm].contains(session.terminal)))
+            let supported = [.terminal,.iterm].contains(session.terminal)
+            result.append(.init(id:session.id,entry:entry,conversations:choices,detail:detail,tty:supported ? session.tty:nil, canQueryConversation: session.agent == .codex && supported))
         }
         let terminalTTYs=result.filter {$0.entry.host == .terminal}.compactMap(\.tty)
         var locatedTTYs = Set<String>()
@@ -2062,7 +2070,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         let inventoryTTYs = Array(Set(inventory.map(\.tty))).sorted()
         let needsSavedSlot = result.contains { candidate in
-            candidate.tty != nil && savedSlots.contains { $0.cwd == candidate.entry.cwd && $0.agent == candidate.entry.agent }
+            candidate.entry.host == .terminal && candidate.tty != nil && savedSlots.contains { $0.cwd == candidate.entry.cwd && $0.agent == candidate.entry.agent }
         }
         if !terminalTTYs.isEmpty && (exactLayout || needsSavedSlot) {
             let layout: [TerminalProfileTabSnapshot]
@@ -2085,7 +2093,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let found = Set(layout.map(\.tty))
                 for index in result.indices {
                     let candidate = result[index]
-                    if let tty = candidate.tty, !found.contains(tty),
+                    if candidate.entry.host == .terminal, let tty = candidate.tty, !found.contains(tty),
                        departed.contains(candidate.id) || sessions[candidate.id]?.phase == .ended || sessions[candidate.id] == nil {
                         result[index] = try unresolved(candidate, "배치를 읽는 동안 세션이 종료되었습니다.")
                         result[index].tty = nil
@@ -7404,6 +7412,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                old.pid != session.pid || old.started != session.started || old.tty != session.tty || old.cwd != session.cwd || old.agent != session.agent {
                 discardGroupMCPIdentities(for: session.id)
                 groupStatusIdentities.removeValue(forKey: session.id)
+                profileConversations.removeValue(forKey: session.id)
+                profileConversationQueries.removeValue(forKey: session.id)
                 groupConnectionObservation = nil
                 groupConversationStarts.removeValue(forKey: session.id)
                 if old.pid != session.pid || old.started != session.started {

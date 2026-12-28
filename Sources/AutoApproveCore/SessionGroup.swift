@@ -458,9 +458,22 @@ public struct SessionGroupMemberOperation: Equatable {
 }
 
 public enum SessionGroupMatching {
+    // A directory can change under a running CLI. Only the original process
+    // (PID and start time), never just a reused shell, may follow that move.
+    private static func followsDirectoryChange(_ member: SessionGroupMember, _ row: SessionGroupLiveSession) -> Bool {
+        let session = row.session
+        guard member.runtimeID == row.id, session.pid > 0, !session.started.isEmpty,
+              !row.providerIdentityAmbiguous, TerminalProfileEntry.path(session.cwd),
+              let home = row.providerHome, member.providerHome == nil || member.providerHome == home else { return false }
+        guard let saved = member.tabShell else { return true }
+        return saved.host == session.terminal && saved.tty == session.tty && saved.identifies(row.tabShell)
+    }
+
     package static func permitsIdentityRefresh(_ member: SessionGroupMember, candidate: SessionGroupLiveSession,
                                                conversation: UUID?, live: [SessionGroupLiveSession]) -> Bool {
         guard candidate.session.agent == member.agent, candidate.session.phase != .ended else { return false }
+        if member.runtimeID == candidate.id, candidate.session.cwd != member.cwd,
+           !followsDirectoryChange(member, candidate) { return false }
         if member.runtimeID == candidate.id, let savedTab = member.tabShell?.terminalSessionID,
            let currentTab = candidate.tabShell?.terminalSessionID, savedTab != currentTab { return false }
         let anchored = ownsTerminal(member, candidate)
@@ -477,7 +490,8 @@ public enum SessionGroupMatching {
 
     static func currentTerminal(_ member: SessionGroupMember, in live: [SessionGroupLiveSession]) -> SessionGroupLiveSession? {
         let matches = live.filter {
-            $0.session.phase != .ended && ownsTerminal(member, $0) && $0.session.cwd == member.cwd &&
+            $0.session.phase != .ended && ownsTerminal(member, $0) &&
+                ($0.session.cwd == member.cwd || followsDirectoryChange(member, $0)) &&
                 (member.providerHome == nil || $0.providerHome == nil || member.providerHome == $0.providerHome)
         }
         return matches.count == 1 ? matches[0] : nil
@@ -490,6 +504,7 @@ public enum SessionGroupMatching {
                   let conversation = row.conversationID.flatMap(UUID.init(uuidString:)),
                   permitsIdentityRefresh(member, candidate: row, conversation: conversation, live: live) else { continue }
             result.members[index].runtimeID = row.id
+            result.members[index].cwd = row.session.cwd
             result.members[index].conversationID = conversation.uuidString.lowercased()
             result.members[index].providerHome = home
             if row.tabShell != nil || member.runtimeID != row.id { result.members[index].tabShell = row.tabShell }
@@ -632,6 +647,7 @@ public enum SessionGroupMatching {
                               ($0.providerHome == nil || $0.providerHome == endpoint.providerHome)))
                       }) else { continue }
                 updated.members[index].conversationID = fresh.uuidString.lowercased()
+                updated.members[index].cwd = endpoint.session.cwd
                 updated.members[index].providerHome = endpoint.providerHome ?? member.providerHome
             }
             return updated
@@ -656,7 +672,7 @@ public enum SessionGroupMatching {
         if let match = match(member, in: live) { return match.providerIdentityAmbiguous ? nil : match }
         guard let saved = UUID(uuidString: member.conversationID), let tab = member.tabShell,
               let row = currentTerminal(member, in: live), row.id == member.runtimeID,
-              tab.identifies(row.tabShell), !row.providerIdentityAmbiguous, row.conversationID == nil,
+              row.session.cwd == member.cwd, tab.identifies(row.tabShell), !row.providerIdentityAmbiguous, row.conversationID == nil,
               member.providerHome == nil || member.providerHome == row.providerHome,
               permitsIdentityRefresh(member, candidate: row, conversation: saved, live: live) else { return nil }
         let otherEvidence = [row.session.codexApprovalBinding?.threadID, row.session.providerID].compactMap { $0 }

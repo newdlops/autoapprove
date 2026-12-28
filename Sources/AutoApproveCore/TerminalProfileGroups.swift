@@ -13,7 +13,7 @@ public struct TerminalProfileGroup: Codable, Equatable, Sendable {
 
     static func sameConversation(_ member:SessionGroupMember,_ entry:TerminalProfileEntry) -> Bool {
         guard let id=UUID(uuidString:member.conversationID),let other=UUID(uuidString:entry.conversationID) else{return false}
-        return member.agent.rawValue==entry.agent && member.cwd==entry.cwd && id==other &&
+        return member.agent.rawValue==entry.agent && id==other &&
             normalizedHome(member.providerHome,agent:entry.agent)==normalizedHome(entry.providerHome,agent:entry.agent)
     }
     static func normalizedHome(_ home:String?,agent:String) -> String {
@@ -42,11 +42,13 @@ public struct TerminalProfileGroup: Codable, Equatable, Sendable {
             for index in group.members.indices {
                 let member=group.members[index]
                 let terminal=candidates.filter {
-                    $0.id==member.runtimeID && $0.entry.agent==member.agent.rawValue && $0.entry.cwd==member.cwd &&
+                    $0.id==member.runtimeID && $0.entry.agent==member.agent.rawValue &&
+                    ($0.entry.cwd==member.cwd || ($0.tty != nil && (member.tabShell == nil || member.tabShell?.tty == $0.tty))) &&
                     (member.providerHome==nil || normalizedHome($0.entry.providerHome,agent:$0.entry.agent)==normalizedHome(member.providerHome,agent:$0.entry.agent))
                 }
                 let matches=terminal.isEmpty ? candidates.filter {sameConversation(member,$0.entry)} : terminal
                 if matches.count==1,let entry=matches.first?.entry {
+                    group.members[index].cwd=entry.cwd
                     group.members[index].conversationID=entry.conversationID
                     group.members[index].providerHome=entry.providerHome
                     links.append(.init(entryID:entry.id,memberID:member.id))

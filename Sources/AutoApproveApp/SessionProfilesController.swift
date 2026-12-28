@@ -230,7 +230,7 @@ struct SessionProfileEntryFilter:Equatable {
                     let entry = snapshot.candidates[index].entry
                     guard entry.host == .terminal, entry.resumesConversation, entry.terminalTab == nil else { continue }
                     snapshot.candidates[index].entry.terminalTab = previousEntries.first {
-                        $0.host == .terminal && $0.cwd == entry.cwd && $0.key == entry.key
+                        $0.host == .terminal && $0.key == entry.key
                     }?.terminalTab
                 }
             }

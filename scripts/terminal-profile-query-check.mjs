@@ -45,7 +45,12 @@ function check(scenario,{placeholder=false}={}){
     if(placeholder)ids.splice(1,0,null);
     return ids;
   });
-  list.tabs={tty:()=>request('bulkTTY',()=>windows.map(value=>value.tabs.map(value=>value.tty))),
+  list.tabs={tty:()=>request('bulkTTY',()=>{
+      const groups=windows.map(value=>value.tabs.map(value=>value.tty));
+      if(placeholder==='aligned')groups.splice(1,0,null);
+      if(placeholder==='incomplete')groups.pop();
+      return groups;
+    }),
     whose:predicate=>()=>request('exactTTY',()=>windows.map(value=>value.tabs.filter(value=>value.tty===predicate.tty).map(tab)))};
   list.byId=id=>{const raw=windows.find(value=>value.id===id);return raw?window(raw):{exists:()=>request('exists',()=>false)};};
   const profile={exists:()=>request('settingsExists',()=>true)};
@@ -126,10 +131,19 @@ if(!recordOnly){
     assert.equal(result.requests,cases[0].requests,'Client request count must stay fixed through 128 tabs');
   }
 }
-const placeholder = check(scripts[1], {placeholder:true});
-for (const name of ['prepare','confirm','select']) {
-  assert.equal(placeholder.stages[name].bulkTTY || 0, 0);
-  assert.ok(placeholder.stages[name].windowTTY > 0);
+// Terminal can include a null window in the ID list and omit it from the
+// TTY groups. Both complete shapes must address the same tab without fan-out.
+for (const placeholder of ['compact','aligned','incomplete']) {
+  const result=check(scripts[1], {placeholder});
+  assert.deepEqual(result.commands,cases[1].commands);
+  for (const name of ['prepare','confirm','select']) {
+    const stage=result.stages[name];
+    const fallback=placeholder==='incomplete';
+    assert.equal(stage.bulkTTY,fallback ? 2 : 1);
+    assert.equal(stage.windowTTY || 0,fallback ? result.existing + (name==='prepare' ? 0 : 1) : 0);
+    assert.equal(stage.enumerateWindows || 0,0);
+    assert.equal(stage.enumerateTabs || 0,0);
+  }
 }
 const report={label:option('label')||'current',actualTerminalOperations:0,measurement:'Synthetic scripting API request counts; excludes native AX and process startup, not elapsed time',cases};
 if(option('baseline')){

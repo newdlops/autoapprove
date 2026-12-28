@@ -224,6 +224,7 @@ extension ApprovalEngine {
             if selectedReplacement == nil, expectedConversationID == nil, expectedRuntimeID == nil,
                expectedMember.runtimeID != nil, expectedMember.runtimeID == member.runtimeID {
                 expectedMember.conversationID = member.conversationID
+                expectedMember.cwd = member.cwd
             }
             guard expectedMember == member else { throw AppError.message("전체 갱신 도중 구성원 연결이 변경되어 이 항목을 보류했습니다.") }
         }
@@ -289,7 +290,9 @@ extension ApprovalEngine {
         guard let uuid = UUID(uuidString: id) else { throw AppError.message("올바른 세션 ID를 확인하지 못했습니다.") }
         let home = namedHome ?? connection.providerHome ?? member.providerHome
         let all = try await readSessionGroupSessions(reconcile: false, useStatusCache: false)
-        guard let checked = all.first(where: { $0.id == runtime }), checked.session.tty == original.tty,
+        guard invalidatedGroupConversationIDs[runtime]?.contains(uuid) != true,
+              namedHome == nil || connection.providerHome == nil || namedHome == connection.providerHome,
+              let checked = all.first(where: { $0.id == runtime }), checked.session.tty == original.tty,
               checked.session.cwd == original.cwd, checked.providerHome == connection.providerHome,
               checked.conversationID.map({ UUID(uuidString: $0) == uuid || (verifiedInTab && UUID(uuidString: $0) == superseded) }) ?? verifiedInTab,
               connection.tabShell.map({ $0.identifies(checked.tabShell) }) ?? true,
@@ -319,13 +322,14 @@ extension ApprovalEngine {
         var confirmedMember = member
         if replacing || checked.tabShell != nil { confirmedMember.tabShell = checked.tabShell }
         confirmedMember.conversationID = uuid.uuidString.lowercased()
+        confirmedMember.cwd = checked.session.cwd
         confirmedMember.runtimeID = runtime
         confirmedMember.providerHome = home
         let latest = try store.load()
         try checkClear(runtime)
         guard let gi = latest.firstIndex(where: { $0.id == groupID }),
               let mi = latest[gi].members.firstIndex(where: { $0.id == memberID }),
-              latest[gi].members[mi] == member || (isCodex && latest[gi].members[mi] == confirmedMember) else {
+              latest[gi].members[mi] == member || latest[gi].members[mi] == confirmedMember else {
             throw AppError.message("조회 중 그룹 연결이 바뀌었습니다. 다시 조회해주세요.")
         }
         if expectedGroup != nil {

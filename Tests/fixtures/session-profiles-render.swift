@@ -92,6 +92,8 @@ import AutoApproveCore
             queried.append(id)
             guard id == pendingCandidates[1].id else { throw AppError.message("Fixture tab unavailable") }
             var resolved = pendingCandidates[1]
+            resolved.entry.cwd = "/새 작업 폴더/다른 프로젝트"
+            resolved.conversations = []
             resolved.entry.conversationID = "00000000-0000-4000-8000-000000000002"
             return resolved
         },save:{_ in},cancel:{}), name:"editor-pending-lookup", width:700, height:620, scheme:.light,root:root)

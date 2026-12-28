@@ -1124,6 +1124,189 @@ extension ApprovalTests {
         try expectEqual(repeated, updated)
     }
 
+    func testDirectoryChangeFollowsOnlyOriginalRuntime() throws {
+        for agent in [AgentKind.codex, .claude, .agy] {
+            let session = AgentSession(id: "process:44:started", agent: agent, pid: 44, started: "started",
+                                       tty: "/dev/ttys044", cwd: "/workspace/old", terminal: .terminal)
+            var live = SessionGroupLiveSession(session: session, conversationID: UUID().uuidString.lowercased(), providerHome: "/fixture/home")
+            #if DEBUG
+            live.tabShell = .init(host: .terminal, tty: session.tty, shellRuntime: "original-shell", terminalSessionID: UUID())
+            #endif
+            var member = live.member
+            member.nickname = "검토"; member.role = "검증"
+            let group = SessionGroup(name: "Move", members: [member], leaderMemberID: member.id)
+            func refresh(_ rows: [SessionGroupLiveSession]) -> SessionGroup {
+                agent == .codex ? CodexGroupIdentity.refreshed([group], live: rows)[0] :
+                    SessionGroupMatching.refreshedClaude([group], live: rows)[0]
+            }
+            live.session.cwd = "/새 작업/other"
+            var expected = group
+            expected.members[0].cwd = live.session.cwd
+            try expectEqual(refresh([live]), expected)
+            live.conversationID = nil
+            try expectEqual(SessionGroupMatching.connection(member, in: [live])?.id, session.id)
+            try expectNil(SessionGroupMatching.match(member, in: [live]))
+            try expectNil(SessionGroupMatching.policySession(member, in: [live]))
+            try expectEqual(refresh([live]), group)
+            live.conversationID = UUID().uuidString.lowercased()
+            expected.members[0].conversationID = live.conversationID!
+            try expectEqual(refresh([live]), expected)
+            try expectEqual(SessionGroupMatching.match(expected.members[0], in: [live])?.id, session.id)
+            var other = live
+            other.session.id = "process:44:later"; other.session.started = "later"
+            try expectNil(SessionGroupMatching.connection(member, in: [other]))
+            try expectEqual(refresh([other]), group)
+            try expectEqual(refresh([other, live]), group)
+            other = live; other.providerHome = "/different/home"
+            try expectNil(SessionGroupMatching.connection(member, in: [other]))
+            try expectEqual(refresh([other]), group)
+            other = live; other.session.cwd = ""
+            try expectEqual(refresh([other]), group)
+            #if DEBUG
+            other = live; other.tabShell?.terminalSessionID = UUID()
+            try expectNil(SessionGroupMatching.connection(member, in: [other]))
+            try expectEqual(refresh([other]), group)
+            other = live; other.providerIdentityAmbiguous = true
+            try expectEqual(refresh([other]), group)
+            #endif
+        }
+    }
+
+    @MainActor func testDirectoryChangeDuringProfileEditing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = ProcessDiscovery.parse("100591 1 ttys591 100591 100591 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        let session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/source", terminal: .iterm)
+        let screen = CodexGroupScreen("Codex\n› unfinished draft\n ? for shortcuts")
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) }) },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in throw AppError.message("Unexpected focus change") },
+            input: { _,_,_,input in screen.send(input) })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { [record] }, screenAdapters: [.iterm: adapter],
+            codexGroupReader: { _ in screen.location() }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] },
+            nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        screen.setRollout(screen.id)
+        engine.updateDiscovery([session], records: [record])
+        await engine.connectScreenHost(.iterm)
+        let member = try await engine.sessionGroupSessions()[0].member
+        let group = SessionGroup(name: "Move", members: [member], leaderMemberID: member.id)
+        let store = SessionGroupStore(directory: directory)
+        try store.save([group])
+        var candidate = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)[0]
+        candidate.conversations = [.init(id: screen.id, title: "Old project")]
+        let next = UUID().uuidString.lowercased(), moved = "/workspace/other"
+        engine.updateDiscovery([session], records: [record], directories: [session.id: moved])
+        screen.clearRollout()
+        do {
+            _ = try await engine.refreshSessionGroupMemberID(groupID: group.id, memberID: member.id)
+            throw AppError.message("Reused a stale conversation")
+        } catch { try expect(error.localizedDescription.contains("입력")) }
+        try expectEqual(try store.load(), [group])
+        screen.setRollout(next)
+        let result = try await engine.refreshSessionGroupMemberID(groupID: group.id, memberID: member.id, expectedMember: member)
+        try expectEqual(result.conversationID, next)
+        let saved = try store.load()[0].members[0]
+        try expectEqual(saved.cwd, moved)
+        try expectEqual(saved.id, member.id)
+        try expectEqual(saved.conversationID, next)
+        let resolved = try await engine.resolveProfileConversation(candidate)
+        try expectEqual(resolved.entry.id, candidate.entry.id)
+        try expectEqual(resolved.entry.cwd, moved)
+        try expectEqual(resolved.entry.conversationID, next)
+        try expect(resolved.conversations.isEmpty)
+        var wrong = candidate; wrong.tty = "/dev/ttys599"
+        do {
+            _ = try await engine.resolveProfileConversation(wrong)
+            throw AppError.message("Reused another terminal")
+        } catch { try expect(error.localizedDescription.contains("바뀌었")) }
+        try expect(screen.inputs.isEmpty)
+    }
+
+    @MainActor func testDirectoryChangeVerifiedStatus() async throws {
+        let screen = CodexGroupScreen()
+        let id = screen.id
+        var thread: JSONObject = ["id": id, "source": "cli", "cwd": "/before", "status": ["type":"active"]]
+        try expect(CodexQueueTransport.matchesThread(thread, id: id, expectedDirectory: nil))
+        try expect(CodexQueueTransport.matchesThread(thread, id: id, expectedDirectory: "/before"))
+        try expectFalse(CodexQueueTransport.matchesThread(thread, id: id, expectedDirectory: "/after"))
+        try expectFalse(CodexQueueTransport.matchesThread(thread, id: UUID().uuidString, expectedDirectory: nil))
+        thread["parentThreadId"] = UUID().uuidString
+        try expectFalse(CodexQueueTransport.matchesThread(thread, id: id, expectedDirectory: nil))
+        thread["parentThreadId"] = nil; thread["status"] = ["type":"notLoaded"]
+        try expectFalse(CodexQueueTransport.matchesThread(thread, id: id, expectedDirectory: nil))
+        #if DEBUG
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = ProcessDiscovery.parse("100594 1 ttys594 100594 100594 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        let original = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                    tty: "/dev/" + record.tty, cwd: "/before", terminal: .terminal)
+        let detail = ">_ Session status           v0.174.0\nOverview   Configuration   Session\nSession: \(id)\n←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close"
+        screen.setScreen(detail)
+        let adapter = ScreenHostAdapter(screens: { targets in .init(screens: targets.map { .init(tty: $0.tty, contents: screen.screen) }) },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in throw AppError.message("Unexpected focus change") },
+            input: { _,_,_,input in screen.send(input) })
+        let reply = CodexReplyTransport(prepare: { _,_ in throw CancellationError() }, send: { _,_ in throw CancellationError() },
+            queueHome: { _ in .init(executable: "", home: "/fixture/home", threadID: "") })
+        var queue = CodexQueueTransport(list: { _ in [] }, delete: { _,_ in .init(removed: []) },
+            validate: { _,_ in throw AppError.message("Unexpected folder lookup") })
+        queue.validateVisibleSession = { target in
+            try expectEqual(target.threadID, id)
+            try expectEqual(target.home, "/fixture/home")
+            if screen.screen != detail { screen.setScreen(detail.replacingOccurrences(of: id, with: UUID().uuidString)) }
+        }
+        let engine = try ApprovalEngine(paths: .init(directory: directory), questionTransport: reply, processReader: { [record] },
+            screenAdapters: [.terminal: adapter], codexQueue: queue, codexGroupReader: { _ in nil },
+            codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.updateDiscovery([original], records: [record], directories: [original.id: "/after"])
+        await engine.connectScreenHost(.terminal)
+        let entry = TerminalProfileEntry(title: "Test", agent: "codex", cwd: original.cwd, conversationID: "", providerHome: "/fixture/home")
+        let candidate = TerminalProfileCandidate(id: original.id, entry: entry, tty: original.tty)
+        let resolved = try await engine.resolveProfileConversation(candidate)
+        try expectEqual(resolved.entry.cwd, "/after")
+        try expectEqual(resolved.entry.conversationID, id)
+        screen.setScreen(detail + "\n")
+        do {
+            _ = try await engine.resolveProfileConversation(candidate)
+            throw AppError.message("Accepted a changed status modal")
+        } catch { try expect(error.localizedDescription.contains("바뀌었")) }
+        try expectEqual(screen.inputs, [])
+        #endif
+    }
+
+    func testDirectoryChangeProfileLinks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = AgentSession(id: "process:45:start", agent: .claude, pid: 45, started: "start",
+                                   tty: "/dev/ttys045", cwd: "/old", terminal: .terminal)
+        let id = UUID().uuidString.lowercased(), next = UUID().uuidString.lowercased()
+        var live = SessionGroupLiveSession(session: session, conversationID: id, providerHome: "/fixture/home")
+        let member = live.member
+        let group = SessionGroup(name: "Saved group", members: [member], leaderMemberID: member.id)
+        let entry = TerminalProfileEntry(title: "Original", agent: "claude", cwd: session.cwd, conversationID: id,
+            providerHome: live.providerHome, terminalTab: .init(window: UUID(), windowOrder: 0, tabOrder: 2))
+        let profiles = TerminalProfileStore(directory: directory)
+        let candidate = TerminalProfileCandidate(id: session.id, entry: entry, tty: session.tty)
+        var profile = TerminalSessionProfile(name: "Profile", entries: [entry])
+        profile.groups = TerminalProfileGroup.capture([group], candidates: [candidate])
+        let saved = try profiles.save(profile)
+        try profiles.selectAutosaveProfile(saved.id)
+        live.session.cwd = "/new/place"; live.conversationID = next
+        var moved = candidate; moved.entry.cwd = live.session.cwd; moved.entry.conversationID = next
+        let captured = TerminalProfileGroup.capture([group], candidates: [moved])
+        try expectEqual(captured.count, 1)
+        try expectEqual(try captured[0].validated(entries: [moved.entry]).group.members[0].cwd, live.session.cwd)
+        try expectFalse(try profiles.autosaveAfterClear(live, previousIDs: [UUID().uuidString], groupID: group.id, memberID: member.id))
+        try expect(try profiles.autosaveAfterClear(live, previousIDs: [id], groupID: group.id, memberID: member.id))
+        let after = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
+        try expectEqual(after.entries[0].conversationID, next)
+        try expectEqual(after.entries[0].cwd, live.session.cwd)
+        try expectEqual(after.entries[0].terminalTab, entry.terminalTab)
+        try expectEqual(after.groups?[0].group.members[0].cwd, live.session.cwd)
+        try expectEqual(after.groups?[0].group.leaderMemberID, member.id)
+    }
+
     func testGroupRefreshFollowsCurrentTerminal() throws {
         for agent in [AgentKind.codex, .claude, .agy] {
             let oldID = UUID(), freshID = UUID()

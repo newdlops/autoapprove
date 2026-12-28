@@ -319,6 +319,7 @@ struct SessionProfileEditor:View {
         guard let resolve, let index = rows.firstIndex(where: { $0.id == id }) else { return }
         cancelQuery()
         let initialSettings = rows[index].entry.executionSettings
+        let capturedDirectory = draft.candidates.first { $0.id == id }?.entry.cwd
         let generation = UUID()
         queryGeneration = generation
         resolving = id
@@ -328,6 +329,11 @@ struct SessionProfileEditor:View {
                 let candidate = try await resolve(id)
                 try Task.checkCancellation()
                 guard generation == queryGeneration else { return }
+                if candidate.entry.cwd != capturedDirectory {
+                    if rows[index].entry.cwd == capturedDirectory { rows[index].entry.cwd = candidate.entry.cwd }
+                    rows[index].choices = candidate.conversations
+                    rows[index].conversationFilter = ""
+                }
                 rows[index].entry.conversationID = candidate.entry.conversationID
                 rows[index].entry.providerHome = candidate.entry.providerHome
                 if rows[index].entry.executionSettings == initialSettings {

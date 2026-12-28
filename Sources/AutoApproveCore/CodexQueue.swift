@@ -72,6 +72,9 @@ public struct CodexQueueTransport: Sendable {
     public var delete: @Sendable (CodexReplyTarget, [String]) async throws -> CodexQueueDeletion
     public var conversations: @Sendable (CodexReplyTarget, String) async throws -> [CodexQueueConversation]
     public var validate: @Sendable (CodexReplyTarget, String) async throws -> Void
+    // Only used when the UUID is read twice from the same live Session status
+    // modal. Queue operations and name-based lookups still require their cwd.
+    var validateVisibleSession: (@Sendable (CodexReplyTarget) async throws -> Void)?
     package var corroborateFencedApproval: (@Sendable (CodexReplyTarget, String, ApprovalPrompt) async throws -> FencedCodexVerification?)?
     package var nextAutoApproveCall: (@Sendable (CodexReplyTarget, String, AutoApproveToolPermission, Date) async throws -> String?)?
     package var isLiveFencedApprovalCheck: Bool = false
@@ -151,14 +154,8 @@ public struct CodexQueueTransport: Sendable {
             } while cursor != nil
             return conversations
         }.value
-    }, validate: { target, cwd in
-        try await Task.detached(priority: .utility) {
-            let result = try CodexQueueConnection(home: target.home).request("thread/read", ["threadId": target.threadID, "includeTurns": false])
-            guard let row = result["thread"] as? JSONObject, row["id"] as? String == target.threadID, isLoadedRoot(row, cwd: cwd) else {
-                throw RemoteHTTPError(409, "선택한 Codex 대화가 종료됐거나 폴더가 바뀌었습니다. 대화를 다시 선택해주세요.")
-            }
-        }.value
-    })
+    }, validate: { target, cwd in try await validateThread(target, expectedDirectory: cwd) })
+        transport.validateVisibleSession = { target in try await validateThread(target, expectedDirectory: nil) }
         transport.corroborateFencedApproval = { target, cwd, prompt in
             let work = Task.detached(priority: .userInitiated) {
                 try CodexSubagentApprovals.corroborateFencedApproval(target: target, cwd: cwd, prompt: prompt)
@@ -178,9 +175,25 @@ public struct CodexQueueTransport: Sendable {
         transport.isLiveFencedApprovalCheck = true
         return transport
     }()
+    private static func validateThread(_ target: CodexReplyTarget, expectedDirectory: String?) async throws {
+        try await Task.detached(priority: .utility) {
+            let result = try CodexQueueConnection(home: target.home).request("thread/read", ["threadId": target.threadID, "includeTurns": false])
+            guard let row = result["thread"] as? JSONObject, matchesThread(row, id: target.threadID, expectedDirectory: expectedDirectory) else {
+                throw RemoteHTTPError(409, "선택한 Codex 대화가 종료됐거나 폴더가 바뀌었습니다. 대화를 다시 선택해주세요.")
+            }
+        }.value
+    }
+    package static func matchesThread(_ row: JSONObject, id: String, expectedDirectory: String?) -> Bool {
+        guard row["id"] as? String == id, let path = row["cwd"] as? String else { return false }
+        if let expectedDirectory { return isLoadedRoot(row, cwd: expectedDirectory) }
+        return UUID(uuidString: id) != nil && TerminalProfileEntry.path(path) && hasLoadedRootStatus(row)
+    }
     static func isLoadedRoot(_ row: JSONObject, cwd: String) -> Bool {
-        guard let path = row["cwd"] as? String, URL(fileURLWithPath: path).resolvingSymlinksInPath().path == URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path,
-              let status = (row["status"] as? JSONObject)?["type"] as? String, ["active", "idle", "systemError"].contains(status), row["source"] is String,
+        guard let path = row["cwd"] as? String, hasLoadedRootStatus(row) else { return false }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path == URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+    }
+    private static func hasLoadedRootStatus(_ row: JSONObject) -> Bool {
+        guard let status = (row["status"] as? JSONObject)?["type"] as? String, ["active", "idle", "systemError"].contains(status), row["source"] is String,
               row["parentThreadId"] == nil || row["parentThreadId"] is NSNull else { return false }
         return true
     }
