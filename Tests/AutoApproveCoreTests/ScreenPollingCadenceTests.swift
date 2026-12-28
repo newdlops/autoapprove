@@ -64,6 +64,104 @@ extension ApprovalTests {
         try expectEqual(try inbox().count, 2)
     }
 
+    func testCoveredTerminalApprovalRotation() throws {
+        let idle = (1...23).map { "tab-\($0)" }
+        let ids = idle + ["waiting"]
+        var last = Dictionary(uniqueKeysWithValues: idle.enumerated().map { ($1, Double($0)) })
+        last["waiting"] = 99.9
+        let intervals = ["waiting": 0.5]
+        // Even a requested refresh loses to all 23 older deadlines without a hint.
+        try expectEqual(RemoteTerminalPolling.monitorBatch(ids, pending: ["waiting"], intervals: intervals,
+            lastRead: last, now: 100, limit: 1), ["tab-1"])
+        var rotation = RemoteTerminalPolling.MonitorRotation()
+        try expectEqual(rotation.next(ids, pending: ["waiting"], approvals: ["waiting"], intervals: intervals,
+            lastRead: last, now: 100, limit: 8), ["waiting"])
+        // The first read timed out and consumed the one-shot refresh.
+        last["waiting"] = 105
+        for (index, tab) in idle.enumerated() {
+            let now = 105.5 + Double(index)
+            let other = rotation.next(ids, pending: [], approvals: ["waiting"], intervals: intervals,
+                lastRead: last, now: now, limit: 1)
+            try expectEqual(other, [tab])
+            last[tab] = now
+            try expectEqual(rotation.next(ids, pending: [], approvals: ["waiting"], intervals: intervals,
+                lastRead: last, now: now + 0.5, limit: 1), ["waiting"])
+            last["waiting"] = now + 0.5
+        }
+        // One pending prompt must not monopolize other approval slots or cause a busy loop.
+        let pair = ["a", "b"]
+        let hints = Set(pair)
+        let cadence = ["a": 0.5, "b": 0.5]
+        try expectEqual(rotation.next(pair, pending: ["a"], approvals: hints, intervals: cadence,
+            lastRead: ["a": 9, "b": 8], now: 10, limit: 2), ["b"])
+        try expectEqual(rotation.next(pair, pending: [], approvals: hints, intervals: cadence,
+            lastRead: ["a": 9, "b": 10], now: 10.1, limit: 2), ["a"])
+        try expectEqual(rotation.next(pair, pending: [], approvals: hints, intervals: cadence,
+            lastRead: ["a": 10.1, "b": 10], now: 10.2, limit: 2), [])
+    }
+
+    func testTerminalApprovalHintLifetime() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 100)
+        var session = AgentSession(id: "tab", agent: .codex, pid: 1, started: "fixture", tty: "/dev/fixture", cwd: "/fixture", terminal: .terminal)
+        session.phase = .working
+        session.codexApprovalBinding = CodexApprovalBinding(threadID: "parent", title: "Fixture")
+        session.codexActivity = try JSONDecoder().decode(CodexActivitySnapshot.self, from: Data("""
+            {"observedAt":95,"parent":{"id":"parent","title":"","phase":"working"},
+             "children":[{"id":"child","title":"","phase":"approval"}]}
+            """.utf8))
+        func priority(_ automatic: Bool = true, _ conversation: String? = "parent", since: Date = .distantPast,
+                      request: Date? = nil, read: Date? = nil) -> Bool {
+            RemoteTerminalPolling.prioritizeApproval(session, automatic: automatic, now: now,
+                requestedAt: request, observedAt: read, conversation: (conversation, since))
+        }
+        try expect(priority(), "A child can wait while the parent is working")
+        try expect(!priority(false))
+        try expect(!priority(true, "different"))
+        try expect(!priority(true, nil, since: now.addingTimeInterval(-1)))
+        session.codexActivity?.children = []
+        try expect(!priority())
+        session.codexActivity?.parent.phase = .approval
+        try expect(priority())
+        session.codexActivity?.observedAt = now.addingTimeInterval(-12)
+        try expect(!priority())
+        session.codexActivity?.observedAt = now.addingTimeInterval(1)
+        try expect(!priority())
+        session.codexActivity?.observedAt = now
+        session.codexApprovalBinding = nil
+        try expect(!priority())
+        session.agent = .claude
+        let request = now.addingTimeInterval(-5)
+        try expect(priority(request: request), "An unread notification survives a five-second timeout")
+        try expect(!priority(request: request, read: now))
+        try expect(priority(request: now.addingTimeInterval(-1), read: now), "The first read can precede repaint")
+        try expect(!priority(request: now.addingTimeInterval(-12)))
+        session.agent = .agy
+        session.phase = .approval
+        try expect(priority())
+        session.pendingInTerminal = true
+        try expect(!priority())
+        session.pendingInTerminal = false
+        session.terminal = .iterm
+        try expect(!priority())
+        session.terminal = .terminal
+        session.phase = .ended
+        try expect(!priority())
+    }
+
+    func testBackgroundTerminalBatchBudget() throws {
+        var size = RemoteTerminalPolling.BatchSize()
+        for _ in 0..<6 { size.completed(count: size.limit, elapsed: 0.2, backgroundTerminal: true) }
+        try expectEqual(size.limit, 8)
+        size.completed(count: 8, elapsed: 1.5)
+        try expectEqual(size.limit, 8)
+        size.completed(count: 8, elapsed: 1.5, backgroundTerminal: true)
+        try expectEqual(size.limit, 4)
+        size.completed(count: 4, elapsed: 3.2, backgroundTerminal: true)
+        try expectEqual(size.limit, 1)
+        for _ in 0..<9 { size.completed(count: size.limit, elapsed: 0.1, backgroundTerminal: true) }
+        try expectEqual(size.limit, 8)
+    }
+
     func testScreenPollingCadenceIsPerSession() throws {
         let question = RemoteTerminalPolling.sessionInterval(priorityInput: false, automatic: true, awaitingAnswer: true,
             interrupted: false, active: false, unchangedReads: 0)

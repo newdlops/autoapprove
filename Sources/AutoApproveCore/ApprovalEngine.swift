@@ -561,6 +561,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     package var sessionMonitoringActivity: NSObjectProtocol? { monitoring.token }
     var monitoringDiagnostics: JSONObject { monitoring.diagnostics }
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
+    private var approvalScreenRequestedAt: [String: Date] = [:]
     var unchangedScreenReads: [ScreenHost: Int] = [:]
     // Each session keeps its own monitor cadence. One question screen must not
     // make every other tab of the same host read at the question cadence:
@@ -1513,6 +1514,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         historyPollTask?.cancel(); historyPollTask = nil
         for task in screenPollTasks.values { task.cancel() }; screenPollTasks.removeAll()
         requestedScreenRefresh.removeAll()
+        approvalScreenRequestedAt.removeAll()
         gitBranchTask?.cancel(); gitBranchTask = nil
         keepAwakeTask?.cancel(); keepAwakeTask = nil
         mouseActivityTask?.cancel(); mouseActivityTask = nil
@@ -6512,6 +6514,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
               !registeredBackgroundClaude.contains(session.id), claudeParents[session.id] == nil,
               !hasBackgroundChildren(session.id),
               !liveClaudeHooks.values.contains(where: { $0.request.sessionID == session.id }) else { return }
+        if host == .terminal, session.agent == .claude, screenConnections[host]?.enabled == true {
+            approvalScreenRequestedAt[session.id] = Date()
+        }
         requestScreenRefresh(host, ids: [session.id])
     }
 
@@ -6540,10 +6545,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
     /// pass reads only the sessions whose cadence is due, so an approval or
     /// question screen in one tab keeps its 0.5-second cadence while idle tabs
     /// stay at three seconds.
-    private func screenReadIntervals(_ host: ScreenHost, targets: [AgentSession]) -> [String: TimeInterval] {
+    private func screenReadPlan(_ host: ScreenHost, targets: [AgentSession]) -> (intervals: [String: TimeInterval], approvals: Set<String>) {
         guard !targets.isEmpty, screenConnections[host]?.enabled == true,
               screenConnections[host]?.permissionBlocked != true else {
-            return Dictionary(targets.map { ($0.id, 8) }, uniquingKeysWith: min)
+            return (Dictionary(targets.map { ($0.id, 8) }, uniquingKeysWith: min), [])
         }
         let now = Date()
         // The slow part of automaticInputBusy is scanning pendingActions for a
@@ -6551,6 +6556,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         // search once per terminal target.
         let pendingActionSessions = Set(pendingActions.values.lazy.map(\.sessionID))
         var result: [String: TimeInterval] = [:]
+        var approvals = Set<String>()
         result.reserveCapacity(targets.count)
         for target in targets {
             let id = target.id
@@ -6562,10 +6568,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // it reads every 2 s; phone input keeps the 0.35-second cadence.
             let draftOnly = target.phase == .input && !target.pendingInTerminal && target.pendingRequestID == nil &&
                 target.pendingSummary == nil && !target.questions.contains { $0.needsAnswer || $0.reply?.phase == .sending }
+            let automatic = !snapshot.paused && effectiveAutomatic(id)
+            let waiting = host == .terminal && screens[id]?.attempted != true && screens[id]?.scheduledID == nil &&
+                RemoteTerminalPolling.prioritizeApproval(target, automatic: automatic, now: now,
+                    requestedAt: approvalScreenRequestedAt[id], observedAt: screenObservedAt[id], conversation: groupConversationStarts[id])
+            if waiting { approvals.insert(id) }
             let interval = RemoteTerminalPolling.sessionInterval(
                 priorityInput: hasPriorityInput || hasAutomaticInput,
-                automatic: !snapshot.paused && effectiveAutomatic(id),
-                awaitingAnswer: target.phase == .approval || (target.phase == .input && !draftOnly) ||
+                automatic: automatic,
+                awaitingAnswer: waiting || target.phase == .approval || (target.phase == .input && !draftOnly) ||
                     capacityStates[id].map({ $0.phase == .waiting && $0.deadline.timeIntervalSince(now) <= 2 }) == true,
                 composerDraft: draftOnly,
                 interrupted: target.interruption?.needsAttention == true,
@@ -6576,7 +6587,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let cadence = initialRead ? min(interval, 1) : interval
             result[id] = min(result[id] ?? cadence, cadence)
         }
-        return result
+        return (result, approvals)
     }
 
     private func updateSessionMonitoringActivity() {
@@ -6615,6 +6626,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 await observation.waitForChange(timeout: 0)
                 var refreshAll = true
                 var refreshPending = Set<String>()
+                var rotation = RemoteTerminalPolling.MonitorRotation()
                 while !Task.isCancelled, let self, !self.remoteInputStopped {
                     guard self.screenConnections[host]?.enabled == true else {
                         await observation.waitForChange()
@@ -6651,6 +6663,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     let targets = self.pollingTargets(host)
                     guard !targets.isEmpty else {
                         refreshPending.removeAll()
+                        rotation = .init()
                         self.requestedScreenRefresh.removeValue(forKey: host)
                         await observation.waitForChange()
                         continue
@@ -6663,21 +6676,21 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     refreshPending.formIntersection(ids)
                     for id in added { self.unchangedSessionReads[id] = 0 }
                     let started = ProcessInfo.processInfo.systemUptime
-                    let intervals = self.screenReadIntervals(host, targets: targets)
-                    let due = RemoteTerminalPolling.monitorBatch(ids, pending: refreshPending, intervals: intervals,
+                    let (intervals, approvals) = self.screenReadPlan(host, targets: targets)
+                    let due = rotation.next(ids, pending: refreshPending, approvals: approvals, intervals: intervals,
                         lastRead: self.screenReadAt, now: started, limit: self.screenAdapters[host]?.usesHostIPC == true ? (self.screenConnections[host]?.batchSize.limit ?? 2) : ids.count)
                     if !due.isEmpty {
-                        let batch = Set(due)
+                        let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
                         let read = await self.refreshScreenHost(host, reportConnecting:false,
-                            targets: targets.filter { batch.contains($0.id) }, hostTargets: targets, monitoring: true)
-                        if read != nil { refreshPending.subtract(batch) }
+                            targets: due.compactMap { byID[$0] }, hostTargets: targets, monitoring: true)
+                        if read != nil { refreshPending.subtract(due) }
                         let finished = ProcessInfo.processInfo.systemUptime
                         for id in due where (self.screenReadAt[id] ?? 0) >= started && finished - started >= (intervals[id] ?? 0) {
                             self.screenReadAt[id] = finished
                         }
                     }
                     let currentTargets = due.isEmpty ? targets : self.pollingTargets(host)
-                    let nextIntervals = due.isEmpty ? intervals : self.screenReadIntervals(host, targets: currentTargets)
+                    let nextIntervals = due.isEmpty ? intervals : self.screenReadPlan(host, targets: currentTargets).intervals
                     let delay = RemoteTerminalPolling.nextReadDelay(currentTargets.map(\.id),
                         intervals: nextIntervals, lastRead: self.screenReadAt,
                         now: ProcessInfo.processInfo.systemUptime)
@@ -7571,6 +7584,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if previousPolling != nextPolling {
             let monitored = Set(nextPolling.values.flatMap { $0.map(\.sessionID) })
             screenReadAt = screenReadAt.filter { monitored.contains($0.key) }
+            approvalScreenRequestedAt = approvalScreenRequestedAt.filter { monitored.contains($0.key) }
             unchangedSessionReads = unchangedSessionReads.filter { monitored.contains($0.key) }
             screenReadSucceeded.formIntersection(monitored)
             lastConfirmedScreenRead = lastConfirmedScreenRead.filter { monitored.contains($0.key) }
@@ -7918,6 +7932,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if host == .tmux { tmuxRelay.stop() }
         for id in sessions.keys where sessions[id]?.terminal == host.kind {
             screenReadSucceeded.remove(id)
+            approvalScreenRequestedAt.removeValue(forKey: id)
             lastConfirmedScreenRead.removeValue(forKey: id)
             profileConversations.removeValue(forKey: id)
             profileConversationQueries.removeValue(forKey: id)
@@ -8149,7 +8164,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             screenConnections[host]?.admissionMisses = 0
             if hostTargets != nil, adapter.usesHostIPC {
                 if deferred.isEmpty {
-                    screenConnections[host]?.batchSize.completed(count: requests.count, elapsed: ProcessInfo.processInfo.systemUptime - readStartedUptime)
+                    screenConnections[host]?.batchSize.completed(count: requests.count,
+                        elapsed: ProcessInfo.processInfo.systemUptime - readStartedUptime,
+                        backgroundTerminal: host == .terminal && adapter.terminalIsInBackground())
                 } else {
                     screenConnections[host]?.batchSize.timedOut(count: requests.count)
                 }

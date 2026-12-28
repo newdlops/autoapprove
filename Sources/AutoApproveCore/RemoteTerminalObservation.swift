@@ -142,10 +142,13 @@ public enum RemoteTerminalPolling {
 
         package init() {}
 
-        package mutating func completed(count: Int, elapsed: TimeInterval) {
+        package mutating func completed(count: Int, elapsed: TimeInterval, backgroundTerminal: Bool = false) {
             guard count > 0 else { return }
-            if elapsed > 2 {
-                limit = min(limit, max(1, Int(Double(count) * 1.5 / elapsed)))
+            // A covered Terminal may take most of a second per Apple event.
+            // Leave room for validations and input between monitor passes.
+            if elapsed > (backgroundTerminal ? 1 : 2) {
+                let budget = backgroundTerminal ? 0.75 : 1.5
+                limit = min(limit, max(1, Int(Double(count) * budget / elapsed)))
                 fastReads = 0
             } else if elapsed <= 0.75 && count >= limit {
                 fastReads += 1
@@ -161,6 +164,54 @@ public enum RemoteTerminalPolling {
         package mutating func timedOut(count: Int) {
             limit = max(1, min(limit, count) / 2)
             fastReads = 0
+        }
+    }
+
+    /// A notification can precede the first paint. Only a recent observation
+    /// for the current conversation may keep the faster cadence after that.
+    /// This is a scheduling hint, never evidence for sending input.
+    package static func prioritizeApproval(_ session: AgentSession, automatic: Bool, now: Date,
+                                           requestedAt: Date?, observedAt: Date?, conversation: (id: String?, since: Date)?) -> Bool {
+        guard automatic, session.terminal == .terminal, session.phase != .ended, !session.pendingInTerminal else { return false }
+        if session.phase == .approval { return true }
+        let since = conversation?.since ?? .distantPast
+        if let requestedAt, requestedAt >= since {
+            let grace: TimeInterval = (observedAt ?? .distantPast) < requestedAt ? 12 : 2
+            if (0..<grace).contains(now.timeIntervalSince(requestedAt)) { return true }
+        }
+        guard session.agent == .codex, let activity = session.codexActivity, activity.observedAt >= since,
+              (0..<12).contains(now.timeIntervalSince(activity.observedAt)),
+              let binding = session.codexApprovalBinding, binding.threadID == activity.parent.id,
+              conversation?.id.map({ $0.caseInsensitiveCompare(binding.threadID) == .orderedSame }) ?? true else { return false }
+        return activity.parent.phase == .approval || activity.children.contains { $0.phase == .approval && $0.notLoaded != true }
+    }
+
+    /// A slow neighbour must not delay delivery of the waiting tab's frame.
+    /// Alternate with normal batches under load, even at a batch limit of one.
+    package struct MonitorRotation {
+        private var servedApproval = false
+
+        package init() {}
+
+        package mutating func next(_ ids: [String], pending: Set<String>, approvals: Set<String>,
+                                   intervals: [String: TimeInterval], lastRead: [String: TimeInterval],
+                                   now: TimeInterval, limit: Int) -> [String] {
+            let waiting = ids.filter { approvals.contains($0) }
+            let ready = Set(waiting.filter { pending.contains($0) }).union(dueTargets(waiting, intervals: intervals, lastRead: lastRead, now: now))
+            if let id = ready.min(by: { (lastRead[$0] ?? -.infinity, $0) < (lastRead[$1] ?? -.infinity, $1) }) {
+                if servedApproval {
+                    let others = monitorBatch(ids.filter { !ready.contains($0) }, pending: pending, intervals: intervals,
+                                              lastRead: lastRead, now: now, limit: 1)
+                    if !others.isEmpty {
+                        servedApproval = false
+                        return others
+                    }
+                }
+                servedApproval = true
+                return [id]
+            }
+            servedApproval = false
+            return monitorBatch(ids, pending: pending, intervals: intervals, lastRead: lastRead, now: now, limit: limit)
         }
     }
 
