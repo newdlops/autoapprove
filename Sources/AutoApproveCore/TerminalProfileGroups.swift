@@ -90,7 +90,7 @@ struct TerminalProfileGroupAttachment {
     func match(_ live:[SessionGroupLiveSession]) -> SessionGroupLiveSession? {
         let matches=live.filter {
             $0.session.phase != .ended && !excludedRuntimes.contains($0.id) &&
-            $0.session.tty==tty && $0.session.cwd==entry.cwd && $0.session.agent.rawValue==entry.agent &&
+            $0.session.tty==tty && $0.workingDirectory==entry.cwd && $0.session.agent.rawValue==entry.agent &&
             $0.session.terminal == (entry.host == .terminal ? .terminal:.iterm) &&
             ($0.providerHome==nil || TerminalProfileGroup.normalizedHome($0.providerHome,agent:entry.agent)==TerminalProfileGroup.normalizedHome(entry.providerHome,agent:entry.agent)) &&
             ($0.conversationID==nil || !entry.resumesConversation || $0.conversationID.flatMap(UUID.init(uuidString:))==UUID(uuidString:entry.conversationID))

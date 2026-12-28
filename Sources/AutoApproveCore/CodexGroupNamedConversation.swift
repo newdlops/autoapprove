@@ -41,6 +41,20 @@ package enum CodexGroupNamedConversation {
         return []
     }
 
+    // The name itself may start with a braille character that looks exactly
+    // like the TUI's activity indicator. Compare both interpretations.
+    static func labels(title: String, cwd: String) -> Set<String> {
+        let suffix = " | " + URL(fileURLWithPath: cwd).lastPathComponent
+        let full = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard full.hasSuffix(suffix),
+              let label = CodexProfileConversationBinding.terminalName(title, cwd: cwd) else { return [] }
+        return [label, String(full.dropLast(suffix.count))]
+    }
+
+    static func rendered(_ name: String) -> String {
+        name.count > 48 ? String(name.prefix(45)) + "..." : name
+    }
+
     /// A resumed TUI can abbreviate the name to 48 graphemes and prepend an
     /// activity indicator. Old threads in the same directory can share that label.
     package static func lookup(title: String, cwd: String, home: String, resumed: UUID? = nil,
@@ -49,10 +63,7 @@ package enum CodexGroupNamedConversation {
               let db = try? CodexHistoryAccess.open(URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path,
                                                    subject: "대화 이름") else { return nil }
         defer { sqlite3_close_v2(db) }
-        let suffix = " | " + URL(fileURLWithPath: cwd).lastPathComponent
-        let full = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard full.hasSuffix(suffix) else { return nil }
-        let labels = [label, String(full.dropLast(suffix.count))]
+        let labels = labels(title: title, cwd: cwd)
         var statement: OpaquePointer?
         let sql = "SELECT id, name FROM threads WHERE cwd = ? AND archived = 0 AND name IS NOT NULL"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
@@ -64,8 +75,7 @@ package enum CodexGroupNamedConversation {
         while step == SQLITE_ROW {
             if let raw = sqlite3_column_text(statement, 1) {
                 let name = String(cString: raw)
-                let rendered = name.count > 48 ? String(name.prefix(45)) + "..." : name
-                if (resumed == nil ? name == label : labels.contains(rendered)),
+                if (resumed == nil ? name == label : labels.contains(rendered(name))),
                    let column = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: column)) {
                     matches.insert(id)
                     if name == label { exact.insert(id) }

@@ -79,14 +79,14 @@ extension TerminalProfileStore {
                 let entry = profile.entries[index]
                 guard let old = UUID(uuidString: entry.conversationID), old != next,
                       entry.agent == live.session.agent.rawValue,
-                      entry.cwd == live.session.cwd || prior.contains(old),
+                      entry.cwd == live.workingDirectory || prior.contains(old),
                       entry.host == (live.session.terminal == .terminal ? .terminal : .iterm),
                       TerminalProfileGroup.normalizedHome(entry.providerHome, agent: entry.agent) ==
                       TerminalProfileGroup.normalizedHome(live.providerHome, agent: entry.agent) else { return false }
                 return links.isEmpty ? prior.contains(old) : links.contains { $0.entryID == entry.id }
             }
             guard indices.count == 1, let i = indices.first else { return false }
-            profile.entries[i].cwd = live.session.cwd
+            profile.entries[i].cwd = live.workingDirectory
             profile.entries[i].conversationID = next.uuidString.lowercased()
             if live.session.agent == .codex { profile.entries[i].clearedConversationID = profile.entries[i].conversationID }
             if let observed = readSettings(live) {

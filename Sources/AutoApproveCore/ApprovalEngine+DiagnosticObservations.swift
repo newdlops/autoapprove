@@ -33,7 +33,7 @@ extension ApprovalEngine {
     func collectGroupMetadata(_ inputs: [(AgentSession, ProcessRecord)], agySnapshot: [String: AgyState], priority: TaskPriority,
                               environments: [Int32: [String: String]]? = nil) async throws -> [(SessionGroupLiveSession, [String: String]?)] {
         let registry = claudeRegistryReader, codexReader = codexGroupReader, codexEnvironment = codexGroupEnvironment
-        return try await sessionMetadataReads.map(inputs, priority: priority) { pair -> (SessionGroupLiveSession, [String: String]?)? in
+        let rows = try await sessionMetadataReads.map(inputs, priority: priority) { pair -> (SessionGroupLiveSession, [String: String]?)? in
             let (original, record) = pair
             let environment = environments.map { $0[record.pid] } ?? (original.agent == .codex ? codexEnvironment(record) : ProcessEnvironment.read(record))
             var row = SessionGroupLiveSession(session: original, conversationID: nil, providerHome: nil)
@@ -79,6 +79,12 @@ extension ApprovalEngine {
             }
             return (row, environment)
         }.compactMap { $0 }
+        let directories = try await readCodexDirectories(rows, records: ProcessDiscovery.index(records), priority: priority)
+        return rows.map { observation, environment in
+            var row = observation
+            row.codexDirectory = directories[row.id]
+            return (row, environment)
+        }
     }
 
     /// A report can observe an exact rollout or reuse a corroborated receipt for
@@ -106,6 +112,7 @@ extension ApprovalEngine {
                 return row
             }
             row.providerHome = home
+            applyCodexDirectory(to: &row, original: original)
             let mcp = groupMCPIdentity(for: current, home: home)
             let status = groupStatusIdentities[current.id]
             var excluded = Set<UUID>()
@@ -118,7 +125,7 @@ extension ApprovalEngine {
             func consider(_ value: String?) {
                 if let value, let id = UUID(uuidString: value) { candidates.insert(id) }
             }
-            consider(source.conversationID)
+            consider(row.conversationID)
             // An explicit approval binding is only a selection until this process
             // also reports activity for the same thread in the current generation.
             if let bound = current.codexApprovalBinding.flatMap({ UUID(uuidString: $0.threadID) }),
@@ -150,6 +157,7 @@ extension ApprovalEngine {
                 }
             }
             candidates.subtract(excluded)
+            candidates = candidates.filter { !isRetiredCodexConversation(current.id, id: $0) }
             row.providerIdentityAmbiguous = candidates.count > 1
             row.conversationID = candidates.count == 1 ? candidates.first?.uuidString.lowercased() : nil
             return row

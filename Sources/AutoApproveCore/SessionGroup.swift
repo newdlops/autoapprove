@@ -421,6 +421,14 @@ public struct SessionGroupLiveSession: Identifiable, Equatable {
     var providerIdentityAmbiguous = false
     var codexGroupDelegate: CodexGroupDelegation.Caller?
     var codexIdentityFromMCP = false
+    var codexDirectory: CodexSessionDirectory?
+    // Process revalidation still uses session.cwd, even for a daemon-backed
+    // thread whose current project is different from the launch directory.
+    var workingDirectory: String {
+        guard let directory = codexDirectory, !directory.retired, directory.home == providerHome,
+              directory.id == conversationID.flatMap(UUID.init(uuidString:)) else { return session.cwd }
+        return directory.cwd
+    }
     var inheritsClaudeConfigHome = false
     var claudePromptChannel: String?
     var claudeRegisteredStatus: String?
@@ -433,7 +441,7 @@ public struct SessionGroupLiveSession: Identifiable, Equatable {
         let title = String(session.displayedTerminalTitle.components(separatedBy: .newlines).joined(separator: " ")
             .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.map(String.init).joined().prefix(256))
         var value = SessionGroupMember(agent: session.agent, title: title,
-            cwd: session.cwd, conversationID: conversationID ?? "", providerHome: providerHome)
+            cwd: workingDirectory, conversationID: conversationID ?? "", providerHome: providerHome)
         value.tabShell = tabShell
         value.runtimeID = session.id
         return value
@@ -463,7 +471,7 @@ public enum SessionGroupMatching {
     private static func followsDirectoryChange(_ member: SessionGroupMember, _ row: SessionGroupLiveSession) -> Bool {
         let session = row.session
         guard member.runtimeID == row.id, session.pid > 0, !session.started.isEmpty,
-              !row.providerIdentityAmbiguous, TerminalProfileEntry.path(session.cwd),
+              !row.providerIdentityAmbiguous, TerminalProfileEntry.path(row.workingDirectory),
               let home = row.providerHome, member.providerHome == nil || member.providerHome == home else { return false }
         guard let saved = member.tabShell else { return true }
         return saved.host == session.terminal && saved.tty == session.tty && saved.identifies(row.tabShell)
@@ -472,7 +480,7 @@ public enum SessionGroupMatching {
     package static func permitsIdentityRefresh(_ member: SessionGroupMember, candidate: SessionGroupLiveSession,
                                                conversation: UUID?, live: [SessionGroupLiveSession]) -> Bool {
         guard candidate.session.agent == member.agent, candidate.session.phase != .ended else { return false }
-        if member.runtimeID == candidate.id, candidate.session.cwd != member.cwd,
+        if member.runtimeID == candidate.id, candidate.workingDirectory != member.cwd,
            !followsDirectoryChange(member, candidate) { return false }
         if member.runtimeID == candidate.id, let savedTab = member.tabShell?.terminalSessionID,
            let currentTab = candidate.tabShell?.terminalSessionID, savedTab != currentTab { return false }
@@ -491,7 +499,7 @@ public enum SessionGroupMatching {
     static func currentTerminal(_ member: SessionGroupMember, in live: [SessionGroupLiveSession]) -> SessionGroupLiveSession? {
         let matches = live.filter {
             $0.session.phase != .ended && ownsTerminal(member, $0) &&
-                ($0.session.cwd == member.cwd || followsDirectoryChange(member, $0)) &&
+                ($0.workingDirectory == member.cwd || followsDirectoryChange(member, $0)) &&
                 (member.providerHome == nil || $0.providerHome == nil || member.providerHome == $0.providerHome)
         }
         return matches.count == 1 ? matches[0] : nil
@@ -504,7 +512,7 @@ public enum SessionGroupMatching {
                   let conversation = row.conversationID.flatMap(UUID.init(uuidString:)),
                   permitsIdentityRefresh(member, candidate: row, conversation: conversation, live: live) else { continue }
             result.members[index].runtimeID = row.id
-            result.members[index].cwd = row.session.cwd
+            result.members[index].cwd = row.workingDirectory
             result.members[index].conversationID = conversation.uuidString.lowercased()
             result.members[index].providerHome = home
             if row.tabShell != nil || member.runtimeID != row.id { result.members[index].tabShell = row.tabShell }

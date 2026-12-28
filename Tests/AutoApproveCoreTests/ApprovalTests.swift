@@ -553,6 +553,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session directory changes: refresh and save a moved Codex tab without using stale IDs", tests.testDirectoryChangeDuringProfileEditing),
             ("Session directory changes: keep profile hierarchy and autosave only the prior conversation", tests.testDirectoryChangeProfileLinks),
             ("Session directory changes: a visible Codex UUID survives server path drift without relaxing queue checks", tests.testDirectoryChangeVerifiedStatus),
+            ("Session directory changes: keep the live Codex ID and project for profiles, groups and restart", tests.testCodexDirectoryRecordRoundTrip),
+            ("Session directory changes: reject stale, ambiguous and unrelated Codex records", tests.testCodexDirectoryRecordConflicts),
             ("Session groups: duplicate name leader repair",tests.testLeaderDuplicateNameRepair),
             ("Session groups: current phase after report",tests.testGroupCurrentPhaseAfterReport),
             ("Session groups: Antigravity model recovery",tests.testAgyTranscriptModelRecovery),

@@ -405,6 +405,9 @@ extension ApprovalEngine {
                     try saveGroupClearTarget(job.id, target)
                 }
                 guard target.phase == "issued" else { return }
+                if current.agent == .codex, codexDirectories[current.id]?.id == UUID(uuidString: target.beforeID) {
+                    retireCodexDirectory(current.id)
+                }
                 groupStatusIdentities.removeValue(forKey: current.id)
                 groupConnectionObservation = nil
                 groupConversationStarts[current.id] = (nil, issued)

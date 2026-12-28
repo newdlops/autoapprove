@@ -123,7 +123,7 @@ public final class SessionGroupModelSettingsReader: @unchecked Sendable {
 
     private func read(_ live: SessionGroupLiveSession, connection: CodexThreadSettingsConnection) -> SessionGroupModelSettings? {
         guard !live.providerIdentityAmbiguous else { return nil }
-        let value = read(agent: live.session.agent, cwd: live.session.cwd, conversationID: live.conversationID,
+        let value = read(agent: live.session.agent, cwd: live.workingDirectory, conversationID: live.conversationID,
                          home: live.providerHome, includeTier: true, connection: connection)
         guard live.session.agent == .claude || live.session.agent == .agy,
               let conversation = live.conversationID.flatMap(UUID.init(uuidString:)),

@@ -810,6 +810,9 @@ extension ApprovalTests {
         let validated = try await engine.terminalProfileSaveCandidates(readWindowLayout: false, sessionIDs: [session.id])
         try expectEqual(validated.first?.entry.conversationID, screen.id)
         try expectNil(try await engine.sessionGroupSessions().first?.conversationID)
+        #if DEBUG
+        try expectNil(engine.codexDirectories[session.id], "A name-only profile selection must stay in the draft")
+        #endif
         engine.receiveScreen(sessionID: session.id, raw: ">_ OpenAI Codex (v0.169.0)\nmodel: fixture\ndirectory: /project" + footer, generation: "fixture-reset", source: .terminalScreen)
         let reset = try await engine.terminalProfileSaveCandidates(readWindowLayout: false, sessionIDs: [session.id])
         try expectEqual(reset.first?.entry.conversationID, "")
@@ -1272,6 +1275,137 @@ extension ApprovalTests {
             throw AppError.message("Accepted a changed status modal")
         } catch { try expect(error.localizedDescription.contains("바뀌었")) }
         try expectEqual(screen.inputs, [])
+        #endif
+    }
+
+    @MainActor func testCodexDirectoryRecordRoundTrip() async throws {
+        #if DEBUG
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let home = directory.appendingPathComponent("home").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID().uuidString.lowercased()
+        let name = "⠸ " + String(repeating: "가", count: 43)
+        var db: OpaquePointer?
+        try expectEqual(sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, archived INTEGER);
+            INSERT INTO threads VALUES('\(id)','\(name)abcd','/work/active',0),
+                ('\(UUID().uuidString)','\(name)wxyz','/work/active',0);
+            """
+        try expectEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let record = ProcessDiscovery.parse("100593 1 ttys593 100593 100593 Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        var session = AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/deleted/launch", terminal: .terminal)
+        session.terminalTitle = name + "... | active"
+        let screen = CodexGroupScreen()
+        let adapter = ScreenHostAdapter(screens: { _ in .init(screens: []) }, approve: { _,_,_ in .missingTarget },
+            reveal: { _ in throw AppError.message("Unexpected focus change") }, input: { _,_,_,input in screen.send(input) })
+        func openEngine(resume: Bool) throws -> ApprovalEngine {
+            let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { [record] },
+                screenAdapters: [.terminal: adapter], codexGroupReader: { _ in nil },
+                codexGroupEnvironment: { _ in ["CODEX_HOME": home.path] }, nativeKeyboardActivity: .inactive)
+            engine.processArgumentsReader = { _ in resume ? ["codex", "--remote", "unix://", "resume", id] : ["codex"] }
+            engine.codexDirectoryReader = {
+                .init(connected: { pid, path in pid == record.pid && path == home.path }, read: { _, thread in
+                    ["id": thread, "source": "cli", "cwd": "/work/active", "name": name + "abcd", "status": ["type": "active"]]
+                }, loaded: { _ in [id] })
+            }
+            engine.updateDiscovery([session], records: [record])
+            return engine
+        }
+        let store = SessionGroupStore(directory: directory)
+        var member = SessionGroupLiveSession(session: session, conversationID: id, providerHome: home.path).member
+        member.cwd = "/saved/elsewhere"
+        let group = SessionGroup(name: "Fixture", members: [member], leaderMemberID: member.id)
+        try store.save([group])
+        do {
+            let engine = try openEngine(resume: true)
+            defer { engine.stop() }
+            let candidate = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)[0]
+            try expectEqual(candidate.entry.conversationID, id)
+            try expectEqual(candidate.entry.cwd, "/work/active")
+            try expectNil(candidate.captureIssue)
+            var stale = candidate
+            stale.entry.cwd = member.cwd
+            try expectEqual(try await engine.resolveProfileConversation(stale).entry, candidate.entry)
+            try expectEqual(try await engine.refreshSessionGroupMemberID(groupID: group.id, memberID: member.id).conversationID, id)
+            let current = try store.load()[0].members[0]
+            try expectEqual(current.cwd, "/work/active")
+            try expectEqual(current.id, member.id)
+            let saved = engine.store.value(CodexSessionDirectory.key) ?? ""
+            try expect(saved.contains(id.uppercased()))
+            try expectFalse(saved.contains(name))
+        }
+        do {
+            let engine = try openEngine(resume: false)
+            defer { engine.stop() }
+            let live = try await engine.sessionGroupSessions()[0]
+            try expectEqual(live.conversationID, id)
+            try expectEqual(live.session.cwd, "/deleted/launch")
+            try expectEqual(live.member.cwd, "/work/active")
+            try expectEqual(try await engine.terminalProfileSaveCandidates(readWindowLayout: false)[0].entry.cwd, "/work/active")
+            engine.retireCodexDirectory(session.id)
+        }
+        let restarted = try openEngine(resume: true)
+        defer { restarted.stop() }
+        try expectNil(try await restarted.sessionGroupSessions()[0].conversationID)
+        try expectEqual(screen.inputs, [])
+        #endif
+    }
+
+    func testCodexDirectoryRecordConflicts() throws {
+        #if DEBUG
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = UUID(), other = UUID(), tab = UUID()
+        var db: OpaquePointer?
+        try expectEqual(sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, archived INTEGER);
+            INSERT INTO threads VALUES('\(id)','Same','/another/path',0),('\(other)','Same','/another/path',0);
+            """
+        try expectEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        var session = AgentSession(id: "process:231:start", agent: .codex, pid: 231, started: "start",
+                                   tty: "/dev/ttys231", cwd: "/launch", terminal: .iterm)
+        session.terminalTitle = "⠸ Same | path"
+        var saved = CodexSessionDirectory(tty: session.tty, terminal: .iterm, tab: tab, home: home.path, id: id, cwd: "/previous")
+        var thread: JSONObject = ["id": id.uuidString.lowercased(), "source": "cli", "cwd": "/another/path",
+                                  "name": "Same", "status": ["type": "idle"]]
+        var loaded = [id.uuidString]
+        var connected = true
+        let reader = CodexSessionDirectoryReader(connected: { _,_ in connected }, read: { _,_ in thread }, loaded: { _ in loaded })
+        func read() -> CodexSessionDirectory? {
+            reader.resolve(session, home: home.path, tab: tab, observed: nil, saved: saved, resume: nil)
+        }
+        try expectEqual(read()?.cwd, "/another/path")
+        connected = false
+        try expectNil(read())
+        connected = true
+        loaded.append(other.uuidString)
+        try expectNil(read())
+        loaded = [id.uuidString]
+        thread["id"] = other.uuidString.lowercased()
+        try expectNil(read())
+        thread["id"] = id.uuidString.lowercased()
+        thread["parentThreadId"] = other.uuidString
+        try expectNil(read())
+        thread["parentThreadId"] = nil
+        thread["status"] = ["type": "notLoaded"]
+        try expectNil(read())
+        thread["status"] = ["type": "active"]
+        saved.retired = true
+        try expectNil(read())
+        saved.retired = false
+        try expectNil(reader.resolve(session, home: home.path, tab: UUID(), observed: nil, saved: saved, resume: nil))
+        session.terminalTitle = "Other | path"
+        try expectNil(read())
+        session.terminalTitle = "Same | path"
+        session.tty = "/dev/ttys232"
+        try expectNil(read())
         #endif
     }
 

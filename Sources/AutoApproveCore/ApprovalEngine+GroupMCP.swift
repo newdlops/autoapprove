@@ -290,10 +290,11 @@ extension ApprovalEngine {
         guard let uuid = UUID(uuidString: id) else { throw AppError.message("올바른 세션 ID를 확인하지 못했습니다.") }
         let home = namedHome ?? connection.providerHome ?? member.providerHome
         let all = try await readSessionGroupSessions(reconcile: false, useStatusCache: false)
-        guard invalidatedGroupConversationIDs[runtime]?.contains(uuid) != true,
+        guard !isRetiredCodexConversation(runtime, id: uuid),
               namedHome == nil || connection.providerHome == nil || namedHome == connection.providerHome,
               let checked = all.first(where: { $0.id == runtime }), checked.session.tty == original.tty,
-              checked.session.cwd == original.cwd, checked.providerHome == connection.providerHome,
+              checked.session.cwd == original.cwd, checked.workingDirectory == connection.workingDirectory,
+              checked.providerHome == connection.providerHome,
               checked.conversationID.map({ UUID(uuidString: $0) == uuid || (verifiedInTab && UUID(uuidString: $0) == superseded) }) ?? verifiedInTab,
               connection.tabShell.map({ $0.identifies(checked.tabShell) }) ?? true,
               SessionGroupMatching.permitsIdentityRefresh(member, candidate: checked, conversation: uuid, live: all) else {
@@ -322,7 +323,7 @@ extension ApprovalEngine {
         var confirmedMember = member
         if replacing || checked.tabShell != nil { confirmedMember.tabShell = checked.tabShell }
         confirmedMember.conversationID = uuid.uuidString.lowercased()
-        confirmedMember.cwd = checked.session.cwd
+        confirmedMember.cwd = checked.workingDirectory
         confirmedMember.runtimeID = runtime
         confirmedMember.providerHome = home
         let latest = try store.load()
@@ -368,6 +369,10 @@ extension ApprovalEngine {
             return SessionGroupIdentityRefresh(conversationID: uuid.uuidString.lowercased(), mergedMemberID: conflicts.first?.id, changed: UUID(uuidString: member.conversationID) != uuid)
         }
         if next != latest { try store.save(next, expected: latest) }
+        var confirmed = checked
+        confirmed.conversationID = confirmedMember.conversationID
+        confirmed.providerHome = home
+        rememberCodexDirectories([confirmed])
         if verifiedInTab {
             let rollout = connection.conversationID.flatMap(UUID.init(uuidString:))
             groupStatusIdentities[runtime] = GroupStatusIdentity(session: current, conversationID: id, home: home,
@@ -378,7 +383,7 @@ extension ApprovalEngine {
             clearFencedCodexVerification(runtime)
         }
         if !replacing, member.runtimeID == runtime, UUID(uuidString: member.conversationID) != uuid {
-            autosaveClearedConversation(.init(session: current, conversationID: id, providerHome: home),
+            autosaveClearedConversation(confirmed,
                                         previous: [member.conversationID], groupID: groupID, memberID: memberID)
         }
         refreshSessionGroupBadges()
@@ -774,13 +779,16 @@ extension ApprovalEngine {
                     groupStatusIdentities.removeValue(forKey: current.id)
                 }
             }
-            if let id = result.conversationID.flatMap(UUID.init(uuidString:)), issuedClears.contains(where: {
+            applyCodexDirectory(to: &result, original: observation.session)
+            if let id = result.conversationID.flatMap(UUID.init(uuidString:)), isRetiredCodexConversation(current.id, id: id) || issuedClears.contains(where: {
                 $0.identifies(current) && $0.providerHome == result.providerHome && UUID(uuidString: $0.beforeID) == id
             }) {
                 result.conversationID = nil
+                result.codexDirectory = nil
             }
             return result
         }.sorted { $0.session.displayedTerminalTitle.localizedStandardCompare($1.session.displayedTerminalTitle) == .orderedAscending }
+        rememberCodexDirectories(observed)
         if useStatusCache, !profileClearOrigins.isEmpty {
             for row in observed where profileClearOrigins[row.id] != nil { finishManualProfileClear(row) }
         }

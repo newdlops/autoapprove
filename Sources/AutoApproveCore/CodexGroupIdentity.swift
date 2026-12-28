@@ -61,7 +61,7 @@ public enum CodexGroupIdentity {
             for index in group.members.indices {
                 let member = group.members[index]
                 guard member.agent == .codex else { continue }
-                if let endpoint = live.first(where: { $0.id == member.runtimeID && $0.session.agent == .codex && $0.session.cwd == member.cwd }),
+                if let endpoint = live.first(where: { $0.id == member.runtimeID && $0.session.agent == .codex && $0.workingDirectory == member.cwd }),
                    let shell = endpoint.tabShell,
                    SessionGroupMatching.permitsIdentityRefresh(member, candidate: endpoint, conversation: endpoint.conversationID.flatMap(UUID.init(uuidString:)), live: live) {
                     result.members[index].tabShell = shell
@@ -70,7 +70,7 @@ public enum CodexGroupIdentity {
                     $0.session.agent == .codex && $0.session.phase != .ended &&
                     $0.conversationID.flatMap(UUID.init(uuidString:)) != nil && $0.providerHome != nil &&
                     (member.providerHome == nil || member.providerHome == $0.providerHome) &&
-                    ((member.runtimeID == $0.id && $0.session.cwd == member.cwd) || (!member.conversationID.isEmpty &&
+                    ((member.runtimeID == $0.id && $0.workingDirectory == member.cwd) || (!member.conversationID.isEmpty &&
                         UUID(uuidString: member.conversationID) == $0.conversationID.flatMap(UUID.init(uuidString:))))
                 }
                 guard candidates.count == 1, let current = candidates.first,
@@ -83,7 +83,7 @@ public enum CodexGroupIdentity {
                 result.members[index].conversationID = uuid.uuidString.lowercased()
                 result.members[index].providerHome = current.providerHome
                 if current.tabShell != nil || member.runtimeID != current.id { result.members[index].tabShell = current.tabShell }
-                result.members[index].cwd = current.session.cwd
+                result.members[index].cwd = current.workingDirectory
                 result.members[index].runtimeID = current.id
             }
             return result
