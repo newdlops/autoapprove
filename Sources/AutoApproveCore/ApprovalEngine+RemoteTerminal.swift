@@ -864,20 +864,22 @@ extension ApprovalEngine {
     func nativeUserInputHasPriority(_ id:String) -> Bool {
         sessions[id].map {AutomationIPC.shared.blocksWrites($0.terminal.title) || nativeKeyboardActivity.hasPriority(terminal:$0.terminal) || testScreens.remoteControl.hasInputPriority(terminal:$0.terminal)} ?? false
     }
-    func nativeUserInputHasPriority(_ id:String,backgroundOnly:Bool) async -> Bool {
+    func nativeUserInputHasPriority(_ id:String,backgroundOnly:Bool, serverCallback:Bool = false) async -> Bool {
         guard let session = sessions[id] else { return false }
         await nativeKeyboardActivity.waitForSample(session.terminal)
         guard backgroundOnly else { return nativeUserInputHasPriority(id) }
-        if AutomationIPC.shared.blocksWrites(session.terminal.title) || testScreens.remoteControl.hasInputPriority(terminal:session.terminal) {return true}
+        if testScreens.remoteControl.hasInputPriority(terminal:session.terminal) { return true }
+        if serverCallback && nativeKeyboardActivity.confirmedBackground(session.terminal) { return false }
+        if AutomationIPC.shared.blocksWrites(session.terminal.title) { return true }
         let keyboard=nativeKeyboardActivity
         return await Task.detached(priority:.userInitiated) {keyboard.hasPriority(terminal:session.terminal,tty:session.tty)}.value
     }
     func userInputHasPriority(_ id:String) -> Bool {
         restartingTerminal(id) || settingSessionPolicy(id) || codexAccountInputHeld(id) || changingGoals.contains(id) || remoteUserInputHasPriority(id) || nativeUserInputHasPriority(id)
     }
-    func userInputHasPriority(_ id:String,backgroundOnly:Bool) async -> Bool {
+    func userInputHasPriority(_ id:String,backgroundOnly:Bool, serverCallback:Bool = false) async -> Bool {
         if restartingTerminal(id) || settingSessionPolicy(id) || codexAccountInputHeld(id) || changingGoals.contains(id) || remoteUserInputHasPriority(id) {return true}
-        let native=await nativeUserInputHasPriority(id,backgroundOnly:backgroundOnly)
+        let native=await nativeUserInputHasPriority(id,backgroundOnly:backgroundOnly,serverCallback:serverCallback)
         return native || restartingTerminal(id) || settingSessionPolicy(id) || codexAccountInputHeld(id) || changingGoals.contains(id) || remoteUserInputHasPriority(id)
     }
     func remoteTerminalObservation(sessionID: String) -> RemoteTerminalObservation {

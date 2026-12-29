@@ -16,6 +16,9 @@ import AutoApproveCore
         let command = arguments.first ?? "help"
         do {
             switch command {
+            case "codex-approval-daemon":
+                guard arguments.count == 1, home == nil else { throw CancellationError() }
+                try await CodexApprovalDaemon.run()
             case ChromeBridge.origin:
                 try ChromeBridge.run(paths: paths)
             case "local-name":

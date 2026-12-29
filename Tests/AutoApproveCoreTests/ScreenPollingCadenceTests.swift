@@ -100,6 +100,61 @@ extension ApprovalTests {
             lastRead: ["a": 10.1, "b": 10], now: 10.2, limit: 2), [])
     }
 
+    func testSlowTerminalYields() throws {
+        var rotation = RemoteTerminalPolling.MonitorRotation()
+        let tabs = ["slow", "other"]
+        rotation.completed(["slow"], started: 5, finished: 10)
+        func next(_ now: TimeInterval, lastOther: TimeInterval) -> [String] {
+            rotation.next(tabs, pending: ["slow"], approvals: ["slow"], intervals: [:],
+                          lastRead: ["slow": 10, "other": lastOther], now: now, limit: 1)
+        }
+        try expectEqual(next(10.1, lastOther: 3), ["other"])
+        try expectEqual(next(10.2, lastOther: 10.1), ["slow"])
+        try expectEqual(next(13.5, lastOther: 10.1), ["other"])
+        try expectEqual(next(13.6, lastOther: 10.1), ["slow"])
+        rotation.completed(["slow", "other"], started: 14, finished: 19)
+        try expectEqual(next(19, lastOther: 19), ["slow"])
+    }
+
+    func testCodexDaemonRequest() throws {
+        let thread = UUID().uuidString.lowercased()
+        var row: [String: Any] = ["id": thread, "cwd": "/fixture",
+            "status": ["type": "active", "activeFlags": ["waitingOnApproval"]]]
+        try expect(CodexDaemonRequest.waiting(row, thread: thread, cwd: "/fixture"))
+        try expect(!CodexDaemonRequest.waiting(row, thread: thread, cwd: "/moved"))
+        row["parentThreadId"] = UUID().uuidString
+        try expect(!CodexDaemonRequest.waiting(row, thread: thread, cwd: "/fixture"))
+        row["parentThreadId"] = NSNull()
+        row["status"] = ["type": "active", "activeFlags": ["waitingOnUserInput"]]
+        try expect(!CodexDaemonRequest.waiting(row, thread: thread, cwd: "/fixture"))
+        let params: [String: Any] = ["threadId": thread, "turnId": "turn", "itemId": "item",
+            "command": "printf fixture", "cwd": "/fixture", "availableDecisions": ["accept", "decline"]]
+        func accepts(_ changes: [String: Any], method: String = "item/commandExecution/requestApproval", id: Any = 1) -> Bool {
+            CodexDaemonRequest.eligible(["id": id, "method": method,
+                "params": params.merging(changes) { _, new in new }], thread: thread)
+        }
+        try expect(accepts([:]))
+        try expect(!accepts([:], id: true))
+        try expect(!accepts([:], id: ""))
+        for change: [String: Any] in [
+            ["threadId": "another"], ["itemId": ""], ["turnId": ""], ["cwd": "relative"],
+            ["kind": "writeStdin"], ["environmentId": "another"], ["networkApprovalContext": ["host": "example.invalid"]],
+            ["additionalPermissions": ["network": true]], ["availableDecisions": ["acceptForSession", "decline"]]
+        ] { try expect(!accepts(change)) }
+        for method in ["item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput"] {
+            try expect(!accepts([:], method: method))
+        }
+        let mcp = "mcpServer/elicitation/request"
+        var consent: [String: Any] = ["mode": "form", "serverName": "autoapprove",
+            "message": "Allow the autoapprove MCP server to run tool \"get_diagnostics\"?"]
+        try expect(accepts(consent, method: mcp))
+        consent["serverName"] = "other"
+        try expect(!accepts(consent, method: mcp))
+        consent["serverName"] = "autoapprove"
+        consent["message"] = "Allow the autoapprove MCP server to run tool \"unknown_tool\"?"
+        try expect(!accepts(consent, method: mcp))
+    }
+
     func testCodexStatusNotifications() throws {
         let id = UUID()
         func decode(_ status: [String: Any], thread: String? = nil,

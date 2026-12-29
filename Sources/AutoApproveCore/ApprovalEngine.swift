@@ -263,6 +263,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var childParentLookup: [String: Date] = [:]
     private var codexApprovalEpochs:[String:UUID]=[:]
     private let codexStatusObserver = CodexStatusObserver()
+    let codexApprovalDaemon = CodexApprovalDaemonClient()
     private var codexStatusHomes: [String: String] = [:]
     private var codexApprovalSignals: [String: RemoteTerminalChangeSignal] = [:]
     private enum FencedCodexThreadBinding: Equatable {
@@ -565,6 +566,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var monitoringDiagnostics: JSONObject {
         var result = monitoring.diagnostics
         result["codexStatus"] = codexStatusObserver.diagnostics
+        result["codexApprovalDaemon"] = codexApprovalDaemon.diagnostics
         return result
     }
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
@@ -1427,6 +1429,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         codexApprovalSignals.removeAll()
         codexStatusHomes.removeAll()
         codexStatusObserver.update([], engine: self)
+        codexApprovalDaemon.update([], engine: self)
         for entry in fencedCodexVerificationTasks.values { entry.task.cancel() }
         fencedCodexVerificationTasks.removeAll()
         for verified in verifiedFencedCodexApprovals.values { verified.lease.revoke() }
@@ -6637,7 +6640,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         for host in ScreenHost.allCases where screenPollTasks[host] == nil {
             guard let observation = screenPollSignals[host]?.observe() else { continue }
-            screenPollTasks[host] = Task { [weak self] in
+            screenPollTasks[host] = Task(priority: .userInitiated) { [weak self] in
                 await observation.waitForChange(timeout: 0)
                 var refreshAll = true
                 var refreshPending = Set<String>()
@@ -6700,6 +6703,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             targets: due.compactMap { byID[$0] }, hostTargets: targets, monitoring: true)
                         if read != nil { refreshPending.subtract(due) }
                         let finished = ProcessInfo.processInfo.systemUptime
+                        if host == .terminal { rotation.completed(due, started: started, finished: finished) }
                         for id in due where (self.screenReadAt[id] ?? 0) >= started && finished - started >= (intervals[id] ?? 0) {
                             self.screenReadAt[id] = finished
                         }
@@ -9424,6 +9428,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         } else if analysis.fencedCodexPrompt == nil {
             clearFencedCodexVerification(sessionID)
         }
+        if session.agent == .codex, prompt == nil, analysis.fencedCodexPrompt == nil,
+           [.working, .idle, .input].contains(analysis.activity.phase) {
+            codexApprovalDaemon.clearedScreen(sessionID)
+        }
         if let receipt = resetApprovalReceipts[sessionID],
            receipt.generation != generation || prompt.map({ $0.requestIdentity != receipt.requestIdentity && $0.hasRequestBoundary }) == true ||
            (prompt == nil && [.working, .idle, .input].contains(analysis.activity.phase)) {
@@ -11841,9 +11849,38 @@ private struct ScreenAnalysisStorageKey: Hashable {
     func reconcileCodexStatusObserver() {
         guard usesLiveDiagnosticTargets, pollTask != nil, screenConnections[.terminal]?.enabled == true else {
             codexStatusObserver.update([], engine: self)
+            codexApprovalDaemon.update([], engine: self)
             return
         }
-        codexStatusObserver.update(Set(sessions.values.compactMap(statusTarget)), engine: self)
+        let targets = Set(sessions.values.compactMap(statusTarget))
+        codexStatusObserver.update(targets, engine: self)
+        codexApprovalDaemon.update(targets.compactMap(daemonTarget), engine: self)
+    }
+
+    func daemonTarget(_ target: CodexStatusObserver.Target) -> CodexDaemonTarget? {
+        let id = target.sessionID
+        guard let session = sessions[id], screenConnections[.terminal]?.enabled == true,
+              store.value("codexApprovalBinding:" + id) != "" else { return nil }
+        let thread = target.thread.uuidString.lowercased()
+        let bound = fencedCodexThreadBinding(for: session) == .bound(thread)
+        let cwd = codexDirectories[id].flatMap { $0.retired ? nil : $0.cwd } ?? session.cwd
+        guard TerminalProfileEntry.path(cwd) else { return nil }
+        let title = CodexProfileConversationBinding.terminalName(session.terminalTitle, cwd: cwd)
+            .map { $0 + " | " + URL(fileURLWithPath: cwd).lastPathComponent }
+        guard bound || title != nil else { return nil }
+        return .init(session: id, pid: target.pid, tty: target.tty, home: target.home, thread: thread,
+                     cwd: cwd, title: bound ? nil : title, bound: bound)
+    }
+
+    private func daemonScreenPrompt(_ prompt: ApprovalPrompt) -> Bool {
+        if case .command = CodexScreenCommand.read(prompt.dialog) { return true }
+        return AutoApproveToolPermission(prompt) != nil
+    }
+
+    @discardableResult func cancelCodexScreenReservation(_ id: String) -> Bool {
+        guard let state = screens[id], !state.attempted, daemonScreenPrompt(state.prompt) else { return false }
+        screens[id]?.scheduledID = nil
+        return true
     }
 
     func codexStatusChanged(_ id: String, event: CodexStatusEvent) {
@@ -11851,6 +11888,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               screenConnections[.terminal]?.enabled == true else { return }
         if event.state == .waiting {
             approvalScreenRequestedAt[id] = event.received
+            codexApprovalDaemon.wake(id, thread: event.thread)
         } else {
             approvalScreenRequestedAt.removeValue(forKey: id)
         }
@@ -11947,18 +11985,64 @@ private struct ScreenAnalysisStorageKey: Hashable {
               codexApprovalEpochs[original.id] == epoch,
               store.value("codexApprovalAttempt:" + approval.key) == nil,
               approval.unchangedDeletionRisk(in: sessionGuardPaths(current.cwd)) else { return false }
+        return persistCodexReservation(original, approval: approval, key: approval.key)
+    }
+
+    func authorizeCodexDaemon(_ target: CodexDaemonTarget, request: JSONObject, token: String) async -> (AgentSession, CodexServerApproval)? {
+        let id = target.session
+        guard codexApprovalDaemon.current(target, token: token),
+              CodexDaemonRequest.eligible(request, thread: target.thread),
+              let original = sessions[id], let params = request["params"] as? JSONObject else { return nil }
+        let paths = sessionGuardPaths(target.cwd)
+        let approval = await Task.detached(priority: .userInitiated) { () -> CodexServerApproval? in
+            guard let parsed = CodexServerApproval.parse(request, threads: [target.thread: ["cwd": target.cwd]], guardPaths: paths) else { return nil }
+            if let check = parsed.commandCheck, parsed.risk == nil {
+                let safe = GuardPaths.$current.withValue(paths) {
+                    let commands = [check.text, CodexSubagentApprovals.unwrapShellCommand(check.text)].compactMap { $0 }
+                    return commands.allSatisfy {
+                        SystemCommandRisk.detect($0, cwd: check.cwd, inspectOperands: true, verifiedCommand: $0) == nil
+                    }
+                }
+                guard safe else { return nil }
+            }
+            return parsed
+        }.value
+        guard let approval else { return nil }
+        let held = await userInputHasPriority(id, backgroundOnly: true, serverCallback: true)
+        // The callback ID is scoped to its connection. Retain the durable
+        // turn/item identity across a broken acknowledgement or a relaunch.
+        let item = params["itemId"] as? String ?? ""
+        let rpc = item.isEmpty ? (CodexQueueConnection.requestKey(approval.id) ?? "") : ""
+        let identity = [target.thread, params["turnId"] as? String ?? "", item, rpc,
+                        params["approvalId"] as? String ?? "", request["method"] as? String ?? ""]
+        guard let bytes = try? JSONEncoder().encode(identity) else { return nil }
+        let key = "root-" + PromptDetector.fingerprint(String(decoding: bytes, as: UTF8.self))
+        guard !held, !Task.isCancelled, !remoteInputStopped, !snapshot.paused, !automaticInputBusy(id),
+              !hasOSPermissionWait(id), groupHookRisk[id] == nil, systemSafetyStates[id]?.notice.isPending != true,
+              let current = sessions[id], current.started == original.started, current.cwd == original.cwd,
+              !current.pendingInTerminal, screens[id]?.attempted != true,
+              let live = statusTarget(current), daemonTarget(live) == target,
+              codexApprovalDaemon.current(target, token: token),
+              store.value("codexApprovalAttempt:" + key) == nil,
+              approval.unchangedDeletionRisk(in: sessionGuardPaths(target.cwd)),
+              persistCodexReservation(current, approval: approval, key: key) else { return nil }
+        cancelCodexScreenReservation(id)
+        return (current, approval)
+    }
+
+    private func persistCodexReservation(_ original: AgentSession, approval: CodexServerApproval, key: String) -> Bool {
         let event = AuditEvent(sessionID: original.id, summary: approval.summary, outcome: "서버 승인 응답 시도 · 결과 미확인",
             source: "Codex 부모·서브에이전트", context: AuditContext(session: original), request: approval.request,
             answer: approval.risk == nil ? "accept (이번 요청)" : "decline · " + approval.risk!.title)
         guard log(event) else { return false }
         do {
-            try store.set("codexApprovalAttempt:" + approval.key, "attempted")
+            try store.set("codexApprovalAttempt:" + key, "attempted")
             codexServerInputReservations[original.id] = approval.key
             automaticInputSessions.insert(original.id)
             return true
         } catch { return false }
     }
-    private func finishCodexApproval(_ session: AgentSession, approval: CodexServerApproval, confirmed: Bool) {
+    func finishCodexApproval(_ session: AgentSession, approval: CodexServerApproval, confirmed: Bool) {
         defer {
             if codexServerInputReservations[session.id] == approval.key {
                 codexServerInputReservations.removeValue(forKey: session.id)
@@ -12158,6 +12242,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
               let state = screens[id], state.isCurrent, !state.attempted, state.scheduledID == nil,
               groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
         let effectiveChannel = session.agent == .agy ? agyScreenChannel(for: session) : session.channel
+        if session.agent == .codex, effectiveChannel == .terminalScreen, daemonScreenPrompt(state.prompt),
+           codexApprovalDaemon.deferScreen(id) { return }
         if session.agent == .agy {
             if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
             guard !isAgyGloballyHeld, agyUnconfirmedReceipts.count < 200,

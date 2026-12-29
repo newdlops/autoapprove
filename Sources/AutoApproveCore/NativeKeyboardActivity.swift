@@ -182,6 +182,14 @@ public struct NativeKeyboardActivity:Sendable {
         return activeTTY == tty && frontmostBundle() == bundle
     }
 
+    /// Server callbacks do not write to Terminal. A fresh focus observation
+    /// can exclude it even if an unrelated Apple event has timed out.
+    func confirmedBackground(_ terminal: TerminalKind) -> Bool {
+        guard let sample = sampler?.sample(), let id = ScreenHost(kind: terminal)?.bundleID else { return false }
+        if let bundle = sample.bundle { return !bundle.isEmpty && !Self.keyboardHost(bundle, matches: terminal) }
+        return sample.backgroundBundles.contains(id)
+    }
+
     public func hasPriority(terminal:TerminalKind,tty:String) -> Bool {
         if sampler != nil && AutomationIPC.shared.blocksWrites(terminal.title) {
             holdCounts.record(.writesBlocked)

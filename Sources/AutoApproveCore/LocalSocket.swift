@@ -80,7 +80,7 @@ public final class SocketConnection: @unchecked Sendable {
     /// Long-lived bridge and hook waits share readiness notifications instead of
     /// occupying one blocking worker per connection. Writes retain their existing
     /// all-bytes-sent result; no approval or input is queued or replayed here.
-    fileprivate func startReceiving(on queue: DispatchQueue,
+    func startReceiving(on queue: DispatchQueue,
                                     handler: @escaping (JSONObject, SocketConnection) -> Void,
                                     disconnected: @escaping (String) -> Void) {
         lock.lock(); defer { lock.unlock() }

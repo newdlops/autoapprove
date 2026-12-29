@@ -190,12 +190,25 @@ public enum RemoteTerminalPolling {
     /// Alternate with normal batches under load, even at a batch limit of one.
     package struct MonitorRotation {
         private var servedApproval = false
+        private var slowUntil: [String: TimeInterval] = [:]
 
         package init() {}
 
-        package mutating func next(_ ids: [String], pending: Set<String>, approvals: Set<String>,
+        package mutating func completed(_ ids: [String], started: TimeInterval, finished: TimeInterval) {
+            guard ids.count == 1, let id = ids.first else { return }
+            let duration = finished - started
+            slowUntil[id] = duration >= 1.5 ? finished + min(duration, 3) : nil
+        }
+
+        package mutating func next(_ all: [String], pending: Set<String>, approvals: Set<String>,
                                    intervals: [String: TimeInterval], lastRead: [String: TimeInterval],
                                    now: TimeInterval, limit: Int) -> [String] {
+            // Avoid immediately retrying a slow, repeatedly signalled tab
+            // ahead of its neighbours. Never delay the sole due target.
+            slowUntil = slowUntil.filter { $0.value > now && all.contains($0.key) }
+            let others = all.filter { slowUntil[$0] == nil }
+            let ids = !slowUntil.isEmpty && (others.contains(where: pending.contains) ||
+                !dueTargets(others, intervals: intervals, lastRead: lastRead, now: now).isEmpty) ? others : all
             let waiting = ids.filter { approvals.contains($0) }
             let ready = Set(waiting.filter { pending.contains($0) }).union(dueTargets(waiting, intervals: intervals, lastRead: lastRead, now: now))
             if let id = ready.min(by: { (lastRead[$0] ?? -.infinity, $0) < (lastRead[$1] ?? -.infinity, $1) }) {
