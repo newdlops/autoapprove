@@ -9,7 +9,8 @@ public enum ChromeBridge {
     public static func install(helper: String) throws -> URL {
         let fm = FileManager.default
         guard fm.isExecutableFile(atPath: helper),
-              let source = Bundle.module.url(forResource: "ChromeBridge", withExtension: nil) else {
+              let source = Bundle.main.resourceURL?.appendingPathComponent("AutoApprove_AutoApproveCore.bundle/ChromeBridge"),
+              fm.fileExists(atPath: source.appendingPathComponent("manifest.json").path) else {
             throw AppError.message("패키지에서 Chrome 확장 또는 연결 도구를 찾지 못했습니다.")
         }
         let paths = AppPaths()
