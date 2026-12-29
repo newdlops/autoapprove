@@ -650,6 +650,67 @@ extension ApprovalTests {
         }
     }
 
+    @MainActor func testResumedCodexClearKeepsTabProof() async throws {
+        let fixture = GroupClearFixture(leader: .claude)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-clear-tab-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let home = directory.appendingPathComponent("home").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let records = ProcessDiscovery.parse("""
+        105001 1 fixture501 105001 105001 Wed Oct 28 12:00:00 2026 /fixture/claude
+        105002 105004 fixture502 105002 105002 Wed Oct 28 12:00:00 2026 /fixture/codex
+        105004 1 fixture502 105004 105002 Wed Oct 28 11:00:00 2026 /bin/zsh
+        """)
+        let sessions = records.filter { $0.agent == .codex || $0.agent == .claude }.map { record -> AgentSession in
+            var session = AgentSession(id: record.key, agent: record.agent!, pid: record.pid, started: record.started,
+                tty: "/dev/" + record.tty, cwd: "/project", terminal: .iterm)
+            if record.agent == .codex { session.terminalTitle = "Fixture | project" }
+            return session
+        }
+        let old = fixture.id(1), tab = UUID()
+        var db: OpaquePointer?
+        try expectEqual(sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, archived INTEGER);
+            INSERT INTO threads VALUES('\(old)','Fixture','/project',0);
+            """
+        try expectEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { rows in
+            rows.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: fixture.id(0), status: "idle") }
+        }, processReader: { records }, screenAdapters: [.iterm: adapter], codexGroupReader: { _ in
+            guard fixture.counts()[1] > 0 else { return nil }
+            return .init(threadID: fixture.id(1), database: home.appendingPathComponent("state.sqlite").path)
+        }, codexGroupEnvironment: { _ in ["CODEX_HOME": home.path, "ITERM_SESSION_ID": tab.uuidString] },
+           isolateByDefault: true, singleProcessReader: { pid in records.filter { $0.pid == pid } }, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.processArgumentsReader = { _ in ["codex", "--remote", "unix://", "resume", old] }
+        engine.codexDirectoryReader = {
+            .init(connected: { pid, path in pid == 105002 && path == home.path },
+                  read: { _, _ in ["id": old, "source": "cli", "cwd": "/project", "name": "Fixture", "status": ["type": "idle"]] },
+                  loaded: { _ in [old] })
+        }
+        engine.updateDiscovery(sessions, records: records)
+        await engine.connectScreenHost(.iterm)
+        let live = try await engine.sessionGroupSessions()
+        let members = sessions.compactMap { session in live.first { $0.id == session.id }?.member }
+        try expectEqual(members.count, 2)
+        try expectEqual(members[1].conversationID, old)
+        try expectEqual(members[1].tabShell?.terminalSessionID, tab)
+        let group = SessionGroup(name: "bound tab", members: members, leaderMemberID: members[0].id)
+        let store = SessionGroupStore(directory: directory)
+        try store.save([group])
+        let result = try await engine.mcpAction(["owner": UUID().uuidString, "sessionID": sessions[0].id, "tool": "clear_group_member",
+            "memberID": members[1].id.uuidString, "groupID": group.id.uuidString, "requestID": UUID().uuidString, "waitSeconds": 10])
+        try expectEqual(result["status"] as? String, "completed", String(describing: result))
+        try expectEqual(fixture.counts(), [0,1,0])
+        try expectEqual(fixture.queries(), 0, "The server and original tab already verify the resumed thread")
+        try expectEqual(try store.load()[0].members[1].conversationID, fixture.id(1))
+    }
+
     @MainActor func testMCPMemberClearBackgroundStatusModal() async throws {
         final class Modal: @unchecked Sendable {
             let fixture = GroupClearFixture(leader: .claude)
@@ -660,8 +721,9 @@ extension ApprovalTests {
             private var operations: [String] = []
             private var missingSnapshot = false
             private var contended = false
+            private var partialOverview = false
             var trace: [String] { lock.withLock { operations } }
-            var restored: Bool { lock.withLock { page == nil && missingSnapshot && contended } }
+            var restored: Bool { lock.withLock { page == nil && missingSnapshot && partialOverview && contended } }
             var workerTTY: String { "/dev/" + fixture.records[1].tty }
             func read(_ tty: String) throws -> String? {
                 try lock.withLock {
@@ -670,6 +732,10 @@ extension ApprovalTests {
                     if !missingSnapshot {
                         missingSnapshot = true
                         return nil
+                    }
+                    if !partialOverview, page.contains("Model:") {
+                        partialOverview = true
+                        return header + footer
                     }
                     // Lose the first read of the new ID, after /clear and the
                     // second left arrow. Recover by reading the same page.

@@ -358,9 +358,11 @@ extension ApprovalEngine {
                 return frame
             }
             func codexProcessID() async throws -> String? {
+                // A PID-only read omits the parent shell. The directory proof
+                // needs both records to verify the original Terminal tab UUID.
                 guard current.agent == .codex,
-                      let live = try await readSessionGroupSessions(runtimeID: current.id, reconcile: false, useStatusCache: false).first,
-                      live.session.started == target.started, live.session.tty == target.tty, live.session.cwd == target.cwd,
+                      let live = try await readSessionGroupSessions(selectedIDs: [current.id], reconcile: false, useStatusCache: false).first,
+                      target.identifies(live.session),
                       live.providerHome == target.providerHome, !live.providerIdentityAmbiguous, live.codexIdentityFromMCP != true,
                       let id = live.conversationID, let uuid = UUID(uuidString: id),
                       groupStatusIdentities[current.id]?.contradictedRollout != uuid else { return nil }
@@ -415,7 +417,7 @@ extension ApprovalEngine {
                               bound.home == target.providerHome, let thread = bound.conversationID,
                               thread == UUID(uuidString: target.savedID) {
                         id = thread.uuidString.lowercased()
-                    } else if current.agent == .codex, processID == nil, let named = await groupNamedConversation(current),
+                    } else if current.agent == .codex, processID == nil, let named = await groupNamedConversation(current, checkResumeTitle: true),
                               named.home == target.providerHome, UUID(uuidString: named.id) == UUID(uuidString: target.savedID) {
                         id = named.id
                     } else if current.agent == .claude || current.agent == .agy, let live = try await readSessionGroupSessions(runtimeID: current.id, reconcile: false, useStatusCache: false).first, !live.providerIdentityAmbiguous, let fresh = live.conversationID { id = fresh }

@@ -627,13 +627,25 @@ extension ApprovalEngine {
             guard latest.streamID == frame.streamID else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
             return latest
         }
-        if page == .overview {
+        // The header, tabs and footer can paint before the body in an
+        // occluded tab. Wait for that same modal, without resending /status.
+        var displayed = page
+        if !restoreOverview, displayed == .other || displayed == .session(nil) {
+            for _ in 0..<12 {
+                current = try await nextFrame()
+                guard let next = CodexStatusIdentity.modalPage(current.screen) else {
+                    throw AppError.message("조회 중 상태 화면이 바뀌었습니다.")
+                }
+                displayed = next
+                if next == .overview || CodexStatusIdentity.visibleModalSessionID(current.screen) != nil { break }
+            }
+        }
+        if displayed == .overview {
             try await key(.left)
             for _ in 0..<12 {
                 current = try await nextFrame()
                 let next = CodexStatusIdentity.modalPage(current.screen)
                 if next == nil || CodexStatusIdentity.visibleModalSessionID(current.screen) != nil { break }
-                if !backgroundModal, next != .overview { break }
             }
         }
         let id = CodexStatusIdentity.visibleModalSessionID(current.screen)

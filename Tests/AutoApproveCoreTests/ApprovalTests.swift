@@ -1129,6 +1129,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: status recovery leader dismisses only visible Codex status", tests.testLeaderDismissesOnlyVisibleStatus),
             ("Session groups: member interrupt protects Codex and Antigravity composers and targets one tab", tests.testGroupInterruptInput),
             ("Session groups: background member clear verifies both Codex status modals without focus", tests.testMCPMemberClearBackgroundStatusModal),
+            ("Session groups: resumed Codex clear keeps the parent shell and verified tab without status input", tests.testResumedCodexClearKeepsTabProof),
             ("Session groups: background member clear keys require an exact modal and original tab", tests.testBackgroundStatusKeysRequireOriginalModal),
             ("Session groups: background member clear recognizes compact Codex warnings without accepting drafts", tests.testGroupClearCompactWarningFooter),
             ("Session groups: completed clear restores only matching queued assignments after restart", tests.testCompletedGroupClearRestoresQueue),
