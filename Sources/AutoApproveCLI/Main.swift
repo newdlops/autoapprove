@@ -16,6 +16,8 @@ import AutoApproveCore
         let command = arguments.first ?? "help"
         do {
             switch command {
+            case ChromeBridge.origin:
+                try ChromeBridge.run(paths: paths)
             case "local-name":
                 guard arguments.count == 2, ["status","apply"].contains(arguments[1]) else {throw AppError.message("autoapprove local-name status 또는 apply를 사용해주세요.")}
                 if arguments[1] == "apply" {try LocalDashboardAddress.applySystem()}

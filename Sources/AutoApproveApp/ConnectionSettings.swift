@@ -10,6 +10,8 @@ import AutoApproveCore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var busy = false
+    @State private var chromeStatus = "연결 확인 전"
+    @State private var chromeBusy = false
     @State private var helperAvailable = false
     @State private var agyInstalled = AgyHookInstaller.isInstalled()
     @State private var notice: String?
@@ -195,6 +197,34 @@ import AutoApproveCore
                                 .help("Claude 설정에서 AutoApprove가 추가한 훅을 제거합니다. 다른 훅은 유지합니다.")
                         }
                         Text("앱이 꺼져 있으면 원래 Claude 승인 흐름을 따릅니다.").font(.caption)
+                    }
+                    Divider()
+                    section("Chrome · Codex", icon: "globe", status: chromeStatus) {
+                        Text("허용한 사이트에서 Codex가 대화별 그룹에 백그라운드 탭을 엽니다.")
+                        HStack {
+                            Button("Chrome 확장 설치…") {
+                                do {
+                                    let folder = try ChromeBridge.install(helper: helper)
+                                    NSWorkspace.shared.activateFileViewerSelecting([folder])
+                                    chromeStatus = "설치 파일 준비 완료 · Chrome에서 폴더를 선택하세요."
+                                } catch { chromeStatus = error.localizedDescription }
+                            }.disabled(!helperAvailable || chromeBusy)
+                            .help(helperAvailable ? "연결 도구를 등록하고 Finder에서 확장 폴더를 표시합니다." : "패키징된 앱에서 설치할 수 있습니다.")
+                            Button("연결 확인") {
+                                chromeBusy = true
+                                chromeStatus = "확장 응답을 기다리는 중…"
+                                Task {
+                                    do {
+                                        try await Task.detached { try ChromeBridge.check() }.value
+                                        chromeStatus = "Chrome 확장 연결됨"
+                                    } catch { chromeStatus = error.localizedDescription }
+                                    chromeBusy = false
+                                }
+                            }.disabled(chromeBusy)
+                        }
+                        Text("chrome://extensions 에서 개발자 모드를 켜고 ‘압축해제된 확장 프로그램을 로드합니다’를 눌러 ChromeBridge 폴더를 선택하세요. 업데이트할 때는 확장을 새로고침하세요.")
+                            .font(.caption).textSelection(.enabled)
+                        Text("사용할 사이트에서 확장 아이콘을 눌러 접근을 허용하세요. 다시 누르면 해제됩니다.").font(.caption)
                     }
                     Divider()
                     section("VS Code·Cursor", icon: "chevron.left.forwardslash.chevron.right", status: engine.snapshot.health.vscode) {

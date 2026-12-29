@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "AutoApprove • Codex",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1HLokLIU7lmtM0si0KEdLEI4XMihWHUolmEomIjOUKEQfzXMAayZkgDU+V1NprtYk3EQtBbZMYiMD7wO92u0XCp1IRgwSgYc0/KToOSTo+MOkGCaARylR0xjXyKCF6ebsSyai9gK3QOc8HecICEwR4FkJ8cUHxL1DzUS+QFssoj6QSwyCvOJcLXeU9Ub/utXzt/xgr0sKc+f2E5Sz1UtsUQEFnpUsrcZNhNiq7CnPwQKg5TC7XiuB597BgGloOdtLmDbEHsQFQOtMRGLLWd1p8/2C8cqE1U5mBOgK5ZkkUQioO/KetRCo9OiPh9d6rE7IML4BsFGHwkExg1dZp1VowIDAQAB",
+  "description": "현재 사이트에서 아이콘을 눌러 Codex 작업 탭의 접근을 허용하거나 해제합니다.",
+  "action": {
+    "default_title": "이 사이트에서 Codex 접근 허용 또는 해제"
+  },
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "nativeMessaging",
+    "tabGroups",
+    "alarms"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
+}

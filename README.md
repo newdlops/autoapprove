@@ -913,3 +913,7 @@ node scripts/screen-integration-check.mjs .build/release/autoapprove --race
 Claude 훅 설치는 `~/.claude/settings.json`을 먼저 백업하고 기존 설정과 훅을 보존합니다. 앱의 훅 제거 버튼은 AutoApprove 항목만 제거합니다. 앱이 꺼져 있거나 2초 내 응답하지 않으면 훅은 원래 승인 흐름을 유지합니다.
 
 구조와 범위는 [DESIGN.md](DESIGN.md), 실제 검증 결과는 [VALIDATION.md](VALIDATION.md)에 기록합니다.
+
+### Chrome 작업 탭
+
+[Chrome 확장 설치와 Codex 전용 탭 그룹 사용법](docs/CHROME_BRIDGE.md)
