@@ -19,9 +19,10 @@ extension ApprovalEngine {
         guard groupMCPIdentities[owner] != nil || groupMCPIdentities.count < 1024 else { return }
         if invalidatedGroupConversationIDs[runtime]?.contains(id) == true { return }
         if let receipt = groupStatusIdentities[runtime], receipt.matches(session, home: home), receipt.contradictedRollout == id { return }
-        if let issued = groupClearOperations?.lazy.flatMap(\.targets).first(where: {
-            $0.phase == "issued" && $0.runtimeID == runtime && $0.providerHome == home
-        }), let before = UUID(uuidString: issued.beforeID) {
+        if let issued = groupClearOperations?.reversed().lazy.flatMap(\.targets).first(where: {
+            $0.identifies(session) && $0.providerHome == home
+        }), issued.phase == "issued" || (issued.phase == "needs_review" && issued.issuedAt != nil && issued.afterID == nil),
+           let before = UUID(uuidString: issued.beforeID) {
             guard id != before else { return }
             groupMCPIdentities = groupMCPIdentities.filter {
                 $0.value.runtimeID != runtime || $0.value.conversationID != before
@@ -750,7 +751,7 @@ extension ApprovalEngine {
         guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
         // Maintenance may inspect the old rollout to confirm or retry an issued clear.
         // Published metadata must never advertise it as the current conversation.
-        let issuedClears = useStatusCache ? (groupClearOperations ?? []).flatMap(\.targets).filter { $0.phase == "issued" } : []
+        let issuedClears = (groupClearOperations ?? []).flatMap(\.targets).filter { $0.phase == "issued" }
         let observed = rows.compactMap { observation, environment -> SessionGroupLiveSession? in
             guard let current = sessions[observation.id], current.phase != .ended, !isBackgroundGroupSession(current),
                   current.pid == observation.session.pid, current.started == observation.session.started,
@@ -808,7 +809,7 @@ extension ApprovalEngine {
                 }
             }
             applyCodexDirectory(to: &result, original: observation.session)
-            if let id = result.conversationID.flatMap(UUID.init(uuidString:)), isRetiredCodexConversation(current.id, id: id) || issuedClears.contains(where: {
+            if let id = result.conversationID.flatMap(UUID.init(uuidString:)), isRetiredCodexConversation(current.id, id: id) || useStatusCache && issuedClears.contains(where: {
                 $0.identifies(current) && $0.providerHome == result.providerHome && UUID(uuidString: $0.beforeID) == id
             }) {
                 result.conversationID = nil
@@ -816,12 +817,19 @@ extension ApprovalEngine {
             }
             return result
         }.sorted { $0.session.displayedTerminalTitle.localizedStandardCompare($1.session.displayedTerminalTitle) == .orderedAscending }
-        rememberCodexDirectories(observed)
+        // An uncached verification can still see the predecessor during a
+        // write. Keep it out of the directory used by the session list.
+        rememberCodexDirectories(observed.filter { row in
+            !issuedClears.contains { $0.identifies(row.session) && $0.providerHome == row.providerHome }
+        })
         if useStatusCache, !profileClearOrigins.isEmpty {
             for row in observed where profileClearOrigins[row.id] != nil { finishManualProfileClear(row) }
         }
         guard reconcile else { return observed }
         let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
+        if useStatusCache, runtimeID == nil, selectedIDs == nil {
+            try resumeDelayedGroupClears(saved, live: observed, sources: rows.map { $0.0 })
+        }
         let available = saved.filter { !groupClearActive($0.id) }
         let codex = Dictionary(uniqueKeysWithValues: CodexGroupIdentity.refreshed(available, live: observed).map { ($0.id, $0) })
         var refreshed = saved.map { codex[$0.id] ?? $0 }

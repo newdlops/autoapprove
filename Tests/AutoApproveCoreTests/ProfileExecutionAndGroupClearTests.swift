@@ -22,6 +22,7 @@ private final class GroupClearFixture: @unchecked Sendable {
     private let lock = NSLock()
     var records: [ProcessRecord]
     private var ids: [String]
+    private var heldRegistryID: String?
     private var screens: [String]
     private var clears = [0, 0, 0]
     private var statusReads = [0, 0, 0]
@@ -45,6 +46,8 @@ private final class GroupClearFixture: @unchecked Sendable {
         self.loseFirstReply = loseFirstReply
     }
     func id(_ index: Int) -> String { lock.lock(); defer { lock.unlock() }; return ids[index] }
+    func holdWorkerRegistry(_ hold: Bool) { lock.withLock { heldRegistryID = hold ? ids[1] : nil } }
+    func workerRegistryID() -> String { lock.withLock { heldRegistryID ?? ids[1] } }
     func counts() -> [Int] { lock.lock(); defer { lock.unlock() }; return clears }
     func queries() -> Int { lock.lock(); defer { lock.unlock() }; return statusReads.reduce(0,+) }
     func setLabel(_ target: ScreenTarget, _ label: TerminalTabLabel) throws -> String {
@@ -496,6 +499,84 @@ extension ApprovalTests {
     }
 
 #if DEBUG
+    @MainActor func testCompletedGroupClearRestoresQueue() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-clear-restart-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let paths = AppPaths(directory: directory)
+        try paths.prepare()
+        let fixture = GroupClearFixture(leader: .claude)
+        let sessions = fixture.records.prefix(2).map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid,
+            started: $0.started, tty: "/dev/" + $0.tty, cwd: "/project", terminal: .iterm) }
+        let old = fixture.id(1), next = UUID().uuidString.lowercased()
+        let parent = SessionGroupLiveSession(session: sessions[0], conversationID: fixture.id(0), providerHome: nil).member
+        let row = SessionGroupLiveSession(session: sessions[1], conversationID: old, providerHome: "/fixture/home")
+        var worker = row.member
+        var target = SessionGroupClearTarget(member: worker, live: row)
+        target.phase = "completed"; target.issuedAt = Date(); target.afterID = next
+        worker.conversationID = next
+        let group = SessionGroup(name: "restored", members: [parent,worker], leaderMemberID: parent.id)
+        let job = SessionGroupClearOperation(id: UUID(), groupID: group.id, callerMemberID: parent.id, targets: [target])
+        try SessionGroupStore(directory: directory).save([group])
+        var queue = SessionGroupOrchestration()
+        func reservation(_ id: String, _ request: UUID) -> SessionGroupOrchestration.Queued {
+            var task = SessionGroupAssignment(groupID: group.id, workerMemberID: worker.id, parentMemberID: parent.id,
+                workerSessionID: row.id, parentSessionID: sessions[0].id, task: "fixture")
+            task.workerConversationID = id
+            return .init(assignment: task, parentConversation: parent.conversationID, waitingForClear: request)
+        }
+        let other = UUID()
+        queue.queue = [reservation(next, job.id), reservation(old, job.id), reservation(next, other), reservation(UUID().uuidString, job.id)]
+        let ledger = try AuditStore(path: paths.database)
+        try ledger.set("sessionGroupClearOperations", String(decoding: JSONEncoder().encode([job]), as: UTF8.self))
+        try ledger.set(SessionGroupOrchestration.storeKey, String(decoding: JSONEncoder().encode(queue), as: UTF8.self))
+        let engine = try ApprovalEngine(paths: paths, processReader: { fixture.records }, codexGroupReader: { record in
+            guard record.key == sessions[1].id else { return nil }
+            return .init(threadID: old, database: "/fixture/home/state.sqlite")
+        }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] }, isolateByDefault: true)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: fixture.records)
+        let items = try engine.groupOrchestration().queue ?? []
+        try expectEqual(items.map(\.waitingForClear), [nil,nil,other,job.id])
+        try expectEqual(items.prefix(2).compactMap { $0.assignment.workerConversationID }, [next,next])
+        try expectEqual(try await engine.sessionGroupSessions().first { $0.id == row.id }?.conversationID, next)
+        try expectEqual(engine.codexDirectories[row.id]?.id, UUID(uuidString: next))
+        try expectEqual(engine.groupConversationStarts[row.id]?.id, next)
+        try expectEqual(try engine.loadGroupClears(), [job])
+    }
+
+    @MainActor func testDelayedGroupClearProof() async throws {
+        for agent in [AgentKind.codex, .agy] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-clear-proof-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { [] }, isolateByDefault: true)
+            defer { engine.stop() }
+            let session = AgentSession(id: "process:8822:fixture", agent: agent, pid: 8822, started: "fixture",
+                tty: "/dev/fixture", cwd: "/project", terminal: .iterm)
+            let old = UUID().uuidString, next = UUID().uuidString
+            var row = SessionGroupLiveSession(session: session, conversationID: old, providerHome: "/fixture/home")
+            let member = row.member
+            let group = SessionGroup(name: "proof", members: [member])
+            var target = SessionGroupClearTarget(member: member, live: row)
+            target.issuedAt = Date(); target.phase = "needs_review"; target.processVerifiedBefore = true
+            let job = SessionGroupClearOperation(id: UUID(), groupID: group.id, callerMemberID: member.id, targets: [target])
+            try engine.saveGroupClears([job])
+            row.conversationID = next
+            try engine.resumeDelayedGroupClears([group], live: [row], sources: [])
+            var ambiguous = row; ambiguous.providerIdentityAmbiguous = true
+            try engine.resumeDelayedGroupClears([group], live: [ambiguous], sources: [row])
+            var changed = row; changed.session.tty = "/dev/other"
+            try engine.resumeDelayedGroupClears([group], live: [changed], sources: [changed])
+            var duplicate = row; duplicate.session.id = "process:8823:other"
+            try engine.resumeDelayedGroupClears([group], live: [row,duplicate], sources: [row,duplicate])
+            try expectEqual(try engine.loadGroupClears(), [job], "Cached, ambiguous or replaced sessions cannot settle an old write")
+            try engine.resumeDelayedGroupClears([group], live: [row], sources: [row])
+            let resumed = try engine.loadGroupClears().first
+            try expectEqual(resumed?.id, job.id)
+            try expectEqual(resumed?.targets.first?.phase, "issued")
+            try expectEqual(resumed?.targets.first?.beforeID, member.conversationID)
+        }
+    }
+
     func testGroupClearCompactWarningFooter() throws {
         for hint in ["← for agents               ⚠ 1 · f2", "← for agents              ⚠ 1 warning · f2 to view"] {
             let ready = "› Ask Codex to do anything\ngpt-5.4 default · ~\n" + hint
@@ -1148,6 +1229,64 @@ extension ApprovalTests {
         try expectEqual(try await engine.mcpAction(args)["newConversationID"] as? String, after)
         try expectEqual(fixture.counts(), [0,1,0])
         try expectEqual(fixture.queries(), 0, "Bound thread evidence on both sides needs no status commands")
+    }
+
+    @MainActor func testDelayedGroupClearIdentity() async throws {
+        let fixture = GroupClearFixture(leader: .codex, loseFirstReply: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-delayed-clear-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessions = fixture.records.prefix(2).map { AgentSession(id: $0.key, agent: $0.agent!, pid: $0.pid,
+            started: $0.started, tty: "/dev/" + $0.tty, cwd: "/project", terminal: .iterm) }
+        let adapter = ScreenHostAdapter(screens: { targets in
+            .init(screens: targets.map { .init(tty: $0.tty, contents: fixture.screen($0.tty)) })
+        }, approve: { _,_,_ in .missingTarget }, reveal: { _ in nil }, input: { try fixture.send($0, $3) })
+        let paths = AppPaths(directory: directory)
+        let engine = try ApprovalEngine(paths: paths, claudeRegistryReader: { records in
+            records.filter { $0.agent == .claude }.map {
+                .init(processID: $0.key, kind: "interactive", sessionID: fixture.workerRegistryID(), status: "idle")
+            }
+        }, processReader: { fixture.records }, screenAdapters: [.iterm: adapter], codexGroupReader: { record in
+            guard record.key == sessions[0].id else { return nil }
+            return .init(threadID: fixture.id(0), database: "/fixture/home/state.sqlite")
+        }, isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        engine.groupClearInterval = 0.5
+        engine.updateDiscovery(sessions, records: fixture.records)
+        await engine.connectScreenHost(.iterm)
+        let rows = try await engine.sessionGroupSessions()
+        let members = sessions.compactMap { s in rows.first { $0.id == s.id }?.member }
+        try expectEqual(members.count, 2)
+        let store = SessionGroupStore(directory: directory)
+        let group = SessionGroup(name: "late registry", members: members, leaderMemberID: members[0].id)
+        try store.save([group])
+        let request = UUID().uuidString
+        func call(_ tool: String, _ wait: Int) async throws -> JSONObject {
+            try await engine.mcpAction(["tool": tool, "owner": UUID().uuidString, "sessionID": sessions[0].id,
+                "groupID": group.id.uuidString, "memberID": members[1].id.uuidString,
+                "requestID": request, "waitSeconds": wait])
+        }
+        fixture.holdWorkerRegistry(true)
+        _ = try await call("clear_group_member", 0)
+        for _ in 0..<150 where fixture.counts()[1] == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        try expectEqual(fixture.counts(), [0,1,0])
+        try await Task.sleep(for: .milliseconds(120))
+        try expectEqual(try await call("get_group_clear_status", 0)["status"] as? String, "running",
+                        "Saving a probe must not spend all three attempts at once")
+        try expectEqual(try await call("get_group_clear_status", 5)["status"] as? String, "needs_review")
+        try expectEqual(try store.load().first?.members.last?.conversationID, members[1].conversationID)
+        fixture.draft(1, enabled: true)
+        fixture.holdWorkerRegistry(false)
+        let next = fixture.id(1)
+        let receipt = try await call("get_group_clear_status", 5)
+        try expectEqual(receipt["status"] as? String, "completed", String(describing: receipt))
+        try expectEqual(receipt["newConversationID"] as? String, next)
+        try expectEqual(try await call("clear_group_member", 0)["newConversationID"] as? String, next)
+        try expectEqual(try store.load().first?.members.last?.conversationID, next)
+        let verified = try await engine.sessionGroupSessions().first { $0.id == sessions[1].id }
+        try expectEqual(verified?.conversationID, next)
+        try expectEqual(verified?.session.providerID, next)
+        try expectEqual(fixture.counts(), [0,1,0], "Delayed metadata must not repeat the clear")
+        try expectEqual(fixture.queries(), 0)
     }
 
     @MainActor func testGroupClearSelectedMemberOnlyAndRequestScope() async throws {

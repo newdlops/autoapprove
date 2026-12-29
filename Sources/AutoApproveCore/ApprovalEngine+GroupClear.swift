@@ -225,11 +225,57 @@ extension ApprovalEngine {
         if values[ji].targets[ti] == target { return }
         values[ji].targets[ti] = target; try saveGroupClears(values)
     }
+
+    /// A registry/rollout can appear after the initial probes. Reopen only
+    /// verification of the last write on that exact terminal, never its input.
+    func resumeDelayedGroupClears(_ groups: [SessionGroup], live: [SessionGroupLiveSession],
+                                  sources: [SessionGroupLiveSession]) throws {
+        var jobs = try loadGroupClears()
+        var seen = Set<String>(), changed = false
+        for ji in jobs.indices.reversed() {
+            for ti in jobs[ji].targets.indices {
+                var target = jobs[ji].targets[ti]
+                guard seen.insert(target.runtimeID).inserted, target.phase == "needs_review",
+                      target.afterID == nil, let issued = target.issuedAt,
+                      let row = live.first(where: { $0.id == target.runtimeID }),
+                      target.identifies(row.session), target.providerHome == row.providerHome,
+                      !row.providerIdentityAmbiguous, let next = row.conversationID.flatMap(UUID.init(uuidString:)),
+                      next != UUID(uuidString: target.beforeID), next != UUID(uuidString: target.savedID),
+                      let group = groups.first(where: { $0.id == jobs[ji].groupID }),
+                      let member = group.members.first(where: { $0.id == target.memberID }),
+                      member.runtimeID == row.id, member.providerHome == nil || member.providerHome == row.providerHome,
+                      [target.savedID, target.beforeID, next.uuidString].contains(where: { UUID(uuidString: $0) == UUID(uuidString: member.conversationID) }),
+                      SessionGroupMatching.permitsIdentityRefresh(member, candidate: row, conversation: next, live: live),
+                      !group.members.contains(where: { $0.id != member.id && $0.agent == member.agent &&
+                          ($0.runtimeID == row.id || UUID(uuidString: $0.conversationID) == next) }) else { continue }
+                // A cached status, directory, or saved group UUID is not a new observation.
+                let source = sources.first { $0.id == row.id }
+                let processChanged = source?.conversationID.flatMap(UUID.init(uuidString:)) == next &&
+                    (row.session.agent != .codex || target.processVerifiedBefore != nil)
+                let mcp = groupMCPIdentity(for: row.session, home: row.providerHome)
+                guard processChanged || (row.session.agent == .codex && mcp?.conversationID == next &&
+                    (mcp?.receivedAt ?? .distantPast) >= issued) else { continue }
+                target.phase = "issued"
+                target.identityAttempts = 0
+                // Only Codex can need an asynchronous settings restore. Other
+                // CLIs re-read the registry before committing on the next pass.
+                if row.session.agent == .codex { target.afterID = next.uuidString.lowercased() }
+                target.retryLeaderClearIfUnchanged = false
+                target.detail = "새 세션 ID를 확인해 기존 초기화 요청을 마무리합니다."
+                jobs[ji].targets[ti] = target
+                changed = true
+            }
+        }
+        if changed {
+            try saveGroupClears(jobs)
+            scheduleGroupClears()
+        }
+    }
+
     func scheduleGroupClears() {
         // An empty inventory on startup does not establish that the original
         // processes exited. Resume only after a successful discovery snapshot.
         guard groupClearDiscoveryReady, groupClearTask == nil, !remoteInputStopped else { return }
-        let observation = groupClearChanges.observe(initiallyPending: false)
         groupClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             while !Task.isCancelled, let self, !self.remoteInputStopped {
@@ -242,6 +288,13 @@ extension ApprovalEngine {
                         }
                     }
                 }
+                // Saving an attempt wakes receipt readers. It must not also consume
+                // the next attempt before the CLI has published its new identity.
+                guard self.groupClearOperations?.contains(where: { !$0.done }) == true else {
+                    self.groupClearTask = nil
+                    return
+                }
+                let observation = self.groupClearChanges.observe(initiallyPending: false)
                 await observation.waitForChange(timeout: self.groupClearInterval)
             }
         }
@@ -439,8 +492,9 @@ extension ApprovalEngine {
                 if target.identityAttempts >= 3 { target.phase = "needs_review"; target.detail = "새 ID를 확인하지 못했습니다. /clear는 다시 보내지 않습니다. 원래 터미널에서 세션 ID를 갱신해주세요." }
                 try saveGroupClearTarget(job.id, target); return
             }
-            guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id], latest.pid == target.pid, latest.started == target.started, latest.tty == target.tty else { return }
-            try await finishGroupClear(job, target: target, current: current, newID: newID)
+            guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id],
+                  latest.phase != .ended, target.identifies(latest) else { return }
+            try await finishGroupClear(job, target: target, current: latest, newID: newID)
         } catch is ClearModelPending { return } catch {
             if let failure = error as? RemoteHTTPError, failure.diagnostics?["delivery"] == "not_started",
                failure.diagnostics?["reason"] == "terminal_focus" || failure.diagnostics?["retryable"] == "true" {
@@ -498,9 +552,15 @@ extension ApprovalEngine {
                 }
             }
         }
+        guard !Task.isCancelled, !remoteInputStopped, let latest = sessions[current.id], latest.phase != .ended,
+              target.identifies(latest), latest.terminal == current.terminal,
+              latestMemberClear(groupID: job.groupID, memberID: target.memberID)?.job.id == job.id else {
+            throw ClearModelPending()
+        }
         try commitMembership?()
         let groupStore = SessionGroupStore(directory: paths.directory), saved = try groupStore.load()
         guard let latestMember = saved.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
+              latestMember.agent == current.agent, latestMember.providerHome == nil || latestMember.providerHome == target.providerHome,
               latestMember.runtimeID == nil || latestMember.runtimeID == target.runtimeID,
               [target.savedID, target.beforeID, newID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: latestMember.conversationID) }) else { throw AppError.message("ID 확인 중 그룹 연결이 바뀌어 덮어쓰지 않았습니다.") }
         var updated = saved
@@ -508,37 +568,47 @@ extension ApprovalEngine {
             for mi in updated[gi].members.indices {
                 let value = updated[gi].members[mi]
                 guard value.agent == current.agent, value.runtimeID == target.runtimeID || (value.id == target.memberID && updated[gi].id == job.groupID),
-                      value.providerHome == nil || target.providerHome == nil || value.providerHome == target.providerHome,
-                      (value.id == target.memberID && updated[gi].id == job.groupID) || UUID(uuidString: value.conversationID) == UUID(uuidString: target.beforeID) else { continue }
+                      value.providerHome == nil || value.providerHome == target.providerHome,
+                      (value.id == target.memberID && updated[gi].id == job.groupID) ||
+                        [target.beforeID, target.savedID].contains(where: { UUID(uuidString: $0) == UUID(uuidString: value.conversationID) }) else { continue }
                 updated[gi].members[mi].conversationID = newID
                 updated[gi].members[mi].runtimeID = target.runtimeID
+                updated[gi].members[mi].providerHome = target.providerHome
+                if let directory = codexDirectories[current.id], directory.id == next, !directory.retired,
+                   directory.home == target.providerHome {
+                    updated[gi].members[mi].cwd = directory.cwd
+                } else if current.agent != .codex {
+                    updated[gi].members[mi].cwd = latest.cwd
+                }
             }
         }
         if updated != saved { try groupStore.save(updated, expected: saved) }
-        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID, home: target.providerHome,
-                                                               contradictedRollout: UUID(uuidString: target.beforeID))
+        target.afterID = newID
+        guard let member = updated.first(where: { $0.id == job.groupID })?.members.first(where: { $0.id == target.memberID }),
+              let live = recordClearedConversation(target, member: member, at: Date()) else {
+            throw AppError.message("초기화 결과를 저장하는 동안 원래 터미널 연결이 바뀌었습니다.")
+        }
         var state = try groupOrchestration()
         for group in updated {
-            for member in group.members where member.runtimeID == current.id && member.conversationID == newID {
-                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id, previous: target.beforeID, current: newID, savedID: target.savedID)
+            for member in group.members where member.runtimeID == current.id && member.agent == current.agent &&
+                member.providerHome == target.providerHome && UUID(uuidString: member.conversationID) == next {
+                state.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: current.id,
+                                             previous: target.beforeID, current: newID, savedID: target.savedID, request: job.id)
             }
         }
         try saveGroupOrchestration(state)
-        groupConversationStarts[current.id] = (newID.lowercased(), Date())
-        clearFencedCodexVerification(current.id)
-        groupConnectionObservation = nil
         if target.observedManualClear != true, target.memberID == job.callerMemberID, updated.first(where: { $0.id == job.groupID })?.isLeader(target.memberID) == true,
            let handoff = target.leaderHandoffPrompt() {
             _ = try groupMailbox().enqueue(groupID: job.groupID, senderID: target.memberID, recipientID: target.memberID,
                 kind: .notice, text: handoff, sourceKey: "leaderHandoff:" + newID.lowercased(), priority: .urgent)
         }
         target.retryModelAt = nil
-        target.afterID = newID; target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
+        target.phase = "completed"; target.detail = "초기화와 새 세션 ID 갱신을 확인했습니다."
         try saveGroupClearTarget(job.id, target)
-        autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
-                                    previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID, restoredSettings: restoredSettings)
+        autosaveClearedConversation(live, previous: [target.beforeID, target.savedID], groupID: job.groupID,
+                                    memberID: target.memberID, restoredSettings: restoredSettings)
         lastQueueScan = .distantPast
-        refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
+        publish(); refreshSessionGroupBadges(); scheduleGroupMailboxDelivery(); scheduleGroupDelivery()
     }
 
     func groupModelSettings(_ groups: [SessionGroup], observed: [SessionGroupLiveSession]) async -> [String: SessionGroupModelSettings] {

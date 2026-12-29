@@ -188,13 +188,16 @@ public struct SessionGroupOrchestration: Codable, Equatable {
         }
     }
     /// Move only unsent reservations pinned to the conversation this clear actually replaced.
-    mutating func rebindQueuedAfterClear(groupID: UUID, memberID: UUID, runtime: String, previous: String, current: String, savedID: String? = nil) {
+    mutating func rebindQueuedAfterClear(groupID: UUID, memberID: UUID, runtime: String, previous: String, current: String,
+                                         savedID: String, request: UUID, recovering: Bool = false) {
         guard var items = queue, let old = UUID(uuidString: previous) else { return }
         for index in items.indices where items[index].assignment.groupID == groupID {
+            if recovering && items[index].waitingForClear != request { continue }
             let assignment = items[index].assignment
             if assignment.workerMemberID == memberID, assignment.workerSessionID == runtime,
                let bound = assignment.workerConversationID.flatMap(UUID.init(uuidString:)),
-               bound == old || (items[index].waitingForClear != nil && bound == savedID.flatMap(UUID.init(uuidString:))) {
+               bound == old || (items[index].waitingForClear != nil && bound == UUID(uuidString: savedID)) ||
+               (items[index].waitingForClear == request && bound == UUID(uuidString: current)) {
                 items[index].assignment.workerConversationID = current
                 items[index].waitingForClear = nil
                 items[index].hold = nil

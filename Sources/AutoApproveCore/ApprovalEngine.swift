@@ -409,6 +409,55 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var profileClearReads: [String: Task<Void, Never>] = [:]
     var profileStore: TerminalProfileStore { TerminalProfileStore(directory: paths.directory.appendingPathComponent("session-profiles")) }
 
+    /// Publish the verified replacement to the same runtime that owned the
+    /// write. A new conversation does not grant a new approval binding.
+    func recordClearedConversation(_ target: SessionGroupClearTarget, member: SessionGroupMember,
+                                   at: Date) -> SessionGroupLiveSession? {
+        let runtime = target.runtimeID
+        guard let current = sessions[runtime], current.phase != .ended, target.identifies(current),
+              let next = target.afterID.flatMap(UUID.init(uuidString:)),
+              let old = UUID(uuidString: target.beforeID), old != next,
+              member.runtimeID == runtime, member.agent == current.agent,
+              member.providerHome == nil || member.providerHome == target.providerHome,
+              UUID(uuidString: member.conversationID) == next else { return nil }
+        let id = next.uuidString.lowercased()
+        let previous = Set([target.beforeID, target.savedID].compactMap(UUID.init(uuidString:)))
+        if current.agent == .codex {
+            profileConversationQueries.removeValue(forKey: runtime)
+            profileConversations.removeValue(forKey: runtime)
+            if let thread = questionThreadBySession[runtime].flatMap(UUID.init(uuidString:)), previous.contains(thread) {
+                questionThreadBySession.removeValue(forKey: runtime)
+            }
+            if let origin = profileClearOrigins[runtime], let uuid = UUID(uuidString: origin.id), previous.contains(uuid) {
+                profileClearOrigins.removeValue(forKey: runtime)
+                profileClearReads.removeValue(forKey: runtime)?.cancel()
+            }
+            groupMCPIdentities = groupMCPIdentities.filter {
+                $0.value.runtimeID != runtime || $0.value.home != target.providerHome || $0.value.conversationID != old
+            }
+        } else if current.providerID == nil || current.providerID.flatMap(UUID.init(uuidString:)).map({ previous.contains($0) }) == true {
+            if current.agent == .agy, current.providerID != id {
+                pruneAgyCleanSessions(forSessionID: runtime, preservingConversationID: id)
+                revokeAgyLease(runtime)
+            }
+            sessions[runtime]?.providerID = id
+        }
+        let session = sessions[runtime] ?? current
+        var live = SessionGroupLiveSession(session: session, conversationID: id, providerHome: target.providerHome)
+        live.tabShell = member.tabShell
+        if let directory = codexDirectories[runtime], directory.id == next, !directory.retired,
+           directory.home == target.providerHome {
+            live.codexDirectory = directory
+        }
+        groupStatusIdentities[runtime] = GroupStatusIdentity(session: session, conversationID: id, home: target.providerHome,
+                                                             contradictedRollout: old)
+        groupConversationStarts[runtime] = (id, at)
+        groupConnectionObservation = nil
+        clearFencedCodexVerification(runtime)
+        rememberCodexDirectories([live])
+        return live
+    }
+
     func autosaveClearedConversation(_ live: SessionGroupLiveSession, previous: [String],
                                             groupID: UUID? = nil, memberID: UUID? = nil, at: Date = Date(),
                                             restoredSettings: TerminalProfileExecutionSettings? = nil) {
@@ -7629,20 +7678,30 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let jobs = try? loadGroupClears() {
                 // A resumed Codex process can still advertise its pre-clear rollout on app restart.
                 let saved = (try? SessionGroupStore(directory: paths.directory).load()) ?? []
+                var restored = Set<String>()
+                var reservations = try? groupOrchestration()
                 for job in jobs.reversed() {
-                    guard let group = saved.first(where: { $0.id == job.groupID }) else { continue }
-                    for target in job.targets where target.phase == "completed" && groupStatusIdentities[target.runtimeID] == nil {
-                        guard let current = sessions[target.runtimeID], target.identifies(current),
-                              let newID = target.afterID, let uuid = UUID(uuidString: newID),
+                    for target in job.targets where restored.insert(target.runtimeID).inserted {
+                        let at = target.issuedAt ?? job.createdAt
+                        guard target.phase == "completed", groupStatusIdentities[target.runtimeID] == nil,
+                              let group = saved.first(where: { $0.id == job.groupID }),
                               let member = group.members.first(where: { $0.id == target.memberID }),
-                              member.runtimeID == current.id, member.providerHome == target.providerHome,
-                              UUID(uuidString: member.conversationID) == uuid else { continue }
-                        groupStatusIdentities[current.id] = GroupStatusIdentity(session: current, conversationID: newID,
-                            home: target.providerHome, contradictedRollout: UUID(uuidString: target.beforeID))
-                        autosaveClearedConversation(.init(session: current, conversationID: newID, providerHome: target.providerHome),
+                              member.providerHome == target.providerHome,
+                              let next = target.afterID.flatMap(UUID.init(uuidString:)),
+                              !isRetiredCodexConversation(target.runtimeID, id: next),
+                              codexDirectories[target.runtimeID].map({ $0.id == next || $0.id == UUID(uuidString: target.beforeID) }) ?? true,
+                              sessions[target.runtimeID]?.providerID.flatMap(UUID.init(uuidString:)).map({ $0 == next || $0 == UUID(uuidString: target.beforeID) }) ?? true,
+                              let live = recordClearedConversation(target, member: member, at: at) else { continue }
+                        reservations?.rebindQueuedAfterClear(groupID: group.id, memberID: member.id, runtime: live.id,
+                            previous: target.beforeID, current: member.conversationID, savedID: target.savedID,
+                            request: job.id, recovering: true)
+                        autosaveClearedConversation(live,
                                                     previous: [target.beforeID, target.savedID], groupID: job.groupID, memberID: target.memberID,
-                                                    at: target.issuedAt ?? job.createdAt)
+                                                    at: at)
                     }
+                }
+                if let reservations, reservations != groupOrchestrationCache {
+                    try? saveGroupOrchestration(reservations)
                 }
                 if jobs.contains(where: { !$0.done }) { scheduleGroupClears() }
             }
