@@ -146,6 +146,7 @@ extension ApprovalTests {
         }
         let mcp = "mcpServer/elicitation/request"
         var consent: [String: Any] = ["mode": "form", "serverName": "autoapprove",
+            "requestedSchema": ["type": "object", "properties": [:]],
             "message": "Allow the autoapprove MCP server to run tool \"get_diagnostics\"?"]
         try expect(accepts(consent, method: mcp))
         consent["serverName"] = "other"

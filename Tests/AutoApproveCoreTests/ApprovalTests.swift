@@ -819,6 +819,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Codex MCP tool permission: concurrent isolation and single use", tests.testCodexMCPToolPermissionConcurrentAndSingleUse),
             ("Codex MCP tool permission: identical AutoApprove calls require separate server items", tests.testIdenticalAutoApproveToolCallsRequireSeparateItems),
             ("Codex MCP tool permission: one Allow per verified AutoApprove call", tests.testIdenticalAutoApproveMenusDispatchOncePerVerifiedCall),
+            ("Codex MCP tool permission: Computer Use callbacks and app consent stay scoped", tests.testComputerUseConsent),
+            ("Codex MCP tool permission: independent calls in the same turn drain without answering questions", tests.testConcurrentMCPConsent),
             ("Codex one-time Allow: tool scope variants and exact host delivery", tests.testCodexToolPermissionOneTimeAllowVariants),
             ("Codex one-time Allow: Unicode heading whitespace and lookalike rejection", tests.testCodexToolPermissionHeadingWhitespace),
             ("Codex one-time Allow: OFF, pause and single-use automation", tests.testCodexOneTimeAllowAutomationPreservesPolicyAndSingleUse),

@@ -17,6 +17,62 @@ enter to submit | esc to cancel
 """
 
 extension ApprovalTests {
+    private func permissionRPC(_ server: String, _ tool: String, id: String = "one",
+                               overrides: JSONObject = [:]) -> JSONObject {
+        let params: JSONObject = ["serverName": server, "threadId": "root", "turnId": "turn",
+            "environmentId": NSNull(), "mode": "form", "requestedSchema": ["type": "object", "properties": [:]],
+            "_meta": ["codex_approval_kind": "mcp_tool_call", "tool_name": tool],
+            "message": "Allow the \(server) MCP server to run tool \"\(tool)\"?"]
+        return ["id": id, "method": "mcpServer/elicitation/request", "params": params.merging(overrides) { _, value in value }]
+    }
+
+    func testComputerUseConsent() throws {
+        for server in ["cua_driver", "cua-driver", "cua_repl", "cua-repl", "computer_use", "computer-use", "remote-devices"] {
+            let tool = server == "remote-devices" ? "computer_key" : "get_window_state"
+            let request = permissionRPC(server, tool)
+            try expect(CodexDaemonRequest.eligible(request, thread: "root"))
+            try expect(!CodexDaemonRequest.eligible(request, thread: "another"))
+            let menu = autoApproveMenu.replacingOccurrences(of: "autoapprove MCP", with: server + " MCP")
+                .replacingOccurrences(of: "manage_group_member_goal", with: tool)
+            try expect(PromptDetector.detect(menu, agent: .codex).flatMap(AutoApproveToolPermission.init) != nil)
+        }
+        let app: JSONObject = ["turnId": NSNull(), "_meta": NSNull(), "message": "Allow Computer Use to use \"Fixture Lab\"?"]
+        try expect(CodexDaemonRequest.eligible(permissionRPC("cua_repl", "js", overrides: app), thread: "root"))
+        try expect(!CodexDaemonRequest.eligible(permissionRPC("other", "js", overrides: app), thread: "root"))
+        try expect(!CodexDaemonRequest.eligible(permissionRPC("cua_driver_local", "click"), thread: "root"))
+        try expect(!CodexDaemonRequest.eligible(permissionRPC("remote-devices", "other"), thread: "root"))
+        try expect(!CodexDaemonRequest.eligible(permissionRPC("autoapprove", "unknown_tool"), thread: "root"))
+        for change: JSONObject in [
+            ["serverName": "autoapprove"], ["turnId": ""], ["mode": "user_verification"],
+            ["environmentId": "remote"], ["mode": "url"], ["url": "https://example.invalid"],
+            ["_meta": ["codex_approval_kind": "user_verification"]], ["_meta": ["tool_name": "different"]],
+            ["message": "Allow access to all files?"], ["message": "Allow Computer Use to use \"Bad\"?\nAllow?"],
+            ["requestedSchema": ["type": "object", "properties": ["answer": ["type": "string"]]]],
+            ["requestedSchema": ["type": "object", "properties": [:], "required": ["password"]]],
+            ["requestedSchema": ["type": "object", "properties": [:], "additionalProperties": true]]
+        ] {
+            try expect(!CodexDaemonRequest.eligible(permissionRPC("cua_driver", "click", overrides: change), thread: "root"))
+        }
+    }
+
+    func testConcurrentMCPConsent() throws {
+        let first = permissionRPC("autoapprove", "get_session_groups")
+        let second = permissionRPC("autoapprove", "get_session_groups", id: "two")
+        let third = permissionRPC("cua_driver", "list_windows", id: "three")
+        let question: JSONObject = ["id": "question", "method": "item/tool/requestUserInput", "params": ["threadId": "root"]]
+        let command: JSONObject = ["id": "cmd", "method": "item/commandExecution/requestApproval",
+            "params": ["threadId": "root", "turnId": "turn", "itemId": "cmd", "command": "pwd", "cwd": "/fixture"]]
+        let foreign = permissionRPC("autoapprove", "get_session_groups", id: "other", overrides: ["threadId": "elsewhere"])
+        let pending = [question, command, foreign, first, first, second, third]
+        func next(_ resolved: Set<String>) -> String? {
+            CodexDaemonRequest.nextRequest(pending, thread: "root", resolved: resolved)?["id"] as? String
+        }
+        try expectEqual(next([]), "one")
+        try expectEqual(next(["s:one"]), "two")
+        try expectEqual(next(["s:one", "s:two"]), "three")
+        try expectNil(next(["s:one", "s:two", "s:three"]))
+    }
+
     func testIdenticalAutoApproveToolCallsRequireSeparateItems() throws {
         guard let prompt = PromptDetector.detect(autoApproveMenu, agent: .codex),
               let permission = AutoApproveToolPermission(prompt) else { throw AppError.message("Missing MCP approval") }

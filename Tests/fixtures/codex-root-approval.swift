@@ -9,6 +9,7 @@ import Foundation
         let id = UUID(uuidString: CommandLine.arguments[3])!
         let cwd = CommandLine.arguments[4]
         let named = CommandLine.arguments[5] == "named"
+        let count = Int(CommandLine.arguments[6])!
         guard let record = try ProcessDiscovery.read(pid: pid).first(where: { $0.pid == pid && $0.agent == .codex && $0.isForeground }),
               CodexServerLocation.connectedHome(pid: pid, hints: [home]) == home else { throw AppError.message("Missing test PTY") }
         let root = URL(fileURLWithPath: home).deletingLastPathComponent()
@@ -40,7 +41,16 @@ import Foundation
             thread: target.thread, cwd: cwd, title: nil, bound: true)
         client.update([target, duplicate], engine: engine)
         guard client.diagnostics["targets"] as? Int == 0 else { throw AppError.message("Ambiguous owner") }
-        // No app refresh, no CLI input and no observer wake. Only the worker's
+        let observer = CodexStatusObserver()
+        defer { observer.update([], engine: engine) }
+        if count > 1, let source = engine.statusTarget(session) {
+            observer.update([source], engine: engine)
+            while observer.diagnostics["verifiedTargets"] as? Int != 1 {
+                guard Date().timeIntervalSince(start) < 5 else { throw AppError.message("Missing live status observer") }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        // For the named case there is no app refresh or observer wake. Only the worker's
         // timer can recover after this simulated in-progress input is released.
         if named { engine.remoteInputSessions.insert(session.id) }
         client.update([target], engine: engine)
@@ -52,9 +62,13 @@ import Foundation
                     try await Task.sleep(for: .milliseconds(40))
                     continue
                 }
+                if count > 1, stats["confirmed"] as? Int == 1, Date().timeIntervalSince(start) < 10 {
+                    try await Task.sleep(for: .milliseconds(20))
+                    continue
+                }
                 print(String(decoding: try JSONSerialization.data(withJSONObject: stats), as: UTF8.self))
                 fflush(stdout)
-                guard stats["confirmed"] as? Int == 1, stats["requests"] as? Int == (named ? 2 : 1),
+                guard stats["confirmed"] as? Int == count, stats["requests"] as? Int == count + (named ? 1 : 0),
                       !engine.automaticInputBusy(session.id), client.deferScreen(session.id) else { exit(2) }
                 client.update([], engine: engine)
                 return

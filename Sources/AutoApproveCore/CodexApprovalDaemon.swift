@@ -44,11 +44,11 @@ package enum CodexDaemonRequest {
     package static func eligible(_ object: JSONObject, thread: String) -> Bool {
         guard let request = object["id"], CodexQueueConnection.requestKey(request) != nil,
               (request as? String)?.isEmpty != true,
-              let params = object["params"] as? JSONObject, params["threadId"] as? String == thread,
-              let turn = params["turnId"] as? String, !turn.isEmpty else { return false }
+              let params = object["params"] as? JSONObject, params["threadId"] as? String == thread else { return false }
         switch object["method"] as? String {
         case "item/commandExecution/requestApproval":
-            guard let item = params["itemId"] as? String, !item.isEmpty,
+            guard let turn = params["turnId"] as? String, !turn.isEmpty,
+                  let item = params["itemId"] as? String, !item.isEmpty,
                   params["kind"] == nil || params["kind"] as? String == "command",
                   params["environmentId"] == nil || params["environmentId"] as? String == "local",
                   params["additionalPermissions"] == nil || params["additionalPermissions"] is NSNull,
@@ -59,15 +59,28 @@ package enum CodexDaemonRequest {
                 return (choices as? [Any])?.contains { $0 as? String == "accept" } == true
             }
             return true
-        case "mcpServer/elicitation/request":
-            guard params["serverName"] as? String == "autoapprove", params["mode"] as? String == "form",
-                  let text = params["message"] as? String else { return false }
-            // The server approval parser also validates the empty form schema.
-            let prefix = "Allow the autoapprove MCP server to run tool \""
-            guard text.hasPrefix(prefix), text.hasSuffix("\"?") else { return false }
-            let tool = String(text.dropFirst(prefix.count).dropLast(2))
-            return AutoApproveMCPServer.tools.contains { $0["name"] as? String == tool }
+        case CodexMCPConsent.method:
+            // An MCP-initiated app permission may have no associated turn.
+            // The verified waiting root and original RPC ID are still mandatory.
+            guard params["turnId"] == nil || params["turnId"] is NSNull ||
+                  (params["turnId"] as? String)?.isEmpty == false else { return false }
+            return CodexMCPConsent.supported(params)
         default: return false
+        }
+    }
+
+    package static func nextRequest(_ pending: [JSONObject], thread: String, resolved: Set<String>) -> JSONObject? {
+        var seen = Set<String>()
+        let requests = pending.filter { item in
+            guard let id = item["id"], let key = CodexQueueConnection.requestKey(id),
+                  let params = item["params"] as? JSONObject, params["threadId"] as? String == thread,
+                  !resolved.contains(key) else { return false }
+            return seen.insert(key).inserted
+        }
+        // A batch may contain parallel tool calls and human questions. Respond
+        // to just one exact callback, then re-read the live state for the next.
+        return requests.first {
+            (requests.count == 1 || $0["method"] as? String == CodexMCPConsent.method) && eligible($0, thread: thread)
         }
     }
 
@@ -90,15 +103,8 @@ package enum CodexDaemonRequest {
         if connection.pendingRequests.isEmpty { try connection.collectRequests() }
         let fresh = try read()
         guard waiting(fresh, thread: target.thread, cwd: target.cwd) else { return "idle" }
-        var seen = Set<String>()
-        let requests = connection.pendingRequests.filter { item in
-            guard let id = item["id"], let key = CodexQueueConnection.requestKey(id),
-                  let params = item["params"] as? JSONObject, params["threadId"] as? String == target.thread,
-                  !connection.resolvedRequests.contains(key) else { return false }
-            return seen.insert(key).inserted
-        }
-        guard requests.count == 1, let request = requests.first,
-              eligible(request, thread: target.thread), let id = request["id"],
+        guard let request = nextRequest(connection.pendingRequests, thread: target.thread, resolved: connection.resolvedRequests),
+              let id = request["id"],
               let key = CodexQueueConnection.requestKey(id),
               let data = try? JSONSerialization.data(withJSONObject: request), data.count < 1_000_000 else { return "screen" }
         guard target.matchesProcess(peer: peer), let result = authorize(request) else { return "held" }

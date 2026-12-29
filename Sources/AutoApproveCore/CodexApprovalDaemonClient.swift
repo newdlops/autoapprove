@@ -9,6 +9,7 @@ import Foundation
         let token = UUID().uuidString
         var expires: TimeInterval?
         var reservation: (AgentSession, CodexServerApproval)?
+        var mcp = false
         var followUp = false
         var waitingScreen = false
         init(_ target: CodexDaemonTarget) { self.target = target }
@@ -171,6 +172,7 @@ import Foundation
         guard let request = packet["request"] as? JSONObject, job.expires == nil,
               let expires = packet["expires"] as? TimeInterval, let engine else { return }
         job.expires = expires
+        job.mcp = request["method"] as? String == CodexMCPConsent.method
         counters["requests", default: 0] += 1
         var reply: JSONObject = ["op": "decision", "token": token]
         if let reservation = await engine.authorizeCodexDaemon(job.target, request: request, token: token) {
@@ -186,6 +188,8 @@ import Foundation
         guard jobs[id] === job else { return }
         jobs.removeValue(forKey: id)
         counters[state, default: 0] += 1
+        let mcpConfirmed = job.mcp && state == "confirmed"
+        if mcpConfirmed { counters["mcpConfirmed", default: 0] += 1 }
         let current = targets[id] == job.target
         let now = ProcessInfo.processInfo.systemUptime
         if current {
@@ -202,7 +206,9 @@ import Foundation
             engine?.finishCodexApproval(session, approval: approval, confirmed: state == "confirmed")
             if current { engine?.requestApprovalScreen(session) }
         }
-        if current && job.followUp && socket != nil {
+        // Several MCP calls can share a waitingOnApproval edge. A fresh read
+        // after each acknowledgement drains them without replaying an answer.
+        if current && (job.followUp || mcpConfirmed) && socket != nil {
             check(id)
         } else if current && state != "held" && job.reservation == nil && job.waitingScreen {
             engine?.scheduleScreenApproval(id)

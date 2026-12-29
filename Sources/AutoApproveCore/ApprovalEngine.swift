@@ -11874,7 +11874,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func daemonScreenPrompt(_ prompt: ApprovalPrompt) -> Bool {
         if case .command = CodexScreenCommand.read(prompt.dialog) { return true }
-        return AutoApproveToolPermission(prompt) != nil
+        return CodexMCPConsent.isScreenPrompt(prompt)
     }
 
     @discardableResult func cancelCodexScreenReservation(_ id: String) -> Bool {

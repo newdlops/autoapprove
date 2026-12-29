@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, mkdir, writeFile, rm, stat, copyFile, chmod} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, readFile, rm, stat, copyFile, chmod} from 'node:fs/promises';
 import http from 'node:http';
 import {createRequire} from 'node:module';
 import path from 'node:path';
@@ -12,7 +12,8 @@ import {coreLinkArguments, coreSwiftObjects} from './swift-core-link.mjs';
 
 const WS = createRequire(import.meta.url)(process.env.AUTOAPPROVE_WEBSOCKET_MODULE || 'ws');
 const build = path.resolve('.build/debug');
-const bins = process.argv.slice(2);
+const mcp = process.argv.includes('--mcp');
+const bins = process.argv.slice(2).filter(arg => arg !== '--mcp');
 assert.ok(bins.length);
 const scratch = await mkdtemp('/private/tmp/aa-helper-');
 async function stop(child) {
@@ -24,7 +25,8 @@ async function stop(child) {
   if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
 }
 
-async function exercise(bin, route) {
+async function exercise(bin, route, service, tool, mode = 'prompt') {
+  const count = service === 'autoapprove' ? 2 : 1;
   const version = execFileSync(bin, ['--version'], {encoding: 'utf8'}).trim();
   const root = await mkdtemp('/private/tmp/aa-root-');
   const home = root + '/home', sock = home + '/app-server-control/app-server-control.sock';
@@ -34,12 +36,20 @@ async function exercise(bin, route) {
   };
   let server, tui, ws, helper, posts = 0, request, resolved = 0, completed = false, ran = false;
   const model = http.createServer(async (req, res) => {
-    for await (const chunk of req) {}
+    let body = '';
+    for await (const chunk of req) body += chunk;
     posts++;
-    const item = posts === 1 ? {
+    const tools = (JSON.parse(body).tools || []).flatMap(t => t.type === 'namespace' ?
+      (t.tools || []).map(x => ({...x, namespace:t.name})) : [t]);
+    const spec = service && tools.find(x => x.name?.includes(tool));
+    if (service && posts <= count) assert.ok(spec, 'Missing fixture tool ' + tool);
+    const item = posts <= count ? (service ? {
+      type: 'function_call', id: 'fixture-tool-' + posts, call_id: 'owned-' + posts, name:spec.name,
+      ...(spec.namespace ? {namespace:spec.namespace} : {}), arguments:'{}'
+    } : {
       type: 'function_call', id: 'fixture-tool', call_id: 'owned', name: 'exec_command',
       arguments: JSON.stringify({cmd: 'printf ROOT_APPROVAL_OK', sandbox_permissions: 'require_escalated', justification: 'Owned test'})
-    } : {id: 'fixture-done', type: 'message', role: 'assistant', status: 'completed', content: [{type: 'output_text', text: 'done'}]};
+    }) : {id: 'fixture-done', type: 'message', role: 'assistant', status: 'completed', content: [{type: 'output_text', text: 'done'}]};
     res.writeHead(200, {'Content-Type': 'text/event-stream'});
     for (const event of [
       {type: 'response.created', response: {id: 'owned-' + posts, status: 'in_progress', output: []}},
@@ -61,6 +71,11 @@ async function exercise(bin, route) {
     model.listen(0, '127.0.0.1');
     await once(model, 'listening');
     await writeFile(home + '/config.toml', 'model="fixture-model"\nmodel_provider="fixture"\napproval_policy="on-request"\nsandbox_mode="read-only"\ncheck_for_update_on_startup=false\n[model_providers.fixture]\nname="Fixture"\nbase_url="http://127.0.0.1:' + model.address().port + '/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[analytics]\nenabled=false\n');
+    if (service) {
+      const args = [path.resolve('Tests/fixtures/codex-approval-mcp.mjs'), tool, mode, root + '/receipts'];
+      await writeFile(home + '/config.toml', '\n[mcp_servers.' + service + ']\ncommand=' + JSON.stringify(process.execPath) +
+        '\nargs=' + JSON.stringify(args) + '\ndefault_tools_approval_mode="' + (mode === 'app' ? 'approve' : 'prompt') + '"\n', {flag:'a'});
+    }
     for (const name of ['owned-server', 'codex']) {
       await copyFile(bin, root + '/' + name);
       await chmod(root + '/' + name, 0o700);
@@ -73,7 +88,7 @@ async function exercise(bin, route) {
     const calls = new Map();
     ws.on('message', bytes => {
       const m = JSON.parse(bytes);
-      if (m.method === 'item/commandExecution/requestApproval') request = m;
+      if (m.method === (service ? 'mcpServer/elicitation/request' : 'item/commandExecution/requestApproval')) request = m;
       if (m.method === 'serverRequest/resolved' && request && m.params.requestId === request.id) resolved++;
       if (m.method === 'item/completed' && m.params.item?.type === 'commandExecution') {
         ran = m.params.item.status === 'completed' && m.params.item.aggregatedOutput?.includes('ROOT_APPROVAL_OK');
@@ -110,22 +125,26 @@ async function exercise(bin, route) {
       buffer = lines.pop();
       for (const line of lines) display = (display + Buffer.from(JSON.parse(line).bytes, 'base64').toString()).slice(-100000);
     });
-    await until(() => display.includes('proceed'), 'approval in the owned PTY');
+    await until(() => display.includes(service ? 'Allow' : 'proceed'), 'approval in the owned PTY');
     const cli = execFileSync('/usr/bin/pgrep', ['-P', String(tui.pid), '-x', 'codex'], {encoding: 'utf8'}).trim();
     assert.match(cli, /^\d+$/);
     const {thread: waiting} = await rpc('thread/read', {threadId: thread.id, includeTurns: false});
     assert.ok(waiting.status.activeFlags?.includes('waitingOnApproval'));
-    helper = spawn(scratch + '/AutoApproveApp', [home, cli, thread.id, waiting.cwd, route], {env, cwd: root, stdio: ['ignore', 'pipe', 'inherit']});
+    helper = spawn(scratch + '/AutoApproveApp', [home, cli, thread.id, waiting.cwd, route, String(count)], {env, cwd: root, stdio: ['ignore', 'pipe', 'inherit']});
     let output = '';
     helper.stdout.on('data', data => output += data);
     const [code] = await once(helper, 'exit');
     assert.equal(code, 0, output);
     await until(() => completed, 'original turn completion');
-    assert.equal(resolved, 1);
+    assert.equal(resolved, count);
+    if (service) {
+      assert.equal(JSON.parse(output).mcpConfirmed, count);
+      ran = (await readFile(root + '/receipts','utf8')) === 'one\n'.repeat(count);
+    }
     assert.equal(ran, true);
-    assert.equal(posts, 2);
+    assert.equal(posts, count + 1);
     assert.equal(tui.exitCode, null);
-    console.log('PASS root daemon', version, route, JSON.stringify({resolved, ran, terminalInputs: 0}));
+    console.log('PASS root daemon', version, route, service || 'command', JSON.stringify({resolved, ran, terminalInputs: 0}));
   } finally {
     await stop(helper);
     await stop(tui);
@@ -145,8 +164,14 @@ try {
   await copyFile(path.resolve(process.env.AUTOAPPROVE_DAEMON_BIN || build + '/autoapprove'), scratch + '/autoapprove');
   await chmod(scratch + '/autoapprove', 0o700);
   for (const bin of bins) {
-    await exercise(bin, 'bound');
-    await exercise(bin, 'named');
+    if (mcp) {
+      await exercise(bin, 'bound', 'autoapprove', 'get_diagnostics');
+      await exercise(bin, 'named', 'cua_driver', 'get_window_state');
+      await exercise(bin, 'bound', 'cua_repl', 'js', 'app');
+    } else {
+      await exercise(bin, 'bound');
+      await exercise(bin, 'named');
+    }
   }
 } finally {
   await rm(scratch, {recursive: true, force: true});

@@ -140,12 +140,7 @@ struct CodexServerApproval {
             // Computer Use permission is an empty form with an explicit Allow
             // question. No form fields, URL or verification challenge can be
             // invented or answered through this consent-only path.
-            guard p["mode"] as? String == "form", let server = p["serverName"] as? String, !server.isEmpty,
-                  let schema = p["requestedSchema"] as? JSONObject, schema["type"] as? String == "object",
-                  let properties = schema["properties"] as? JSONObject, properties.isEmpty,
-                  schema["required"] == nil || (schema["required"] as? [String])?.isEmpty == true,
-                  Set(schema.keys).isSubset(of: ["type", "properties", "required", "additionalProperties"]),
-                  schema["additionalProperties"] == nil || schema["additionalProperties"] as? Bool == false,
+            guard CodexMCPConsent.isEmptyForm(p), let server = p["serverName"] as? String, !server.isEmpty,
                   let message = p["message"] as? String,
                   message.range(of: #"^Allow [^\r\n]+\?$"#, options: .regularExpression) != nil else { return nil }
             text = server + "\n" + message
@@ -180,9 +175,75 @@ struct CodexServerApproval {
     }
 }
 
+/// A tool permission and a Computer Use app prompt are separate operations.
+/// Match the server from the callback, not an arbitrary substring of its text.
+enum CodexMCPConsent {
+    static let method = "mcpServer/elicitation/request"
+    private static let computerUse: Set<String> = [
+        "cua_driver", "cua-driver", "cua_repl", "cua-repl", "computer_use", "computer-use"
+    ]
+
+    static func isEmptyForm(_ params: JSONObject) -> Bool {
+        guard params["mode"] as? String == "form", params["url"] == nil || params["url"] is NSNull,
+              let schema = params["requestedSchema"] as? JSONObject, schema["type"] as? String == "object",
+              let properties = schema["properties"] as? JSONObject, properties.isEmpty,
+              schema["required"] == nil || (schema["required"] as? [String])?.isEmpty == true,
+              Set(schema.keys).isSubset(of: ["type", "properties", "required", "additionalProperties"]),
+              schema["additionalProperties"] == nil || schema["additionalProperties"] as? Bool == false else { return false }
+        return true
+    }
+
+    static func tool(in message: String) -> (server: String, name: String)? {
+        let start = "Allow the "
+        guard message.hasPrefix(start), message.hasSuffix("\"?"),
+              let separator = message.range(of: " MCP server to run tool \"") else { return nil }
+        let server = String(message[..<separator.lowerBound].dropFirst(start.count))
+        let name = String(message[separator.upperBound...].dropLast(2))
+        guard !name.isEmpty, name.utf8.count <= 128,
+              name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                  (97...122).contains($0) || $0 == 95 || $0 == 45 || $0 == 46 }) else { return nil }
+        if server == "autoapprove" {
+            guard AutoApproveMCPServer.tools.contains(where: { $0["name"] as? String == name }) else { return nil }
+        } else if server == "remote-devices" {
+            guard name.hasPrefix("computer_") else { return nil }
+        } else if !computerUse.contains(server) { return nil }
+        return (server, name)
+    }
+
+    static func isAppPrompt(_ message: String) -> Bool {
+        let prefix = "Allow Computer Use to use \""
+        guard message.hasPrefix(prefix), message.hasSuffix("\"?") else { return false }
+        let name = message.dropFirst(prefix.count).dropLast(2)
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !name.contains("\"") &&
+            !name.contains(where: \.isNewline)
+    }
+
+    static func supported(_ params: JSONObject) -> Bool {
+        guard isEmptyForm(params), let server = params["serverName"] as? String,
+              params["environmentId"] == nil || params["environmentId"] is NSNull || params["environmentId"] as? String == "local",
+              let message = params["message"] as? String else { return false }
+        let meta = params["_meta"] as? JSONObject
+        guard params["_meta"] == nil || params["_meta"] is NSNull || meta != nil else { return false }
+        if let tool = tool(in: message) {
+            return server == tool.server &&
+                (meta?["codex_approval_kind"] == nil || meta?["codex_approval_kind"] as? String == "mcp_tool_call") &&
+                (meta?["tool_name"] == nil || meta?["tool_name"] as? String == tool.name)
+        }
+        return computerUse.contains(server) && isAppPrompt(message) &&
+            meta?["codex_approval_kind"] == nil && meta?["tool_name"] == nil
+    }
+
+    static func isScreenPrompt(_ prompt: ApprovalPrompt) -> Bool {
+        guard prompt.answer == "1", prompt.hasRequestBoundary, !prompt.serverVerifiedFence,
+              let heading = prompt.summary.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) else { return false }
+        return tool(in: heading) != nil || isAppPrompt(heading)
+    }
+}
+
 /// Only a detected, single-use Allow menu can supply this additional check.
 /// Codex can display just the first few arguments of two different tool calls.
 package struct AutoApproveToolPermission: Sendable {
+    let server: String
     let tool: String
     let fields: [String: String]
 
@@ -190,10 +251,7 @@ package struct AutoApproveToolPermission: Sendable {
         guard prompt.answer == "1", !prompt.serverVerifiedFence, prompt.hasRequestBoundary else { return nil }
         let lines = prompt.summary.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let prefix = "Allow the autoapprove MCP server to run tool \""
-        guard let heading = lines.first, heading.hasPrefix(prefix), heading.hasSuffix("\"?") else { return nil }
-        let name = String(heading.dropFirst(prefix.count).dropLast(2))
-        guard AutoApproveMCPServer.tools.contains(where: { $0["name"] as? String == name }) else { return nil }
+        guard let heading = lines.first, let permission = CodexMCPConsent.tool(in: heading) else { return nil }
         var visible: [String: String] = [:]
         for line in lines.dropFirst() {
             guard let separator = line.range(of: ": ") else { return nil }
@@ -201,12 +259,13 @@ package struct AutoApproveToolPermission: Sendable {
             guard !key.isEmpty, !value.isEmpty, visible[key] == nil else { return nil }
             visible[key] = value
         }
-        tool = name
+        server = permission.server
+        tool = permission.name
         fields = visible
     }
 
     func matches(_ item: JSONObject) -> Bool {
-        guard item["type"] as? String == "mcpToolCall", item["server"] as? String == "autoapprove",
+        guard item["type"] as? String == "mcpToolCall", item["server"] as? String == server,
               item["tool"] as? String == tool, let arguments = item["arguments"] as? JSONObject else { return false }
         return fields.allSatisfy { key, value in arguments[key] as? String == value }
     }
