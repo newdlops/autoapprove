@@ -78,6 +78,7 @@ extension ApprovalEngine {
     func saveCodexDirectories(_ values: [String: CodexSessionDirectory]) {
         guard values != codexDirectories else { return }
         codexDirectories = values
+        reconcileCodexStatusObserver()
         do {
             let data = try JSONEncoder().encode(values)
             try store.set(CodexSessionDirectory.key, String(decoding: data, as: UTF8.self))

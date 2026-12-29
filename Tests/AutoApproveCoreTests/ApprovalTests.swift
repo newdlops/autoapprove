@@ -521,6 +521,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("App updates: GitHub checks, persisted opt-out and isolation", tests.testGitHubAppUpdatePreferencesAndChecks),
             ("Monitoring: screen polling cadence is per session",tests.testScreenPollingCadenceIsPerSession),
             ("Monitoring: covered Terminal retries a waiting tab ahead of overdue neighbours", tests.testCoveredTerminalApprovalRotation),
+            ("Monitoring: Codex status notifications never interpret requests as signals", tests.testCodexStatusNotifications),
+            ("Monitoring: Codex waits rearm and only wake the matching parent", tests.testCodexStatusWakeups),
             ("Monitoring: approval hints expire and stay with their conversation", tests.testTerminalApprovalHintLifetime),
             ("Monitoring: slow background batches shrink and recover", tests.testBackgroundTerminalBatchBudget),
             ("Claude feedback dismissal and clipped permission frames",tests.testClaudeFeedbackDismissalAndClippedPermissionFrames),

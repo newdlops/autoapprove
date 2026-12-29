@@ -100,6 +100,74 @@ extension ApprovalTests {
             lastRead: ["a": 10.1, "b": 10], now: 10.2, limit: 2), [])
     }
 
+    func testCodexStatusNotifications() throws {
+        let id = UUID()
+        func decode(_ status: [String: Any], thread: String? = nil,
+                    method: String = "thread/status/changed", request: Bool = false) throws -> CodexStatusEvent.State? {
+            var object: [String: Any] = ["method": method, "params": ["threadId": thread ?? id.uuidString, "status": status]]
+            if request { object["id"] = 12 }
+            let event = CodexStatusEvent.decode(try JSONSerialization.data(withJSONObject: object))
+            if let event { try expectEqual(event.thread, id) }
+            return event?.state
+        }
+        let waiting: [String: Any] = ["type": "active", "activeFlags": ["waitingOnApproval"]]
+        try expectEqual(try decode(waiting), .waiting)
+        try expectEqual(try decode(["type": "active", "activeFlags": ["waitingOnUserInput"]]), .clear)
+        try expectEqual(try decode(["type": "active", "activeFlags": [String]()]), .clear)
+        for state in ["idle", "notLoaded", "systemError"] {
+            try expectEqual(try decode(["type": state]), .clear)
+        }
+        try expectEqual(try decode(["type": "active"]), nil)
+        try expectEqual(try decode(["type": "unknown"]), nil)
+        try expectEqual(try decode(waiting, thread: "no-uuid"), nil)
+        try expectEqual(try decode(waiting, request: true), nil)
+        try expectEqual(try decode(waiting, method: "item/commandExecution/requestApproval", request: true), nil)
+        try expectEqual(try decode(waiting, method: "turn/started"), nil)
+        try expect(CodexStatusEvent.decode(Data("invalid".utf8)) == nil)
+    }
+
+    func testCodexStatusWakeups() throws {
+        let root = UUID(), child = UUID(), subchild = UUID(), known = UUID()
+        let owners: [UUID: Set<String>] = [root: ["first"], known: ["second"]]
+        var edges = CodexStatusEdges()
+        func change(_ thread: UUID, _ state: CodexStatusEvent.State) throws -> String? {
+            let object: [String: Any]
+            if case .started(let parent) = state {
+                object = ["method": "thread/started", "params": ["thread": ["id": thread.uuidString, "parentThreadId": parent.uuidString]]]
+            } else {
+                let status: [String: Any] = ["type": "active", "activeFlags": state == .waiting ? ["waitingOnApproval"] : []]
+                object = ["method": "thread/status/changed", "params": ["threadId": thread.uuidString, "status": status]]
+            }
+            guard let event = CodexStatusEvent.decode(try JSONSerialization.data(withJSONObject: object)) else {
+                throw AppError.message("Expected a valid status notification")
+            }
+            try expectEqual(event.state, state)
+            return edges.changed(event, owners: owners)
+        }
+        try expectEqual(try change(child, .waiting), nil)
+        try expectEqual(try change(known, .waiting), "second")
+        try expectEqual(try change(child, .started(root)), nil)
+        try expectEqual(try change(subchild, .started(child)), nil)
+        try expectEqual(try change(subchild, .waiting), "first")
+        try expectEqual(try change(subchild, .waiting), nil)
+        try expectEqual(try change(root, .waiting), "first")
+        try expectEqual(try change(root, .clear), nil, "A sibling wait still needs the screen")
+        try expectEqual(try change(subchild, .clear), "first")
+        try expectEqual(try change(subchild, .clear), nil)
+        try expectEqual(try change(subchild, .waiting), "first")
+        try expectEqual(try change(known, .clear), "second")
+        let a = UUID(), b = UUID()
+        try expectEqual(try change(a, .started(b)), nil)
+        try expectEqual(try change(b, .started(a)), nil)
+        try expectEqual(try change(a, .waiting), nil)
+        let data = Data("""
+            {"method":"thread/status/changed","params":{"threadId":"\(root)","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}
+            """.utf8)
+        guard let event = CodexStatusEvent.decode(data) else { throw AppError.message("Missing status") }
+        try expectEqual(edges.changed(event, owners: [root: ["first", "other"]]), nil)
+        try expectEqual(edges.changed(event, owners: owners), "first")
+    }
+
     func testTerminalApprovalHintLifetime() throws {
         let now = Date(timeIntervalSinceReferenceDate: 100)
         var session = AgentSession(id: "tab", agent: .codex, pid: 1, started: "fixture", tty: "/dev/fixture", cwd: "/fixture", terminal: .terminal)

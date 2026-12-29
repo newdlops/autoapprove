@@ -375,7 +375,7 @@ final class CodexQueueConnection {
         data.append(contentsOf: mask); data.append(contentsOf: payload.enumerated().map { $0.element ^ mask[$0.offset % 4] })
         try write(data)
     }
-    private func message() throws -> Data {
+    private func message(returnAfterControl: Bool = false) throws -> Data {
         var result = Data(), started = false
         while true {
             let header = Array(try read(2)), opcode = header[0] & 15, final = header[0] & 0x80 != 0
@@ -387,8 +387,11 @@ final class CodexQueueConnection {
             let payload = try read(Int(size))
             if opcode >= 8 {
                 guard final, size <= 125 else { throw AppError.message("Codex 서버 제어 프레임이 올바르지 않습니다.") }
-                if opcode == 9 { try frame(10, payload); continue }
-                if opcode == 10 { continue }
+                if opcode == 9 || opcode == 10 {
+                    if opcode == 9 { try frame(10, payload) }
+                    if returnAfterControl && !started { return Data() }
+                    continue
+                }
                 throw CodexControlConnectionError("Codex 서버 연결이 끝났습니다. 목록을 다시 확인해주세요.")
             }
             guard opcode == 1 && !started || opcode == 0 && started else { throw AppError.message("Codex 응답 프레임을 읽지 못했습니다.") }
@@ -428,6 +431,41 @@ final class CodexQueueConnection {
             result.append(try readChunk(maximum: min(65_536, count - result.count)))
         }
         return result
+    }
+
+    /// Transfer this dedicated, initialized connection to one serial reader.
+    /// It never resumes a thread or responds to a shared server request.
+    func statusStream() -> AsyncStream<CodexStatusEvent> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(128)) { continuation in
+            let queue = DispatchQueue(label: "AutoApprove.codex.status", qos: .userInitiated)
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            let read: @Sendable () -> Void = { [self] in
+                guard !source.isCancelled else { return }
+                // A queued readiness callback may already have been drained
+                // by the initial read of buffered handshake data.
+                var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                if buffered.isEmpty && Darwin.poll(&descriptor, 1, 0) == 0 { return }
+                do {
+                    repeat {
+                        // A quiet server is normal. Only a partial frame has a deadline.
+                        deadline = Date().addingTimeInterval(2)
+                        let data = try message(returnAfterControl: true)
+                        if !data.isEmpty, let event = CodexStatusEvent.decode(data) {
+                            if case .terminated = continuation.yield(event) { return }
+                        }
+                    } while !buffered.isEmpty && !source.isCancelled
+                } catch {
+                    continuation.finish()
+                }
+            }
+            source.setEventHandler(handler: read)
+            // Keep the descriptor alive through the cancel handler, even if the
+            // caller cancels while a WebSocket frame is being read.
+            source.setCancelHandler { [self] in withExtendedLifetime(self) {} }
+            continuation.onTermination = { _ in source.cancel() }
+            if !buffered.isEmpty { queue.async(execute: read) }
+            source.resume()
+        }
     }
     static func requestKey(_ id: Any) -> String? {
         if let value=id as? String { return "s:"+value }

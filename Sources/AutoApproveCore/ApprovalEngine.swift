@@ -262,6 +262,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     private var childParentLookup: [String: Date] = [:]
     private var codexApprovalEpochs:[String:UUID]=[:]
+    private let codexStatusObserver = CodexStatusObserver()
+    private var codexStatusHomes: [String: String] = [:]
+    private var codexApprovalSignals: [String: RemoteTerminalChangeSignal] = [:]
     private enum FencedCodexThreadBinding: Equatable {
         case bound(String)
         case unbound
@@ -559,7 +562,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var screenPollTasks: [ScreenHost: Task<Void, Never>] = [:]
     private let monitoring = MonitoringActivity()
     package var sessionMonitoringActivity: NSObjectProtocol? { monitoring.token }
-    var monitoringDiagnostics: JSONObject { monitoring.diagnostics }
+    var monitoringDiagnostics: JSONObject {
+        var result = monitoring.diagnostics
+        result["codexStatus"] = codexStatusObserver.diagnostics
+        return result
+    }
     private var requestedScreenRefresh: [ScreenHost: Set<String>] = [:]
     private var approvalScreenRequestedAt: [String: Date] = [:]
     var unchangedScreenReads: [ScreenHost: Int] = [:]
@@ -1417,6 +1424,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         sessionRestartTasks.values.forEach { $0.cancel() }; sessionRestartTasks.removeAll()
         exitLaunchReads.values.forEach { $0.cancel() }; exitLaunchReads.removeAll()
         for task in codexApprovalTasks.values { task.cancel() };codexApprovalTasks.removeAll();codexApprovalEpochs.removeAll()
+        codexApprovalSignals.removeAll()
+        codexStatusHomes.removeAll()
+        codexStatusObserver.update([], engine: self)
         for entry in fencedCodexVerificationTasks.values { entry.task.cancel() }
         fencedCodexVerificationTasks.removeAll()
         for verified in verifiedFencedCodexApprovals.values { verified.lease.revoke() }
@@ -6584,13 +6594,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 unchangedReads: unchangedSessionReads[id] ?? 0)
             // A newly discovered tab needs a second observation to confirm its idle composer.
             let initialRead = target.phase == .unknown && now.timeIntervalSince(target.lastActivity) < 8 && (unchangedSessionReads[id] ?? 0) < 2
-            let cadence = initialRead ? min(interval, 1) : interval
+            // The server can signal before the TUI paints. Recheck just this
+            // tab briefly, without re-sending an input or accelerating idle tabs.
+            let awaitingPaint = waiting && target.agent == .codex && target.phase != .approval &&
+                approvalScreenRequestedAt[id].map { (0..<1).contains(now.timeIntervalSince($0)) } == true
+            let cadence = awaitingPaint ? min(interval, 0.15) : initialRead ? min(interval, 1) : interval
             result[id] = min(result[id] ?? cadence, cadence)
         }
         return (result, approvals)
     }
 
     private func updateSessionMonitoringActivity() {
+        reconcileCodexStatusObserver()
         let needed = pollTask != nil && sessions.values.contains { session in
             guard session.phase != .ended, session.agent != .shell,
                   session.terminal == .terminal || session.terminal == .iterm,
@@ -7774,6 +7789,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         claudeParents = nextParents
         automaticPreferenceRevision[target, default: 0] &+= 1
         session.automatic = enabled; sessions[target] = session
+        reconcileCodexStatusObserver()
         if let owned = managedPTY.owned(tty: session.tty) { ptyAutomatic[owned.descriptor.ptyID] = enabled }
         for member in groupIDs(target) { screens[member]?.scheduledID = nil }
         if !enabled {
@@ -7820,6 +7836,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             exitRecoveryTasks.values.forEach { $0.cancel() }
         }
         snapshot.paused = paused; revision &+= 1
+        reconcileCodexStatusObserver()
         if paused {
             for id in Array(codexProgressJobs.keys) {cancelCodexProgressCheck(id)}
             codexProgressTrackers.removeAll()
@@ -8181,6 +8198,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 if read {
                     screenReadSucceeded.insert(target.id)
                     lastConfirmedScreenRead[target.id] = readStartedUptime
+                    if host == .terminal, target.agent == .codex {
+                        codexStatusObserver.confirmedScreen(target.id, started: readStartedUptime)
+                    }
                 } else if !deferred.contains(target.tty) {
                     screenReadSucceeded.remove(target.id)
                     lastConfirmedScreenRead.removeValue(forKey:target.id)
@@ -11789,21 +11809,69 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try store.set("codexApprovalBinding:" + sessionID, binding.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "")
         codexApprovalTasks.removeValue(forKey: sessionID)?.cancel()
         codexApprovalEpochs.removeValue(forKey: sessionID)
+        codexStatusHomes.removeValue(forKey: sessionID)
+        codexApprovalSignals.removeValue(forKey: sessionID)
+        approvalScreenRequestedAt.removeValue(forKey: sessionID)
         clearFencedCodexVerification(sessionID)
         screens.removeValue(forKey: sessionID)
         sessions[sessionID]?.codexApprovalBinding = binding
         sessions[sessionID]?.codexActivity = nil
-        reconcileCodexApprovalTasks(); publish()
+        reconcileCodexApprovalTasks(); reconcileCodexStatusObserver(); publish()
+    }
+
+    func statusTarget(_ session: AgentSession) -> CodexStatusObserver.Target? {
+        let id = session.id
+        guard !remoteInputStopped, !snapshot.paused, session.agent == .codex, session.terminal == .terminal,
+              session.phase != .ended, session.automatic, !codexAccountInputHeld(id) else { return nil }
+        let saved = codexDirectories[id].flatMap { record in
+            !record.retired && record.tty == session.tty && record.terminal == session.terminal ? record : nil
+        }
+        let thread: UUID?
+        switch fencedCodexThreadBinding(for: session) {
+        case .conflicted: return nil
+        case .bound(let value): thread = UUID(uuidString: value)
+        case .unbound: thread = saved?.id
+        }
+        guard let thread, !isRetiredCodexConversation(id, id: thread),
+              let home = codexStatusHomes[id] ?? saved?.home, home.hasPrefix("/"),
+              saved.map({ $0.id == thread && $0.home == home }) ?? true else { return nil }
+        return .init(sessionID: id, pid: session.pid, tty: session.tty, thread: thread, home: home)
+    }
+
+    func reconcileCodexStatusObserver() {
+        guard usesLiveDiagnosticTargets, pollTask != nil, screenConnections[.terminal]?.enabled == true else {
+            codexStatusObserver.update([], engine: self)
+            return
+        }
+        codexStatusObserver.update(Set(sessions.values.compactMap(statusTarget)), engine: self)
+    }
+
+    func codexStatusChanged(_ id: String, event: CodexStatusEvent) {
+        guard let session = sessions[id], statusTarget(session) != nil,
+              screenConnections[.terminal]?.enabled == true else { return }
+        if event.state == .waiting {
+            approvalScreenRequestedAt[id] = event.received
+        } else {
+            approvalScreenRequestedAt.removeValue(forKey: id)
+        }
+        requestApprovalScreen(session)
+        codexApprovalSignals[id]?.notify()
     }
 
     private func reconcileCodexApprovalTasks() {
         for id in Array(codexApprovalTasks.keys) where sessions[id]?.phase == .ended || sessions[id]?.codexApprovalBinding == nil {
             codexApprovalTasks.removeValue(forKey: id)?.cancel()
             codexApprovalEpochs.removeValue(forKey: id)
+            codexStatusHomes.removeValue(forKey: id)
+            codexApprovalSignals.removeValue(forKey: id)
+            approvalScreenRequestedAt.removeValue(forKey: id)
         }
         for session in sessions.values where session.phase != .ended && session.codexApprovalBinding != nil && codexApprovalTasks[session.id] == nil {
             let id = session.id, binding = session.codexApprovalBinding!, transport = questionTransport
             let epoch = UUID(); codexApprovalEpochs[id] = epoch
+            let signal = RemoteTerminalChangeSignal()
+            codexApprovalSignals[id] = signal
+            let changes = signal.observe(initiallyPending: false)
             codexApprovalTasks[id] = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self, !self.remoteInputStopped else { break }
@@ -11814,6 +11882,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let holdReason=self.codexApprovalHoldReason(sessionID:id)
                             let approvalsEnabled = current.automatic && !self.snapshot.paused && holdReason == nil
                             let target = try await transport.prepareQueue(current, binding.threadID)
+                            guard !Task.isCancelled, self.codexApprovalEpochs[id] == epoch else { break }
+                            if self.codexStatusHomes[id] != target.home {
+                                self.codexStatusHomes[id] = target.home
+                                self.reconcileCodexStatusObserver()
+                            }
                             let reader = self.processReader
                             let engine = self
                             let count = try await Task.detached(priority: .userInitiated) {
@@ -11838,7 +11911,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         self.publish()
                         self.setCodexApprovalStatus(id, threadID: binding.threadID, message: "연결 확인 필요: " + error.localizedDescription)
                     }
-                    do { try await Task.sleep(for: .seconds(3)) } catch { break }
+                    await changes.waitForChange(timeout: 3)
                 }
             }
         }
