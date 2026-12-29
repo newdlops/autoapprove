@@ -81,7 +81,7 @@ try {
     for(let index=0;index<metadataIDs.length;index++){
       assert.deepEqual(values[index].id,metadataIDs[index]);
       assert.deepEqual(values[index].result.tools.map(t=>t.name),expectedTools);
-      for(const tool of values[index].result.tools){assert.equal(tool.annotations.destructiveHint,['manage_group_subgroup','clear_session_group','clear_group_member','stop_group_background_job','manage_group_member_goal','manage_group_task','retry_group_submission','replace_group_task','clear_group_composer','interrupt_group_task','interrupt_group_member','manage_group_inbox','cancel_group_messages'].includes(tool.name));assert.equal(tool.annotations.openWorldHint,false);}
+      for(const tool of values[index].result.tools){assert.equal(tool.annotations.destructiveHint,['manage_group_subgroup','clear_session_group','clear_group_member','stop_group_background_job','manage_group_member_goal','manage_group_task','retry_group_submission','replace_group_task','clear_group_composer','interrupt_group_task','interrupt_group_member','manage_group_inbox','cancel_group_messages','desktop_chrome'].includes(tool.name));assert.equal(tool.annotations.openWorldHint,tool.name==='desktop_chrome');}
     }
     for(const index of [metadataIDs.length,metadataIDs.length+1])assert.equal(values[index].error.code,-32600);
     assert.deepEqual(values.at(-1),result('after-metadata'));
