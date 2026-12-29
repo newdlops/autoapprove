@@ -55,11 +55,14 @@ public struct CodexStatusIdentity: Codable {
               tabs == ["Overview", "Configuration", "Session"] || tabs == ["‹", "Configuration", "Session"] ||
               tabs == ["Overview", "Configuration", "›"] else { return nil }
         let fields = body.dropFirst().map { $0.hasPrefix("› ") ? String($0.dropFirst(2)) : $0 }
-        if fields.contains(where: { $0.hasPrefix("Model:") }),
-           tabs.last == "›" || fields.contains(where: { $0.hasPrefix("Token usage:") || $0.hasPrefix("Limits:") }) {
-            return .overview
-        }
         let ids = fields.indices.filter { fields[$0].hasPrefix("Session:") }
+        // A fresh remote conversation has no token usage yet. Codex can show
+        // just Server, Model and a per-window limit on its Overview page.
+        if ids.isEmpty, fields.contains(where: { $0.hasPrefix("Model:") }),
+           tabs.last == "›" || fields.contains(where: {
+               $0.hasPrefix("Server:") || $0.hasPrefix("Token usage:") || $0.hasPrefix("Limits:") ||
+               $0.split(separator: ":", maxSplits: 1).first?.hasSuffix(" limit") == true && $0.contains(":")
+           }) { return .overview }
         guard ids.count == 1, let index = ids.first else { return .other }
         var value = String(fields[index].dropFirst("Session:".count)).trimmingCharacters(in: .whitespaces)
         for continuation in fields.dropFirst(index + 1) {

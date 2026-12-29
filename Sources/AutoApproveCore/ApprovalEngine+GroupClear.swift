@@ -304,10 +304,21 @@ extension ApprovalEngine {
         guard !RemoteMessageReadiness.hasMenu(raw, agent: agent), ActivityDetector.detect(raw, agent: agent).phase != .working else { return false }
         return agent == .codex ? CodexGoalScreen.ready(raw) : agent == .agy ? AgyComposerReadiness.isEmpty(raw) : ClaudeComposerReadiness.isEmpty(raw)
     }
-    // Retry a busy read inside its current phase, especially between opening
-    // and closing /status. Never repeat a write to recover a missing frame.
-    func readGroupTerminalFrame(_ original: AgentSession) async throws -> RemoteTerminalFrame {
+    // After a confirmed /status, keep the original query and its stream alive
+    // across Terminal outages. Returning to the clear loop here would turn our
+    // own modal into an unrelated, already-open window on the next pass.
+    static func groupFrameReadDelay(retry: Int, elapsed: TimeInterval, restoringStatus: Bool,
+                                    cooldown: TimeInterval) -> TimeInterval? {
+        if !restoringStatus { return retry < 4 ? Double(200 << retry) / 1000 : nil }
+        let remaining = 600 - elapsed
+        guard remaining > 0 else { return nil }
+        let backoff = Double(200 << min(retry, 6)) / 1000
+        return min(remaining, max(backoff, min(15, cooldown)))
+    }
+
+    func readGroupTerminalFrame(_ original: AgentSession, restoringStatus: Bool = false) async throws -> RemoteTerminalFrame {
         var retry = 0
+        let started = ProcessInfo.processInfo.systemUptime
         while true {
             try Task.checkCancellation()
             guard !remoteInputStopped, !snapshot.paused, let current = sessions[original.id],
@@ -320,8 +331,12 @@ extension ApprovalEngine {
                 let reason = (error as? AutomationIPC.ReadNotStarted)?.reason ?? (error as? AutomationIPC.Failure)
                 guard reason == .busy || reason == .open || reason == .timeout || (error as? RemoteHTTPError)?.status == 503 ||
                       TerminalAppleEvents.isTransientReadFailure(error) else { throw error }
-                guard retry < 4 else { throw Self.beforeTerminalWrite(error) }
-                try await Task.sleep(for: .milliseconds(200 << retry))
+                let restoring = restoringStatus && original.agent == .codex && original.terminal == .terminal &&
+                    groupStatusQueries.contains(original.id) && sendingMessages.contains(original.id)
+                guard let delay = Self.groupFrameReadDelay(retry: retry, elapsed: ProcessInfo.processInfo.systemUptime - started,
+                    restoringStatus: restoring, cooldown: restoring ? AutomationIPC.shared.cooldownRemaining(ScreenHost.terminal.title) : 0)
+                else { throw Self.beforeTerminalWrite(error) }
+                try await Task.sleep(for: .seconds(delay))
                 retry += 1
             }
         }

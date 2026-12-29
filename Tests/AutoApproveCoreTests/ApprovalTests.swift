@@ -1126,6 +1126,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         cases.insert(contentsOf: [
             ("Session groups: status recovery mailbox identity never opens a modal", tests.testMailboxDoesNotOpenStatus),
             ("Session groups: status recovery rechecks repaint, process and delivery", tests.testStatusRepaintDuringDismissal),
+            ("Session groups: status recovery after clear rechecks refused navigation and Escape", tests.testClearStatusRestorationAfterRefusedInput),
             ("Session groups: status recovery leader dismisses only visible Codex status", tests.testLeaderDismissesOnlyVisibleStatus),
             ("Session groups: member interrupt protects Codex and Antigravity composers and targets one tab", tests.testGroupInterruptInput),
             ("Session groups: background member clear verifies both Codex status modals without focus", tests.testMCPMemberClearBackgroundStatusModal),

@@ -722,12 +722,27 @@ extension ApprovalTests {
             private var missingSnapshot = false
             private var contended = false
             private var partialOverview = false
+            private var partialSession = false
+            private var deferredKeys: [RemoteTerminalInput.Kind] = []
+            private var closing = false
+            private var sawPartialClose = false
             var trace: [String] { lock.withLock { operations } }
-            var restored: Bool { lock.withLock { page == nil && missingSnapshot && partialOverview && contended } }
+            var restored: Bool { lock.withLock {
+                page == nil && missingSnapshot && partialOverview && partialSession && contended && sawPartialClose &&
+                    deferredKeys == [.left, .escape, .escape]
+            } }
             var workerTTY: String { "/dev/" + fixture.records[1].tty }
             func read(_ tty: String) throws -> String? {
                 try lock.withLock {
                     guard tty == workerTTY, let page else { return fixture.screen(tty) }
+                    if closing {
+                        if !sawPartialClose {
+                            sawPartialClose = true
+                            return header // footer disappeared during a repaint, composer still missing
+                        }
+                        self.page = nil
+                        return fixture.screen(tty)
+                    }
                     // A temporarily absent tab produces a 503 instead of an IPC error.
                     if !missingSnapshot {
                         missingSnapshot = true
@@ -742,6 +757,10 @@ extension ApprovalTests {
                     if !contended, fixture.counts()[1] == 1, page.contains("Session:") {
                         contended = true
                         throw AutomationIPC.ReadNotStarted(.busy)
+                    }
+                    if contended, !partialSession, page.contains("Session:") {
+                        partialSession = true
+                        return header + "Collaboration mode: Default"
                     }
                     return page
                 }
@@ -759,11 +778,23 @@ extension ApprovalTests {
                           target.sourceIdentity?.pid == target.sourcePID,
                           raw == (page ?? fixture.screen(workerTTY)), command != navigation else { return .screenChanged }
                     if command, page == nil, input.text == "/status" {
-                        page = header + "Model: fixture\nToken usage: 42" + footer
+                        let fresh = fixture.counts()[1] == 1
+                        let fields = fresh ? "Server: fixture\nModel: fixture\nWeekly limit: available" : "Model: fixture\nToken usage: 42"
+                        page = header + fields + footer
                     } else if navigation, input.kind == .left, page?.contains("Model:") == true {
+                        if fixture.counts()[1] == 1, deferredKeys.isEmpty {
+                            deferredKeys.append(.left)
+                            throw AutomationIPC.InputNotStarted(.busy)
+                        }
                         page = header + "Thread name: Fixture\nSession: " + fixture.id(1) + footer
                     } else if navigation, input.kind == .escape, page?.contains("Session:") == true {
-                        page = nil
+                        if fixture.counts()[1] == 1 {
+                            if deferredKeys.count < 3 {
+                                deferredKeys.append(.escape)
+                                throw AutomationIPC.InputNotStarted(.open)
+                            }
+                            closing = true
+                        } else { page = nil }
                     } else if command, page == nil, input.text == "/clear" {
                         return try fixture.send(target, input)
                     } else { return .screenChanged }
@@ -822,7 +853,7 @@ extension ApprovalTests {
         try expectEqual(try await engine.mcpAction(args)["newConversationID"] as? String, after)
         try expectEqual(fixture.counts(), [0, 1, 0])
         try expect(modal.restored, "The busy read must recover and the original composer must be restored")
-        try expectEqual(modal.trace, ["/status", "left", "escape", "/clear", "/status", "left", "escape"])
+        try expectEqual(modal.trace, ["/status", "left", "escape", "/clear", "/status", "left", "left", "escape", "escape", "escape"])
     }
 #endif
 

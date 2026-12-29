@@ -551,7 +551,7 @@ extension ApprovalEngine {
                   current.cwd == original.cwd, current.tty == original.tty, current.phase != .ended else {
                 throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다. 저장하지 않았습니다.")
             }
-            let frame = original.agent == .codex ? try await readGroupTerminalFrame(original) :
+            let frame = original.agent == .codex ? try await readGroupTerminalFrame(original, restoringStatus: backgroundModal) :
                 try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)
             if let visibleBefore {
                 guard frame.streamID == stream else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
@@ -583,7 +583,7 @@ extension ApprovalEngine {
                                         page: CodexStatusIdentity.ModalPage, restoreOverview: Bool = false, backgroundModal: Bool = false) async throws -> String {
         var current = frame
         func read() async throws -> RemoteTerminalFrame {
-            try await readGroupTerminalFrame(original)
+            try await readGroupTerminalFrame(original, restoringStatus: backgroundModal && !restoreOverview)
         }
         func key(_ kind: RemoteTerminalInput.Kind) async throws {
             let changed = AppError.message("조회 중 상태 화면이 바뀌었습니다.")
@@ -591,9 +591,10 @@ extension ApprovalEngine {
             // A repaint (e.g. limits arriving) can race the adapter's final
             // comparison. Reacquire a stable frame only within our own query.
             // Never repeat a sent or uncertain Escape on the underlying turn.
-            let retries = restoreOverview || frame.streamID == nil ? 0 : 3
+            let retries = restoreOverview || frame.streamID == nil ? 0 : (backgroundModal ? 5 : 3)
+            var delay: TimeInterval = 0.12
             for attempt in 0...retries {
-                if attempt > 0 { try await Task.sleep(for: .milliseconds(120)) }
+                if attempt > 0 { try await Task.sleep(for: .seconds(delay)) }
                 try await waitForGroupStatusInput(original, backgroundOnly: true)
                 let latest = try await read()
                 guard latest.streamID == frame.streamID, latest.question == nil,
@@ -614,18 +615,54 @@ extension ApprovalEngine {
                         }
                     }, authorizationSource: "Codex 세션 ID 조회", codexStatusQuery: backgroundModal, backgroundOnly: backgroundModal)
                     return
-                } catch let error as RemoteHTTPError where attempt < retries &&
-                            error.diagnostics?["delivery"] == "not_started" && error.diagnostics?["reason"] == "screen_changed" {
-                    continue
+                } catch let error as RemoteHTTPError {
+                    // A denied IPC reservation never wrote the key. Recheck
+                    // the same modal after backoff. An uncertain write must
+                    // never be repeated on a possibly resumed conversation.
+                    guard attempt < retries, error.diagnostics?["delivery"] == "not_started",
+                          error.diagnostics?["reason"] == "screen_changed" ||
+                          (backgroundModal && (error.diagnostics?["retryable"] == "true" ||
+                                               error.diagnostics?["reason"] == "terminal_focus")) else { throw error }
+                    if backgroundModal, error.diagnostics?["reason"] != "screen_changed" {
+                        delay = max(min(4, delay * 2), min(15, AutomationIPC.shared.readRetryDelay(ScreenHost.terminal.title)))
+                    }
                 }
             }
             throw changed
         }
         func nextFrame() async throws -> RemoteTerminalFrame {
-            try await Task.sleep(for: .milliseconds(100))
-            let latest = try await read()
-            guard latest.streamID == frame.streamID else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
-            return latest
+            for attempt in 0...5 {
+                try await Task.sleep(for: .milliseconds(100))
+                let latest = try await read()
+                guard latest.streamID == frame.streamID else { throw AppError.message("조회 중 원래 터미널 연결이 바뀌었습니다.") }
+                // Terminal can repaint the tabs before drawing the footer.
+                // Never use this partial frame as an input target.
+                if attempt < 5, backgroundModal, latest.question == nil,
+                   latest.screen.contains(">_ Session status"), CodexStatusIdentity.modalPage(latest.screen) == nil,
+                   !CodexProgressScreen.emptyComposer(latest.screen) { continue }
+                return latest
+            }
+            throw AppError.message("조회 중 상태 화면이 바뀌었습니다.")
+        }
+        func restore() async throws {
+            if restoreOverview {
+                guard case .session = CodexStatusIdentity.modalPage(current.screen) else {
+                    throw AppError.message("원래 상태 창에서 Session 탭을 확인하지 못했습니다.")
+                }
+            }
+            try await key(restoreOverview ? .right : .escape)
+            // Once delivered, only read. A missing footer during repaint
+            // doesn't establish that the underlying composer has returned.
+            for _ in 0..<(backgroundModal ? 30 : 12) {
+                let latest = try await nextFrame()
+                let next = CodexStatusIdentity.modalPage(latest.screen)
+                if restoreOverview {
+                    if next == .overview { return }
+                } else if next == nil, !backgroundModal || CodexProgressScreen.emptyComposer(latest.screen) {
+                    return
+                }
+            }
+            throw AppError.message("조회 후 원래 화면을 확인하지 못했습니다. 해당 터미널 탭을 확인해주세요.")
         }
         // The header, tabs and footer can paint before the body in an
         // occluded tab. Wait for that same modal, without resending /status.
@@ -641,7 +678,14 @@ extension ApprovalEngine {
             }
         }
         if displayed == .overview {
-            try await key(.left)
+            do { try await key(.left) }
+            catch let error as RemoteHTTPError where backgroundModal && !restoreOverview &&
+                    error.diagnostics?["delivery"] == "not_started" {
+                // The Overview still belongs to this query. Even if we cannot
+                // reach Session, do not strand the tab behind our own modal.
+                try await restore()
+                throw error
+            }
             for _ in 0..<12 {
                 current = try await nextFrame()
                 let next = CodexStatusIdentity.modalPage(current.screen)
@@ -649,18 +693,9 @@ extension ApprovalEngine {
             }
         }
         let id = CodexStatusIdentity.visibleModalSessionID(current.screen)
-        if restoreOverview {
-            guard case .session = CodexStatusIdentity.modalPage(current.screen) else { throw AppError.message("원래 상태 창에서 Session 탭을 확인하지 못했습니다.") }
-        }
-        try await key(restoreOverview ? .right : .escape)
-        for _ in 0..<12 {
-            let latest = try await nextFrame()
-            if CodexStatusIdentity.modalPage(latest.screen) == (restoreOverview ? .overview : nil) {
-                guard let id else { throw AppError.message("Session 탭에서 전체 대화 ID를 읽지 못했습니다.") }
-                return id.uuidString.lowercased()
-            }
-        }
-        throw AppError.message("조회 후 원래 화면을 확인하지 못했습니다. 해당 터미널 탭을 확인해주세요.")
+        try await restore()
+        guard let id else { throw AppError.message("Session 탭에서 전체 대화 ID를 읽지 못했습니다.") }
+        return id.uuidString.lowercased()
     }
 
     /// Resolve only each already-discovered process. This never uses thread/list.
