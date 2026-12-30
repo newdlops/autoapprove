@@ -36,6 +36,14 @@ struct CodexDirectoryObservation: Equatable, Sendable {
         settings = value
     }
 
+    static func unique(_ observations: [String: Self]) -> [String: Self] {
+        var counts: [String: [UUID: Int]] = [:]
+        for item in observations.values {
+            counts[item.directory.home, default: [:]][item.directory.id, default: 0] += 1
+        }
+        return observations.filter { counts[$0.value.directory.home]?[$0.value.directory.id] == 1 }
+    }
+
     func profileSettings(for live: SessionGroupLiveSession) -> SessionGroupModelSettings? {
         guard live.id == runtime, live.codexDirectory == directory, !directory.retired,
               live.providerHome == directory.home, live.session.agent == .codex,
@@ -195,14 +203,15 @@ extension ApprovalEngine {
     }
 
     func readCodexDirectories(_ rows: [(SessionGroupLiveSession, [String: String]?)], records: [Int32: ProcessRecord],
-                              priority: TaskPriority) async throws -> [String: CodexDirectoryObservation] {
+                              priority: TaskPriority, processHomes: [String: String]? = nil) async throws -> [String: CodexDirectoryObservation] {
         let saved = codexDirectories
         let reader = codexDirectoryReader, arguments = processArgumentsReader
         let inputs = rows.compactMap { row, environment -> (AgentSession, ProcessRecord, String, UUID?, UUID?)? in
             let session = row.session
             guard session.agent == .codex, [.terminal, .iterm].contains(session.terminal),
                   session.terminalTitle != nil, !row.providerIdentityAmbiguous, let home = row.providerHome,
-                  home == CodexGroupIdentity.home(environment: environment), let process = records[session.pid],
+                  home == (processHomes.map { $0[session.id] } ?? CodexGroupIdentity.home(environment: environment)),
+                  let process = records[session.pid],
                   process.key == session.id else { return nil }
             let tab = SessionGroupTabShell.observe(session, process: process, records: records, environment: environment)
             let mcp = groupMCPIdentity(for: session, home: home)
@@ -232,10 +241,9 @@ extension ApprovalEngine {
         }
         try Task.checkCancellation()
         let matches = results.reduce(into: [String: CodexDirectoryObservation]()) { $0.merge($1) { first, _ in first } }
-        return matches.filter { runtime, observation in
-            let value = observation.directory
-            return (saved[runtime] == codexDirectories[runtime] || codexDirectories[runtime] == value) &&
-                !matches.contains { $0.key != runtime && $0.value.directory.home == value.home && $0.value.directory.id == value.id }
+        let current = matches.filter { runtime, observation in
+            saved[runtime] == codexDirectories[runtime] || codexDirectories[runtime] == observation.directory
         }
+        return processHomes == nil ? CodexDirectoryObservation.unique(current) : current
     }
 }

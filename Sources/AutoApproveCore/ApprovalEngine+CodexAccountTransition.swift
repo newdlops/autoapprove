@@ -1375,7 +1375,8 @@ extension ApprovalEngine {
             }
             return values
         }.value
-        async let metadata = try? collectGroupMetadata(inputs, agySnapshot: agyEvents, priority: .utility, environments: environments)
+        async let metadata = try? collectGroupMetadata(inputs, agySnapshot: agyEvents, priority: .utility, environments: environments,
+                                                       shared: true, inventory: byPID)
         if let rows {
             do {
                 targets = try await usesLiveDiagnosticTargets

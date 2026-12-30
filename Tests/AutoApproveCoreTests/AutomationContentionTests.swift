@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CSQLite
 import os
 #if DEBUG
 @testable import AutoApproveCore
@@ -115,6 +116,97 @@ extension ApprovalTests {
         }
         try expectEqual(engine.sessions[tabs[0].id]?.terminalTitle, "Renamed")
         try expectEqual(engine.sessions[tabs[1].id]?.terminalTitle, "Updated")
+    }
+
+    @MainActor func testSharedMetadataReads() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse((0..<4).map { i in
+            "\(96100+i) 1 ttys\(600+i) \(96100+i) \(96100+i) Wed Oct 28 22:01:00 2026 /fixture/codex"
+        }.joined(separator: "\n"))
+        try expectEqual(records.count, 4)
+        let tabs = records.map { AgentSession(id: $0.key, agent: .codex, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/fixture", terminal: .terminal) }
+        let calls = OSAllocatedUnfairLock(initialState: [Int32: Int]())
+        let release = DispatchSemaphore(value: 0)
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { records },
+            codexGroupReader: { process in
+                let n = calls.withLock { state in
+                    state[process.pid, default: 0] += 1
+                    return state[process.pid]!
+                }
+                if process.pid == records[0].pid && n == 1 {
+                    _ = release.wait(timeout: .now() + 15)
+                }
+                return nil
+            }, codexGroupEnvironment: { _ in ["CODEX_HOME": root.path] },
+            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { release.signal(); engine.stop() }
+        let inputs = Array(zip(tabs, records))
+        func waitForRead(_ index: Int) async throws {
+            let pid = records[index].pid
+            for _ in 0..<1000 {
+                if calls.withLock({ $0[pid] != nil }) { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            throw AppError.message("Metadata reader did not start")
+        }
+        // Different sets and order, including a diagnostics-style environment.
+        let first = Task { try await engine.collectGroupMetadata([inputs[0], inputs[1]], agySnapshot: [:], priority: .utility, shared: true) }
+        try await waitForRead(0)
+        let environment = Dictionary(uniqueKeysWithValues: records.map { ($0.pid, ["CODEX_HOME": root.path]) })
+        let second = Task { try await engine.collectGroupMetadata([inputs[1], inputs[0], inputs[2]], agySnapshot: [:],
+            priority: .userInitiated, environments: environment, shared: true) }
+        try await waitForRead(2)
+        first.cancel()
+        let third = Task { try await engine.collectGroupMetadata([inputs[0], inputs[3]], agySnapshot: [:], priority: .utility, shared: true) }
+        try await waitForRead(3)
+        try expectEqual(calls.withLock { $0 }, Dictionary(uniqueKeysWithValues: records.map { ($0.pid, 1) }))
+        // A new verification cannot inherit the passive read even on the same tab.
+        let fresh = try await engine.collectGroupMetadata([inputs[0]], agySnapshot: [:], priority: .utility)
+        try expectEqual(fresh.count, 1)
+        try expectEqual(calls.withLock { $0[records[0].pid] }, 2)
+        release.signal()
+        do { _ = try await first.value; throw AppError.message("Cancelled waiter returned rows") }
+        catch is CancellationError {}
+        try expectEqual(try await second.value.map { $0.0.id }, [tabs[1].id, tabs[0].id, tabs[2].id])
+        try expectEqual(try await third.value.map { $0.0.id }, [tabs[0].id, tabs[3].id])
+        _ = try await engine.collectGroupMetadata([inputs[0]], agySnapshot: [:], priority: .utility, shared: true)
+        try expectEqual(calls.withLock { $0[records[0].pid] }, 3, "Empty results must not survive the observation")
+    }
+
+    func testIndexedDeliveryQueries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let box = try SessionGroupMailbox(directory: root)
+        let group = UUID(), sender = UUID(), target = UUID(), deadline = Date(timeIntervalSince1970: 12345.25)
+        let messages = try (0..<5).map { i in
+            try box.enqueue(groupID: group, senderID: sender, recipientID: target, kind: .message, text: "fixture \(i)")
+        }
+        for (i, state) in ["direct_submitted", "direct_unknown", "direct_attempting", "sender_absent", "direct_submitted"].enumerated() {
+            try box.noteAttempt(messages[i].id, result: state, retryAt: deadline.addingTimeInterval([0,-1,1,0,0][i]))
+        }
+        try box.acknowledge([messages[4].id], groupID: group, recipientID: target)
+        func plan(_ query: String, _ values: [String]) throws -> String {
+            let statement = try box.statement("EXPLAIN QUERY PLAN " + query, values)
+            defer { sqlite3_finalize(statement) }
+            var result = ""
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let entry = sqlite3_column_text(statement, 3) { result += String(cString: entry) + "\n" }
+            }
+            return result
+        }
+        for analyzed in [false, true] {
+            if analyzed { try box.update("ANALYZE", []) }
+            let due = try plan(SessionGroupMailbox.overdueReceiptsQuery, [String(deadline.timeIntervalSince1970)])
+            let absent = try plan(SessionGroupMailbox.absentSendersQuery, [])
+            try expect(due.contains("message_receipt_due"), due)
+            try expect(absent.contains("message_pending_age"), absent)
+            try expectEqual(try box.overdueReceipts(at: deadline).map(\.id), [messages[0].id, messages[1].id])
+            try expect(try box.hasAbsentSenders)
+        }
+        try box.acknowledge([messages[3].id], groupID: group, recipientID: target)
+        try expect(!(try box.hasAbsentSenders))
     }
 
     @MainActor func testParallelDirectoryObservation() async throws {

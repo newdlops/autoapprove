@@ -41,16 +41,19 @@ extension ApprovalEngine {
                         self.refreshGroupWaits()
                         self.publish()
                     }
-                    let hasDelivery = try box.hasNotificationWork || box.hasPendingReceipts || box.hasAbsentSenders || box.hasOutstandingQuestions
+                    let canRecover = !self.snapshot.paused && Date().timeIntervalSince(self.groupRecoveryAt) >= 5
+                    let hasWork = try box.hasNotificationWork || box.hasPendingReceipts || box.hasAbsentSenders
+                    let hasQuestions = try (canRecover || !hasWork) && box.hasOutstandingQuestions
+                    let hasDelivery = hasWork || hasQuestions
                     guard hasDelivery || expiration != nil else {
                         self.groupMailboxIdleSessions.removeAll()
                         self.groupMailboxTask = nil
                         return
                     }
                     if !hasDelivery, let expiration { delay = max(0.1, expiration.timeIntervalSinceNow) }
-                    if !self.snapshot.paused, Date().timeIntervalSince(self.groupRecoveryAt) >= 5 {
+                    if canRecover {
                         self.groupRecoveryAt = Date()
-                        if try box.hasOutstandingQuestions { await self.recoverGroupQuestions(box) }
+                        if hasQuestions { await self.recoverGroupQuestions(box) }
                     }
                     if hasDelivery { try await self.deliverGroupMailboxNotifications() }
                     if let expiration { delay = min(delay, max(0.1, expiration.timeIntervalSinceNow)) }

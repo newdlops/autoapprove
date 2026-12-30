@@ -510,9 +510,10 @@ public final class SessionGroupMailbox {
 
     private static let pendingFilter = "acknowledged IS NULL AND last_result IS NOT 'answered' AND last_result IS NOT 'superseded' AND last_result IS NOT 'expired'"
 
-    var hasAbsentSenders: Bool { get throws {
-        try scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE acknowledged IS NULL AND last_result='sender_absent')") != 0
-    } }
+    // Include the partial-index predicate explicitly. SQLite does not infer it
+    // from last_result='sender_absent' and otherwise scans the entire history.
+    static let absentSendersQuery = "SELECT EXISTS(SELECT 1 FROM messages INDEXED BY message_pending_age WHERE \(pendingFilter) AND last_result='sender_absent')"
+    var hasAbsentSenders: Bool { get throws { try scalar(Self.absentSendersQuery) != 0 } }
 
     package func reconcileSenders(group: UUID, members: Set<UUID>) throws {
         let ids = String(decoding: try JSONEncoder().encode(members), as: UTF8.self)
@@ -573,11 +574,15 @@ public final class SessionGroupMailbox {
         let scheduledAt: Double
     }
 
+    // Without table statistics ORDER BY sequence can make SQLite prefer a
+    // full scan. Sort just the due receipts, preserving submission order.
+    static let overdueReceiptsQuery = """
+        SELECT id,group_id,recipient_id,last_result,next_attempt FROM messages INDEXED BY message_receipt_due
+        WHERE \(awaitingReceipt) AND next_attempt<=? ORDER BY sequence
+        """
+
     func overdueReceipts(at date: Date = Date()) throws -> [DueReceipt] {
-        let query = try statement("""
-            SELECT id,group_id,recipient_id,last_result,next_attempt FROM messages
-            WHERE \(Self.awaitingReceipt) AND next_attempt<=? ORDER BY sequence
-            """, [String(date.timeIntervalSince1970)])
+        let query = try statement(Self.overdueReceiptsQuery, [String(date.timeIntervalSince1970)])
         defer { sqlite3_finalize(query) }
         func uuid(_ index: Int32) -> UUID? { sqlite3_column_text(query, index).flatMap { UUID(uuidString: String(cString: $0)) } }
         var receipts: [DueReceipt] = []

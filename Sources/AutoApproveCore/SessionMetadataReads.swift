@@ -45,3 +45,145 @@ final class SessionMetadataReads: Sendable {
         }
     }
 }
+
+/// The process inventory and environment are fresh for every caller. A new
+/// server at the same path must not join work still reading the old server.
+struct SessionMetadataInput {
+    struct Server: Equatable, Sendable {
+        let home: String
+        let device: dev_t?
+        let inode: ino_t?
+
+        init(home: String) {
+            self.home = home
+            var info = stat()
+            if let path = CodexQueueConnection.socketPath(home: home), lstat(path, &info) == 0 {
+                device = info.st_dev
+                inode = info.st_ino
+            } else {
+                device = nil
+                inode = nil
+            }
+        }
+    }
+
+    let session: AgentSession
+    let process: ProcessRecord
+    let environment: [String: String]?
+    let server: Server?
+
+    static func prepare(_ inputs: [(AgentSession, ProcessRecord)], environments: [Int32: [String: String]]?,
+                        codexEnvironment: (ProcessRecord) -> [String: String]?) -> [Self] {
+        var servers: [String: Server] = [:]
+        return inputs.map { session, record in
+            let environment = environments.map { $0[record.pid] } ??
+                (session.agent == .codex ? codexEnvironment(record) : ProcessEnvironment.read(record))
+            var server: Server?
+            if session.agent == .codex, let environment {
+                let path = environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex"
+                if let existing = servers[path] { server = existing }
+                else if let home = CodexGroupIdentity.home(environment: environment) {
+                    server = Server(home: home)
+                    servers[path] = server
+                }
+            }
+            return Self(session: session, process: record, environment: environment, server: server)
+        }
+    }
+}
+
+/// Passive consumers can request different subsets in different orders. Only
+/// share overlapping work. Completed results, including failures, never remain
+/// in this table. Each consumer still verifies its own process and tab.
+@MainActor final class SessionMetadataObservations {
+    struct Key: Equatable {
+        let process: ProcessRecord
+        let parent: ProcessRecord?
+        let terminal: TerminalKind
+        let cwd: String
+        let title: String?
+        let environment: [String: String]?
+        let server: SessionMetadataInput.Server?
+        let binding: String?
+        let saved: CodexSessionDirectory?
+        let excluded: Set<UUID>
+        let mcp: UUID?
+        let clearTarget: SessionGroupClearTarget?
+        let transition: CodexAccountTransitionState?
+        let hook: UUID?
+        let clear: Date?
+        let conversation: Date?
+        let automation: UInt64
+    }
+
+    typealias Rows = [String: SessionGroupLiveSession]
+    private final class Batch {
+        let token: UUID
+        let task: Task<Rows, Error>
+        var waiters = Set<UUID>()
+
+        init(token: UUID, task: Task<Rows, Error>) {
+            self.token = token
+            self.task = task
+        }
+    }
+    private var pending: [String: (key: Key, batch: Batch)] = [:]
+
+    func invalidate() {
+        for entry in pending.values { entry.batch.task.cancel() }
+        pending.removeAll()
+    }
+
+    func read(_ inputs: [SessionMetadataInput], key: (SessionMetadataInput) -> Key,
+              fetch: @escaping @MainActor ([SessionMetadataInput]) async throws -> Rows) async throws -> Rows {
+        try Task.checkCancellation()
+        var joins: [UUID: (batch: Batch, ids: [String])] = [:]
+        var missing: [SessionMetadataInput] = []
+        var keys: [String: Key] = [:]
+        for input in inputs {
+            let id = input.session.id, identity = key(input)
+            if let current = pending[id], current.key == identity, !current.batch.task.isCancelled {
+                joins[current.batch.token, default: (current.batch, [])].ids.append(id)
+            } else {
+                missing.append(input)
+                keys[id] = identity
+            }
+        }
+        if !missing.isEmpty {
+            let token = UUID()
+            let task = Task { [missing] in
+                defer {
+                    for input in missing where pending[input.session.id]?.batch.token == token {
+                        pending[input.session.id] = nil
+                    }
+                }
+                try Task.checkCancellation()
+                return try await fetch(missing)
+            }
+            let batch = Batch(token: token, task: task)
+            for (id, identity) in keys { pending[id] = (identity, batch) }
+            joins[token] = (batch, Array(keys.keys))
+        }
+        // One consumer may be dismissed while another is still saving a
+        // profile. Only the last cancellation can stop the underlying read.
+        let waiter = UUID()
+        let batches = Array(joins.values)
+        for (batch, _) in batches { batch.waiters.insert(waiter) }
+        return try await withTaskCancellationHandler {
+            defer { for (batch, _) in batches { batch.waiters.remove(waiter) } }
+            var rows: Rows = [:]
+            for (batch, ids) in batches {
+                let result = try await batch.task.value
+                try Task.checkCancellation()
+                for id in ids { rows[id] = result[id] }
+            }
+            return rows
+        } onCancel: {
+            Task { @MainActor in
+                for (batch, _) in batches where batch.waiters.remove(waiter) != nil && batch.waiters.isEmpty {
+                    batch.task.cancel()
+                }
+            }
+        }
+    }
+}

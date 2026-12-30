@@ -31,15 +31,61 @@ extension ApprovalEngine {
     }
 
     func collectGroupMetadata(_ inputs: [(AgentSession, ProcessRecord)], agySnapshot: [String: AgyState], priority: TaskPriority,
-                              environments: [Int32: [String: String]]? = nil) async throws -> [(SessionGroupLiveSession, [String: String]?)] {
-        let registry = claudeRegistryReader, codexReader = codexGroupReader, codexEnvironment = codexGroupEnvironment
-        let rows = try await sessionMetadataReads.map(inputs, priority: priority) { pair -> (SessionGroupLiveSession, [String: String]?)? in
-            let (original, record) = pair
-            let environment = environments.map { $0[record.pid] } ?? (original.agent == .codex ? codexEnvironment(record) : ProcessEnvironment.read(record))
+                              environments: [Int32: [String: String]]? = nil,
+                              shared: Bool = false, inventory: [Int32: ProcessRecord]? = nil) async throws -> [(SessionGroupLiveSession, [String: String]?)] {
+        guard !inputs.isEmpty else { return [] }
+        let epoch = observationEpoch, codexEnvironment = codexGroupEnvironment
+        // Selected agent rows omit the shell. Use the complete inventory for
+        // tab ownership even when a caller requests just one conversation.
+        let byPID = inventory ?? ProcessDiscovery.index(records)
+        let prepared = await Task.detached(priority: priority) {
+            SessionMetadataInput.prepare(inputs, environments: environments, codexEnvironment: codexEnvironment)
+        }.value
+        try Task.checkCancellation()
+        guard epoch == observationEpoch else { throw CancellationError() }
+        let rows: SessionMetadataObservations.Rows
+        if shared && !remoteInputStopped {
+            let clearTargets = (groupClearOperations ?? []).flatMap(\.targets)
+            rows = try await metadataObservations.read(prepared, key: { input in
+                let session = input.session, id = session.id
+                return .init(process: input.process, parent: byPID[input.process.parent], terminal: session.terminal, cwd: session.cwd,
+                             title: session.terminalTitle, environment: input.environment, server: input.server,
+                             binding: session.codexApprovalBinding?.threadID, saved: codexDirectories[id],
+                             excluded: invalidatedGroupConversationIDs[id] ?? [],
+                             mcp: session.agent == .codex ? groupMCPIdentity(for: session, home: input.server?.home)?.conversationID : nil,
+                             clearTarget: clearTargets.last { $0.identifies(session) },
+                             transition: input.server.flatMap { codexAccountTransitionStates[$0.home] },
+                             hook: agySnapshot[id]?.revision, clear: profileClearOrigins[id]?.at,
+                             conversation: groupConversationStarts[id]?.since, automation: automationRuntime.epoch(id))
+            }, fetch: { [self] batch in
+                try await readGroupMetadata(batch, records: byPID, agySnapshot: agySnapshot, priority: priority)
+            })
+        } else {
+            rows = try await readGroupMetadata(prepared, records: byPID, agySnapshot: agySnapshot, priority: priority)
+        }
+        try Task.checkCancellation()
+        guard epoch == observationEpoch else { throw CancellationError() }
+        // The caller's complete selection is the ambiguity boundary, even
+        // when its results arrived from multiple overlapping batches.
+        let directories = CodexDirectoryObservation.unique(rows.compactMapValues(\.codexObservation))
+        return prepared.compactMap { input in
+            guard var row = rows[input.session.id] else { return nil }
+            row.session = input.session
+            row.codexObservation = directories[row.id]
+            row.codexDirectory = row.codexObservation?.directory
+            return (row, input.environment)
+        }
+    }
+
+    private func readGroupMetadata(_ inputs: [SessionMetadataInput], records: [Int32: ProcessRecord], agySnapshot: [String: AgyState],
+                                   priority: TaskPriority) async throws -> SessionMetadataObservations.Rows {
+        let registry = claudeRegistryReader, codexReader = codexGroupReader
+        let rows = try await sessionMetadataReads.map(inputs, priority: priority) { input -> (SessionGroupLiveSession, [String: String]?)? in
+            let original = input.session, record = input.process, environment = input.environment
             var row = SessionGroupLiveSession(session: original, conversationID: nil, providerHome: nil)
             switch original.agent {
             case .codex:
-                row.providerHome = CodexGroupIdentity.home(environment: environment)
+                row.providerHome = input.server?.home
                 do {
                     if let location = try codexReader(record), UUID(uuidString: location.threadID) != nil {
                         row.conversationID = location.threadID
@@ -79,13 +125,15 @@ extension ApprovalEngine {
             }
             return (row, environment)
         }.compactMap { $0 }
-        let directories = try await readCodexDirectories(rows, records: ProcessDiscovery.index(records), priority: priority)
-        return rows.map { observation, environment in
-            var row = observation
+        let homes = Dictionary(inputs.compactMap { input in input.server.map { (input.session.id, $0.home) } },
+                               uniquingKeysWith: { first, _ in first })
+        let directories = try await readCodexDirectories(rows, records: records, priority: priority, processHomes: homes)
+        var result: SessionMetadataObservations.Rows = [:]
+        for (var row, _) in rows {
             row.codexObservation = directories[row.id]
-            row.codexDirectory = row.codexObservation?.directory
-            return (row, environment)
+            result[row.id] = row
         }
+        return result
     }
 
     /// A report can observe an exact rollout or reuse a corroborated receipt for

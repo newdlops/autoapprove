@@ -2023,7 +2023,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard targets.count<=128 else {throw AppError.message("프로필에는 최대 128개 세션을 저장합니다.")}
         let reader=groupProcessReader
         let pids = Set(targets.map(\.pid))
-        let observed=try await readSessionGroupSessions(selectedIDs: Set(targetsByID.keys), reconcile:false, useStatusCache:savedSlots.isEmpty, priority:.userInitiated)
+        let observed=try await readSessionGroupSessions(selectedIDs: Set(targetsByID.keys), reconcile:false, useStatusCache:savedSlots.isEmpty, priority:.userInitiated,
+                                                       shareMetadata: collectChoices && savedSlots.isEmpty)
         let identities = Dictionary(uniqueKeysWithValues: observed.map { live in
             var row = live
             if row.session.agent == .codex, let id = row.conversationID, currentCodexID(row.id, id) == nil {
@@ -5553,6 +5554,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     static let groupMCPIdentityLifetime: TimeInterval = 120
     static let missingCodexGroupIdentity = "로컬 대화 기록과 MCP 호출 정보로 이 터미널의 ID를 확인할 수 없습니다. 세션 ID 갱신을 실행하면 원래 탭의 새 /status 응답을 확인합니다."
     let sessionMetadataReads = SessionMetadataReads()
+    let metadataObservations = SessionMetadataObservations()
     var groupIdentityObservationTask: Task<[SessionGroupLiveSession], Error>?
     var groupStatusQueries: Set<String> = []
     var groupClearOperations: [SessionGroupClearOperation]?
@@ -6435,6 +6437,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func invalidateObservationTasks() {
         observationEpoch &+= 1
+        metadataObservations.invalidate()
         terminalDirectoryTask?.cancel(); terminalDirectoryTask = nil
         nextTerminalDirectoryRead = 0
         for task in conversationListReads.values { task.cancel() }

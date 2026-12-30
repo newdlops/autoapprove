@@ -705,7 +705,7 @@ extension ApprovalEngine {
         let epoch = observationEpoch
         let pending = Task {
             defer { if observationEpoch == epoch { groupIdentityObservationTask = nil } }
-            var observed = try await readSessionGroupSessions()
+            var observed = try await readSessionGroupSessions(shareMetadata: true)
             try Task.checkCancellation()
             guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
             for index in observed.indices {
@@ -734,7 +734,8 @@ extension ApprovalEngine {
         session.terminal == .claudeBackground || claudeParents[session.id] != nil || registeredBackgroundClaude.contains(session.id)
     }
 
-    func readSessionGroupSessions(runtimeID: String? = nil, selectedIDs: Set<String>? = nil, reconcile: Bool = true, useStatusCache: Bool = true, priority: TaskPriority = .utility) async throws -> [SessionGroupLiveSession] {
+    func readSessionGroupSessions(runtimeID: String? = nil, selectedIDs: Set<String>? = nil, reconcile: Bool = true, useStatusCache: Bool = true, priority: TaskPriority = .utility,
+                                  shareMetadata: Bool = false) async throws -> [SessionGroupLiveSession] {
         let epoch = observationEpoch
         let candidates = runtimeID.map { sessions[$0].map { [$0] } ?? [] } ?? selectedIDs.map { $0.compactMap { sessions[$0] } } ?? Array(sessions.values)
         let originals = candidates.filter { $0.agent != .shell && $0.phase != .ended && $0.pid > 0 && !isBackgroundGroupSession($0) }
@@ -764,7 +765,8 @@ extension ApprovalEngine {
                   "/dev/" + record.tty == original.tty else { return nil }
             return (original, record)
         }
-        let rows = try await collectGroupMetadata(inputs, agySnapshot: agySnapshot, priority: priority)
+        let rows = try await collectGroupMetadata(inputs, agySnapshot: agySnapshot, priority: priority,
+                                                  shared: shareMetadata && useStatusCache, inventory: discovered)
         let byPID = try await Task.detached(priority: priority) { ProcessDiscovery.index(try reader()) }.value
         try Task.checkCancellation()
         guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
