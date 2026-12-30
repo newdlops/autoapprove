@@ -424,6 +424,10 @@ extension ApprovalEngine {
         return await Task.detached(priority: .userInitiated) { check(session.tty) }.value
     }
 
+    func hasBackgroundStatusInput(_ session: AgentSession) -> Bool {
+        session.agent == .codex && session.terminal == .terminal && screenAdapters[.terminal]?.backgroundStatusInput != nil
+    }
+
     /// Read a status card or navigate a newly opened Codex status modal.
     package func statusConversationID(_ original: AgentSession,backgroundOnly:Bool = false, markRepeatedCard: Bool = false,
                                       waitForInput: Bool = true, requireIdle: Bool = false, forGroupClear: Bool = false) async throws -> String {
@@ -441,8 +445,7 @@ extension ApprovalEngine {
         }
         // The selected tab can change while Codex renders. Use the original
         // tab for navigation even if the query started in the selected tab.
-        let exactTab = original.agent == .codex && original.terminal == .terminal &&
-            screenAdapters[.terminal]?.backgroundStatusInput != nil
+        let exactTab = hasBackgroundStatusInput(original)
         let backgroundModal = backgroundOnly && exactTab
         let before = backgroundModal ? try await readGroupTerminalFrame(original) :
             try await remoteTerminal(sessionID: runtime, realtime: true, textOnly: original.agent == .codex, requireFresh: original.agent == .codex)

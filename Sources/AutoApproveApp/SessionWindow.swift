@@ -397,12 +397,12 @@ private enum SessionListSort: String, CaseIterable {
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
         SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), position: viewUpdates.position(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
             setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
-            rename: { renamingTab = session },
             reveal: { reveal(session) })
             .tag(session.id)
             .padding(.vertical, 2)
             .help((!manualLayout ? "" : grouped ? (session.sessionGroup?.role == .leader ? "그룹장은 그룹의 첫 행에 표시됩니다.\n" : "같은 단계의 세션 사이로 드래그해 순서를 바꿉니다.\n") : "드래그하면 목록 순서를 바꿉니다.\n")
-                + (session.canReveal ? "더블클릭하면 이 터미널을 열고 강조합니다." : AppHelp.reveal(session, opening: false)))
+                + (session.canReveal ? "더블클릭하면 이 터미널을 열고 강조합니다." : AppHelp.reveal(session, opening: false))
+                + (session.canRenameTerminalTab ? "\n우클릭 메뉴에서 탭 제목을 변경할 수 있습니다." : ""))
     }
     private var sortDescription: String {
         let order = sort == .manual ? sort.title : sort.title + (ascending ? " ↑" : " ↓")
@@ -750,14 +750,13 @@ private struct SessionRow: View {
     let paused: Bool
     let selected: Bool
     let setAutomatic: (Bool) -> Void
-    let rename: () -> Void
     let reveal: () -> Void
     @StateObject private var actions = SessionRowActions()
 
     var body: some View {
         // Update the live handlers even when the display value is unchanged.
         // The box belongs to this row, not to the parent captured by a handler.
-        let _ = actions.update(automatic: setAutomatic, rename: rename, reveal: reveal)
+        let _ = actions.update(automatic: setAutomatic, reveal: reveal)
         SessionRowDisplay(session: session, modelLabel: modelLabel, position: position, paused: paused, selected: selected, actions: actions).equatable()
     }
 }
@@ -765,14 +764,12 @@ private struct SessionRow: View {
 @MainActor
 private final class SessionRowActions: ObservableObject, Equatable {
     private var automaticHandler: ((Bool) -> Void)?
-    private var renameHandler: (() -> Void)?
     private var revealHandler: (() -> Void)?
 
-    func update(automatic: @escaping (Bool) -> Void, rename: @escaping () -> Void, reveal: @escaping () -> Void) {
-        automaticHandler = automatic; renameHandler = rename; revealHandler = reveal
+    func update(automatic: @escaping (Bool) -> Void, reveal: @escaping () -> Void) {
+        automaticHandler = automatic; revealHandler = reveal
     }
     func setAutomatic(_ value: Bool) { automaticHandler?(value) }
-    func rename() { renameHandler?() }
     func reveal() { revealHandler?() }
     nonisolated static func == (lhs: SessionRowActions, rhs: SessionRowActions) -> Bool { lhs === rhs }
 }
@@ -822,19 +819,12 @@ private struct SessionRowDisplay: View, Equatable {
                         Text(fields.dropFirst().joined(separator: " · ")).lineLimit(1).layoutPriority(1).help(modelLabel)
                     }
                 }
-                if session.canRenameTerminalTab {
+                if session.canRenameTerminalTab, let title = session.terminalTitle, !title.isEmpty {
                     Spacer(minLength: 1)
-                    Button(action: actions.rename) {
-                        HStack(spacing: 4) {
-                            Text(session.terminalTitle ?? "탭 제목").lineLimit(1).truncationMode(.tail)
-                            Image(systemName: "pencil").fixedSize()
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("터미널 탭 제목 변경")
-                    .accessibilityValue(session.terminalTitle ?? "제목 없음")
-                    .help((session.terminalTitle.map { $0 + "\n" } ?? "") + "터미널 탭 제목 변경")
+                    Text(title).lineLimit(1).truncationMode(.tail)
+                        .accessibilityLabel("터미널 탭 제목")
+                        .accessibilityValue(title)
+                        .help(title + "\n우클릭 메뉴에서 탭 제목을 변경할 수 있습니다.")
                 }
             }.font(.caption).foregroundStyle(.secondary)
         }.contentShape(Rectangle())

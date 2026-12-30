@@ -4,11 +4,17 @@ import {mkdir,readFile,readdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 
-const build=path.resolve('.build/release'),directory=path.resolve('.runtime/native-session-row-check');
+const build=path.resolve(process.env.AUTOAPPROVE_BUILD_DIR || '.build/release'),directory=path.resolve('.runtime/native-session-row-check');
 await mkdir(directory,{recursive:true,mode:0o700});
 const source=await readFile('Sources/AutoApproveApp/SessionWindow.swift','utf8');
 const start=source.indexOf('private struct SessionRow:'),end=source.indexOf('\nprivate struct SessionDetail:',start);
 assert.ok(start>=0&&end>start&&source.includes('struct SessionRowDisplay:'));
+const menu=source.indexOf('.contextMenu(forSelectionType: String.self)'),primary=source.indexOf('} primaryAction:',menu);
+assert.ok(menu>=0&&primary>menu);
+assert.match(source.slice(menu,primary),/Button\("터미널 탭 제목 변경…"[^}]*renamingTab = session \}\s*\.disabled\(!session\.canRenameTerminalTab\)/);
+assert.equal(source.match(/\brenamingTab\s*=(?!=)/g)?.length,1,'Only the context menu may open the rename sheet');
+assert.match(source.slice(primary,start),/primaryActionSession\(ids, rowIDs: flatIDs\) \{ reveal\(session\) \}/);
+assert.doesNotMatch(source.slice(start,end),/actions\.rename|renameHandler/);
 const editor=await readFile('Sources/AutoApproveApp/SessionCustomizationEditor.swift','utf8');
 const a=editor.indexOf('extension SessionColor {'),b=editor.indexOf('\nstruct SessionCustomizationEditor:',a);
 assert.ok(a>=0&&b>a);

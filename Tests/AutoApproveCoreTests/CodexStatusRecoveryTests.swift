@@ -12,6 +12,17 @@ private final class StatusTabFixture: @unchecked Sendable {
     let ids = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     static let idle = "Codex\n› \n ? for shortcuts"
+    static let welcome = """
+    >_ OpenAI Codex (v0.180.0)
+    ~
+    Tip: Use /help.
+    ────────────────────────────────────
+    › Ask Codex to do anything
+    ────────────────────────────────────
+    fixture-model default · ~
+    ← for agents · ? for shortcuts
+    """
+    private var composer = idle
     static let working = "Codex\n• Working (3s • esc to interrupt)\n› \n ? for shortcuts"
     private let lock = NSLock()
     private var screen = idle
@@ -42,15 +53,21 @@ private final class StatusTabFixture: @unchecked Sendable {
         try lock.withLock {
             guard target.tty == "/dev/" + records[1].tty, target.sourceIdentity?.pid == records[1].pid,
                   raw == screen else { throw AppError.message("Wrong tab or frame") }
-            if !status, input.text == "/status", screen == Self.idle {
+            if !status, input.text == "/status", screen == Self.idle || screen == Self.welcome {
+                composer = screen
                 trace.append(input.text)
-                screen = race == .navigationDenied ? overview("Server: remote\nModel: fixture\nWeekly limit: 80%") : modal(ids[1])
+                screen = race == .navigationDenied || composer == Self.welcome ? overview("Server: remote\nModel: fixture\nWeekly limit: 80%") : modal(ids[1])
                 return .sent
             }
             if status, input.kind == .left, race == .navigationDenied {
                 race = .none
                 trace.append("left refused")
                 throw RemoteHTTPError(409, "Navigation unavailable", diagnostics: ["delivery": "not_started"])
+            }
+            if status, input.kind == .left, CodexStatusIdentity.modalPage(screen) == .overview {
+                trace.append("left")
+                screen = modal(ids[1])
+                return .sent
             }
             guard status, input.kind == .escape, input.text.isEmpty, CodexStatusIdentity.modalPage(screen) != nil else {
                 trace.append("unexpected input")
@@ -61,7 +78,7 @@ private final class StatusTabFixture: @unchecked Sendable {
             switch action {
             case .none:
                 trace.append("escape")
-                screen = Self.idle
+                screen = composer
                 return .sent
             case .repaint:
                 screen = screen.replacingOccurrences(of: "Test", with: "Test updated")
@@ -82,11 +99,13 @@ private final class StatusTabFixture: @unchecked Sendable {
         }
     }
 
-    @MainActor func setup(known: Bool) async throws -> (ApprovalEngine, SessionGroup, AgentSession) {
+    @MainActor func setup(known: Bool, predecessor: String? = nil) async throws -> (ApprovalEngine, SessionGroup, AgentSession) {
+        let title = predecessor.map { _ in "Previous | project" }
         let sessions = records.map { row in
             var item = AgentSession(id: row.key, agent: row.agent!, pid: row.pid, started: row.started,
                                     tty: "/dev/" + row.tty, cwd: "/project", terminal: .terminal)
             item.phase = .idle
+            if item.agent == .codex { item.terminalTitle = title }
             return item
         }
         let worker = records[1], formatter = DateFormatter()
@@ -101,15 +120,25 @@ private final class StatusTabFixture: @unchecked Sendable {
         adapter.canNavigateStatusModal = { _ in false }
         adapter.backgroundInput = { [self] target, raw, _, input in try write(target, raw, input, status: false) }
         adapter.backgroundStatusInput = { [self] target, raw, _, input in try write(target, raw, input, status: true) }
-        let engine = try ApprovalEngine(paths: .init(directory: directory), claudeRegistryReader: { [self] rows in
+        adapter.profileTitles = { _ in title.map { [sessions[1].tty: $0] } ?? [:] }
+        let transport = CodexReplyTransport(prepare: { _,_ in throw CancellationError() }, send: { _,_ in throw CancellationError() },
+            queueHome: { _ in .init(executable: "", home: "/fixture/home", threadID: "") })
+        let queue = CodexQueueTransport(list: { _ in [] }, delete: { _,_ in .init(removed: []) }, conversations: { _,_ in
+            predecessor.map { [.init(id: $0, title: "Previous", name: "Previous")] } ?? []
+        })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), questionTransport: transport, claudeRegistryReader: { [self] rows in
             rows.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: ids[0], status: "idle") }
         }, processReader: { [self] in records }, screenAdapters: [.terminal: adapter], terminalInputAvailable: { false },
-            terminalInputIdentity: { $0 == worker.pid ? identity : nil },
+            terminalInputIdentity: { $0 == worker.pid ? identity : nil }, codexQueue: queue,
             codexGroupReader: { [self] row in
+                if let predecessor, row.pid == worker.pid { return .init(threadID: predecessor, database: "/fixture/home/thread_history_1.sqlite") }
                 guard known, row.pid == worker.pid else { return nil }
                 return .init(threadID: ids[1], database: "/fixture/home/thread_history_1.sqlite")
             }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] },
-            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+            isolateByDefault: true, nativeKeyboardActivity: .inactive, terminalProfileLayoutReader: { ttys in
+                ttys.enumerated().map { index, tty in .init(tty: tty, windowID: 42, windowOrder: 0, tabOrder: index,
+                    customTitle: tty == sessions[1].tty ? title : nil) }
+            })
         engine.updateDiscovery(sessions, records: records)
         await engine.connectScreenHost(.terminal)
         let members = sessions.enumerated().map { index, session in
@@ -122,6 +151,98 @@ private final class StatusTabFixture: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testProfileBackgroundStatusLifecycle() async throws {
+        let tab = StatusTabFixture()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, _, worker) = try await tab.setup(known: false)
+        defer { engine.stop() }
+        tab.show(StatusTabFixture.welcome)
+        let rows = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)
+        guard let candidate = rows.first(where: { $0.id == worker.id && $0.pendingConversationLookup }) else {
+            throw AppError.message("Expected an unresolved background profile tab")
+        }
+        let resolved = try await engine.resolveProfileConversation(candidate)
+        try expectEqual(resolved.entry.conversationID, tab.ids[1])
+        try expect(!resolved.pendingConversationLookup)
+        try expectEqual(tab.writes, ["/status", "left", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.welcome)
+        tab.show(StatusTabFixture.welcome, race: .navigationDenied)
+        var failed = false
+        do { _ = try await engine.resolveProfileConversation(candidate) } catch { failed = true }
+        try expect(failed)
+        try expectEqual(tab.writes, ["/status", "left refused", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.welcome)
+        tab.show(tab.modal(tab.ids[1]))
+        try expectEqual(try await engine.resolveProfileConversation(candidate).entry.conversationID, tab.ids[1])
+        try expectEqual(tab.writes, [], "The user's status sheet must remain open")
+        tab.show("Codex\n› unfinished draft\n ? for shortcuts")
+        _ = try? await engine.resolveProfileConversation(candidate)
+        try expectEqual(tab.writes, [], "Never append /status to user input")
+    }
+
+    @MainActor func testProfileCancellationRestoresWelcome() async throws {
+        let tab = StatusTabFixture()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, _, worker) = try await tab.setup(known: false)
+        defer { engine.stop() }
+        tab.show(StatusTabFixture.welcome)
+        let rows = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)
+        guard let candidate = rows.first(where: { $0.id == worker.id }) else { throw AppError.message("Missing tab") }
+        let query = Task { try await engine.resolveProfileConversation(candidate) }
+        for _ in 0..<500 where !tab.writes.contains("left") { try await Task.sleep(for: .milliseconds(10)) }
+        query.cancel()
+        do {
+            _ = try await query.value
+            throw AppError.message("Cancelled profile published a result")
+        } catch is CancellationError {}
+        try expectEqual(tab.writes, ["/status", "left", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.welcome)
+    }
+
+    @MainActor func testProfileClearRetiredTitle() async throws {
+        try expect(CodexStatusIdentity.isWelcomeReset(StatusTabFixture.welcome))
+        try expect(!CodexStatusIdentity.isWelcomeReset(StatusTabFixture.welcome.replacingOccurrences(of: "\n~\n", with: "\n~ archived answer\n")))
+        let tab = StatusTabFixture(), old = UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, _, worker) = try await tab.setup(known: false, predecessor: old)
+        defer { engine.stop() }
+        let live = try await engine.sessionGroupSessions()
+        try expectEqual(live.first { $0.id == worker.id }?.conversationID, old)
+        engine.receiveScreen(sessionID: worker.id, raw: StatusTabFixture.idle, generation: "chat")
+        tab.show(StatusTabFixture.welcome)
+        engine.receiveScreen(sessionID: worker.id, raw: tab.visible, generation: "reset")
+        for layout in [false, true] {
+            let rows = try await engine.terminalProfileSaveCandidates(readWindowLayout: layout)
+            guard let row = rows.first(where: { $0.id == worker.id }), row.pendingConversationLookup,
+                  row.entry.conversationID.isEmpty, row.captureIssue == nil else {
+                throw AppError.message("A retired title prevented a fresh profile lookup (layout \(layout))")
+            }
+            if !layout { continue }
+            try expectEqual(tab.writes, [], "Listing a draft must not send commands")
+            let resolved = try await engine.resolveProfileConversation(row)
+            try expectEqual(tab.writes, ["/status", "left", "escape"])
+            try expectEqual(tab.visible, StatusTabFixture.welcome)
+            try expectEqual(resolved.entry.conversationID, tab.ids[1])
+            try expectEqual(resolved.entry.terminalTab, row.entry.terminalTab)
+            let store = TerminalProfileStore(directory: tab.directory.appendingPathComponent("saved"))
+            let saved = try store.save(TerminalSessionProfile(name: "Clear", entries: [resolved.entry]).validatedForSaving(newCLIIDs: []))
+            let loaded = try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(saved.id)))
+            try expectEqual(loaded.entries.first?.conversationID, tab.ids[1])
+            // The screen monitor can deliver the query frames after the
+            // explicit lookup has already verified the return to the composer.
+            for frame in [tab.overview("Server: remote\nModel: fixture"), tab.modal(tab.ids[1]), tab.visible] {
+                engine.receiveScreen(sessionID: worker.id, raw: frame, generation: "reset")
+            }
+            let fresh = try await engine.terminalProfileSaveCandidates(readWindowLayout: true, sessionIDs: [worker.id])
+            try expectEqual(fresh.first?.entry.conversationID, tab.ids[1])
+            try expectEqual(tab.writes.count, 3)
+            engine.receiveScreen(sessionID: worker.id, raw: StatusTabFixture.working, generation: "reset")
+            engine.receiveScreen(sessionID: worker.id, raw: tab.visible, generation: "reset")
+            let next = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)
+            try expect(next.first { $0.id == worker.id }?.pendingConversationLookup == true, "A later clear must retire the verified ID")
+        }
+    }
+
     @MainActor func testClearStatusRestorationAfterRefusedInput() async throws {
         // Reproduce a several-minute Apple Event outage without blocking the test on a real Mac.
         try expectNil(ApprovalEngine.groupFrameReadDelay(retry: 4, elapsed: 3, restoringStatus: false, cooldown: 12))

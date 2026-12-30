@@ -26,7 +26,7 @@ public struct CodexStatusIdentity: Codable {
             if line.hasPrefix("•") || line.hasPrefix("●") || line.hasPrefix("◦") ||
                 line.hasPrefix("›") || line.hasPrefix("»") || line.contains("```") { return false }
             if tip { continue }
-            if line.hasPrefix("/") || line.hasPrefix("~/") || line.hasPrefix("…/") ||
+            if line == "~" || line.hasPrefix("/") || line.hasPrefix("~/") || line.hasPrefix("…/") ||
                 line.hasPrefix("model:") || line.hasPrefix("directory:") { continue }
             return false
         }

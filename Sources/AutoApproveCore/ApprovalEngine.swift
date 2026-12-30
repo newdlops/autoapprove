@@ -88,7 +88,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         var token: String { PromptDetector.fingerprint(runtimeID + "\u{0}" + ptyID + "\u{0}" + incarnationID + "\u{0}" + String(ownerPID)) }
     }
-    struct RemoteObservedScreen: Sendable { var raw: String; var generation: String; var observedAt: Date; var appearance: TerminalAppearance? = nil; var cursor: TerminalCursor? = nil; var orcaBinding: RemoteOrcaBinding? = nil; var display: TerminalTextSnapshot? = nil }
+    struct RemoteObservedScreen: Sendable {
+        var raw: String
+        var generation: String
+        var observedAt: Date
+        var appearance: TerminalAppearance? = nil
+        var cursor: TerminalCursor? = nil
+        var orcaBinding: RemoteOrcaBinding? = nil
+        var display: TerminalTextSnapshot? = nil
+        // Only while Session status covers an observed empty welcome pane.
+        var welcomeUnderStatus: String? = nil
+    }
     final class RemoteScreenRead {
         let token: UUID
         let target: ScreenTarget
@@ -1838,6 +1848,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var profileConversations: [String: ProfileConversation] = [:]
     private var profileConversationQueries: [String: UUID] = [:]
 
+    // A cleared tab can retain its launch arguments, title and approval binding
+    // long after the new thread has opened. None can revive the predecessor.
+    private func retiredProfileID(_ runtime: String, _ value: String) -> Bool {
+        guard let id = UUID(uuidString: value) else { return true }
+        return isRetiredCodexConversation(runtime, id: id) ||
+            groupStatusIdentities[runtime]?.contradictedRollout == id ||
+            profileClearOrigins[runtime].flatMap { UUID(uuidString: $0.id) } == id
+    }
+
+    private func canQueryProfileStatus(_ session: AgentSession, screen: String) async -> Bool {
+        if CodexStatusIdentity.canQuery(screen) {
+            // An unselected tab can both open and dismiss its own status
+            // modal. The shared query rechecks the stream before every key.
+            if hasBackgroundStatusInput(session), screenAdapters[.terminal]?.backgroundInput != nil { return true }
+        } else if CodexStatusIdentity.modalPage(screen) != .overview { return false }
+        return await canNavigateCodexStatus(session)
+    }
+
     public func resolveProfileConversation(_ candidate: TerminalProfileCandidate) async throws -> TerminalProfileCandidate {
         try await resolveProfileConversation(candidate, remember: true)
     }
@@ -1857,11 +1885,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         profileConversationQueries[runtime] = ticket
         defer { if profileConversationQueries[runtime] == ticket { profileConversationQueries.removeValue(forKey: runtime) } }
         func observe() async throws -> SessionGroupLiveSession {
-            let rows = try await readSessionGroupSessions(runtimeID: runtime, reconcile: false, useStatusCache: false, priority: .userInitiated)
+            let rows = try await readSessionGroupSessions(selectedIDs: [runtime], reconcile: false, useStatusCache: false, priority: .userInitiated)
             try Task.checkCancellation()
             guard observationEpoch == epoch, profileConversationQueries[runtime] == ticket, var row = rows.first, row.id == runtime,
                   row.session.pid == original.pid, row.session.started == original.started,
                   row.session.tty == original.tty, row.session.cwd == original.cwd, row.session.terminal == original.terminal else { throw changed }
+            if let id = row.conversationID, retiredProfileID(runtime, id) {
+                row.conversationID = nil
+                row.codexDirectory = nil
+            }
             if let expected = candidate.entry.providerHome, row.providerHome != expected {
                 guard row.conversationID == nil, try await questionTransport.queueHome(original).home == expected,
                       profileConversationQueries[runtime] == ticket, observationEpoch == epoch else { throw changed }
@@ -1891,14 +1923,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 confirmedHome = target.home
                 modalID = visible
                 id = target.threadID
-            } else if !first.providerIdentityAmbiguous, let screen, let resumed = await visibleProfileResumeID(original, screen: screen) {
+            } else if !first.providerIdentityAmbiguous, let screen, let resumed = await visibleProfileResumeID(original, screen: screen),
+                      !retiredProfileID(runtime, resumed.uuidString) {
                 id = resumed.uuidString.lowercased()
-            } else if !first.providerIdentityAmbiguous, let named = await profileNamedConversation(original, home: first.providerHome) {
+            } else if !first.providerIdentityAmbiguous, screen.map(CodexStatusIdentity.isWelcomeReset) != true,
+                      let named = await profileNamedConversation(original, home: first.providerHome), !retiredProfileID(runtime, named.id) {
                 confirmedHome = named.home
                 id = named.id
                 name = named.name
-            } else if let screen, CodexStatusIdentity.canQuery(screen) || CodexStatusIdentity.modalPage(screen) == .overview,
-                      await canNavigateCodexStatus(original) {
+            } else if let screen, await canQueryProfileStatus(original, screen: screen) {
                 id = try await statusConversationID(original, backgroundOnly: true, markRepeatedCard: true)
                 confirmedHome = try await questionTransport.queueHome(original).home
                 guard first.providerHome == nil || confirmedHome == first.providerHome else { throw changed }
@@ -1907,7 +1940,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 throw AppError.message("이 탭의 대화 ID를 확인하지 못했습니다. 프로필에서 이어갈 대화를 선택하거나 대화 ID를 입력해주세요.")
             }
         }
-        guard let uuid = UUID(uuidString: id), !isRetiredCodexConversation(runtime, id: uuid) else { throw changed }
+        guard let uuid = UUID(uuidString: id), !retiredProfileID(runtime, id) else { throw changed }
         var evidence = first
         evidence.providerHome = confirmedHome
         evidence.conversationID = uuid.uuidString.lowercased()
@@ -1916,7 +1949,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if let modalID, await visibleProfileScreen(original).flatMap(CodexStatusIdentity.visibleModalSessionID) != modalID { throw changed }
         let last = try await observe()
         guard !last.providerIdentityAmbiguous || modalID != nil || queriedStatus,
-              first.workingDirectory == last.workingDirectory, !isRetiredCodexConversation(runtime, id: uuid),
+              first.workingDirectory == last.workingDirectory, !retiredProfileID(runtime, id),
               last.providerHome == first.providerHome || last.providerHome == confirmedHome,
               last.conversationID.map({ UUID(uuidString: $0) == uuid }) ?? (first.conversationID == nil)
         else { throw changed }
@@ -1945,6 +1978,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         result.entry.conversationID = uuid.uuidString.lowercased()
         result.entry.providerHome = confirmedHome
         result.entry.executionSettings = settings
+        result.pendingConversationLookup = false
         result.captureIssue = nil
         result.detail = nil
         return result
@@ -2013,7 +2047,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let reader=groupProcessReader
         let pids = Set(targets.map(\.pid))
         let observed=try await readSessionGroupSessions(selectedIDs: Set(targetsByID.keys), reconcile:false, useStatusCache:savedSlots.isEmpty, priority:.userInitiated)
-        let identities=Dictionary(uniqueKeysWithValues:observed.map {($0.id,$0)})
+        let identities = Dictionary(uniqueKeysWithValues: observed.map { live in
+            var row = live
+            if row.session.agent == .codex, let id = row.conversationID, retiredProfileID(row.id, id) {
+                row.conversationID = nil
+                row.codexDirectory = nil
+            }
+            return (row.id, row)
+        })
         let needsTitle = targets.filter { session in
             guard !allowObservedTitle, session.agent == .codex,
                   let row = identities[session.id] else { return false }
@@ -2057,16 +2098,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
             var choices:[CodexProfileConversation]=[],detail:String?
             if let id=identity.conversationID.flatMap(UUID.init(uuidString:)) {entry.conversationID=id.uuidString.lowercased()}
             if session.agent == .codex {
+                let approval = (session.codexApprovalBinding?.threadID).flatMap { retiredProfileID(session.id, $0) ? nil : $0 }
                 if let proof = profileConversations[session.id],
-                   [identity.conversationID, session.codexApprovalBinding?.threadID].compactMap({ $0 }).contains(where: { UUID(uuidString: $0) != proof.id }) {
+                   retiredProfileID(session.id, proof.id.uuidString) ||
+                   [identity.conversationID, approval].compactMap({ $0 }).contains(where: { UUID(uuidString: $0) != proof.id }) {
                     profileConversations.removeValue(forKey: session.id)
                 }
                 if entry.conversationID.isEmpty {
                     do {
                         let target=try await questionTransport.queueHome(session)
                         entry.providerHome=target.home
-                        if let thread=session.codexApprovalBinding?.threadID, let uuid = UUID(uuidString: thread),
-                           !isRetiredCodexConversation(session.id, id: uuid) {
+                        if let thread = approval {
                             var bound=target;bound.threadID=thread
                             do {
                                 try await codexQueue.validate(bound,session.cwd)
@@ -2078,10 +2120,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         if collectChoices || (entry.conversationID.isEmpty && (allowObservedTitle || mode == .restore || title != nil || !savedSlots.isEmpty)) {
                             let conversations = try await liveConversations(target, cwd: session.cwd)
                             if collectChoices {choices=conversations.map {CodexProfileConversation(id:$0.id,title:$0.title)}}
-                            let approvalThread = session.codexApprovalBinding?.threadID.lowercased()
+                            let approvalThread = approval?.lowercased()
                             let listedApproval = approvalThread.flatMap { id in conversations.first { $0.id.lowercased() == id } }
                             if entry.conversationID.isEmpty,
                                let bound = CodexProfileConversationBinding.match(title: title, cwd: session.cwd, conversations: conversations),
+                               !retiredProfileID(session.id, bound.id),
                                let name = bound.name,
                                listedApproval == nil || listedApproval?.id == bound.id {
                                 entry.conversationID=bound.id
@@ -2110,7 +2153,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     let liveIDs = Set(choices.map { $0.id.lowercased() })
                     choices += historical.filter { !liveIDs.contains($0.id) }
                 }
-                if session.codexApprovalBinding == nil, identity.conversationID == nil,
+                if approval == nil, identity.conversationID == nil,
                    let proof = profileConversations[session.id], proof.matches(session, home: entry.providerHome),
                    !identity.providerIdentityAmbiguous || proof.confirmedInStatus,
                    remoteCanRead(session) {
@@ -2123,7 +2166,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     profileRevisions[session.id] = proof.revision
                     detail = nil
                 }
-                if allowScreenIdentity, entry.conversationID.isEmpty, let named=await groupNamedConversation(session) {
+                if allowScreenIdentity, entry.conversationID.isEmpty, let named=await groupNamedConversation(session),
+                   !retiredProfileID(session.id, named.id) {
                     entry.conversationID=named.id;entry.providerHome=named.home;detail=nil
                 }
             } else if entry.conversationID.isEmpty {
@@ -2206,6 +2250,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             bound = .init(id: id, title: name, name: name)
                         }
                     }
+                    if let match = bound, retiredProfileID(candidate.id, match.id) { bound = nil }
                     let saved = savedSlots.filter { prior in
                         guard let slot = prior.terminalTab, prior.agent == entry.agent, prior.cwd == entry.cwd,
                               (prior.providerHome == nil || prior.providerHome == entry.providerHome), slot.windowOrder == position.windowOrder,
@@ -2301,7 +2346,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   "/dev/"+process.tty == original.tty else { throw changed("실행 세션") }
             let thread = UUID(uuidString:candidate.entry.conversationID)
             if current.agent == .codex, let thread {
-                guard !isRetiredCodexConversation(current.id, id: thread) else { throw changed("초기화된 대화") }
+                guard !retiredProfileID(current.id, candidate.entry.conversationID) else { throw changed("초기화된 대화") }
                 if let directory = identities[current.id]?.codexDirectory {
                     guard thread == directory.id, candidate.entry.cwd == directory.cwd,
                           directory == codexDirectories[current.id],
@@ -9188,12 +9233,26 @@ private struct ScreenAnalysisStorageKey: Hashable {
             observeNewCodexChild(session)
         }
         let previousFrame = remoteObservedScreens[sessionID]
+        // The monitor may observe the overlay after a profile query has
+        // already finished. Keep the underlying welcome only across contiguous
+        // status pages on this stream, never across a turn or another tab.
+        var welcomeUnderStatus: String?
+        if session.agent == .codex, let previousFrame, previousFrame.generation == generation,
+           raw.prefix(1024).contains(">_ Session status"), CodexStatusIdentity.modalPage(raw) != nil {
+            if let welcome = previousFrame.welcomeUnderStatus {
+                welcomeUnderStatus = welcome
+            } else if previousFrame.raw.prefix(1024).contains(">_ OpenAI Codex (v"),
+                      CodexStatusIdentity.isWelcomeReset(previousFrame.raw) {
+                welcomeUnderStatus = previousFrame.raw
+            }
+        }
         if session.agent == .codex, !screenContentsUnchanged,
            profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil || codexDirectories[sessionID] != nil ||
                groupConversationStarts[sessionID]?.id != nil || session.codexApprovalBinding != nil || questionThreadBySession[sessionID] != nil ||
                sessionGroupBadges[sessionID]?.role == .leader || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
            raw.prefix(1024).contains(">_ OpenAI Codex (v"),
            !ScreenTextEquality.identical(previousFrame?.raw, raw),
+           previousFrame?.generation != generation || !ScreenTextEquality.identical(previousFrame?.welcomeUnderStatus, raw),
            CodexStatusIdentity.isWelcomeReset(raw) {
             let enteredWelcome = previousFrame.map { frame in
                 !frame.raw.prefix(1024).contains(">_ OpenAI Codex (v") || !CodexStatusIdentity.isWelcomeReset(frame.raw)
@@ -9211,7 +9270,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             // On reconnect the very first frame can be the welcome screen left by the recorded clear.
             // Invalidate that receipt only on an observed transition into a new welcome screen.
             if clearReceipt?.contradictedRollout == nil || (enteredWelcome && !receiptAlreadyCoversWelcome) {
-                if enteredWelcome, let previous = (groupStatusIdentities[sessionID]?.conversationID ?? groupConversationStarts[sessionID]?.id).flatMap(UUID.init(uuidString:)) {
+                if enteredWelcome, let previous = (groupStatusIdentities[sessionID]?.conversationID ?? groupConversationStarts[sessionID]?.id ??
+                    codexDirectories[sessionID]?.id.uuidString).flatMap(UUID.init(uuidString:)) {
                     invalidatedGroupConversationIDs[sessionID, default: []].insert(previous)
                 }
                 groupStatusIdentities.removeValue(forKey: sessionID)
@@ -9227,7 +9287,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if remoteTerminalChanges[sessionID]?.hasObservers == true {
             if (!screenContentsUnchanged && !ScreenTextEquality.equal(previousFrame?.raw, raw)) || previousFrame?.generation != generation || previousFrame?.cursor != cursor || previousFrame?.appearance != appearance || previousFrame?.display != display { remoteTerminalChanges[sessionID]?.notify() }
         }
-        remoteObservedScreens[sessionID] = RemoteObservedScreen(raw: raw, generation: generation, observedAt: now, appearance: appearance?.validated(for: raw), cursor: cursor?.validated(for: raw), display: display?.validated())
+        remoteObservedScreens[sessionID] = RemoteObservedScreen(raw: raw, generation: generation, observedAt: now, appearance: appearance?.validated(for: raw), cursor: cursor?.validated(for: raw), display: display?.validated(), welcomeUnderStatus: welcomeUnderStatus)
         if session.agent == .agy {
             screenObservedAt[sessionID] = now
             if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
