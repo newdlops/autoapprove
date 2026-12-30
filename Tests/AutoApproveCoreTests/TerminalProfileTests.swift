@@ -650,6 +650,56 @@ extension ApprovalTests {
         try expect(rejected,"Restoration still rejects a source that changed during identity reads")
     }
 
+    @MainActor func testSharedConversationReads() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = (0..<12).map { index -> ProcessRecord in
+            let pid = 105100 + index
+            return ProcessDiscovery.parse("\(pid) 1 fast\(index) \(pid) \(pid) Wed Oct 28 12:00:00 2026 /fixture/codex")[0]
+        }
+        let sessions = records.map { record in
+            AgentSession(id: record.key, agent: .codex, pid: record.pid, started: record.started,
+                         tty: "/dev/" + record.tty, cwd: "/fixture/project-\(record.pid % 6)", terminal: .terminal)
+        }
+        let counts = OSAllocatedUnfairLock(initialState: (calls: 0, running: 0, peak: 0))
+        let transport = CodexReplyTransport(prepare: { _,_ in throw CancellationError() }, send: { _,_ in throw CancellationError() },
+            queueHome: { _ in .init(executable: "", home: directory.path, threadID: "") })
+        let queue = CodexQueueTransport(list: { _ in [] }, delete: { _,_ in .init(removed: []) }, conversations: { _,cwd in
+            counts.withLock {
+                $0.calls += 1
+                $0.running += 1
+                $0.peak = max($0.peak, $0.running)
+            }
+            defer { counts.withLock { $0.running -= 1 } }
+            try await Task.sleep(for: .milliseconds(80))
+            return [.init(id: UUID().uuidString.lowercased(), title: cwd)]
+        })
+        let engine = try ApprovalEngine(paths: .init(directory: directory), questionTransport: transport,
+            processReader: { records }, codexQueue: queue, codexGroupReader: { _ in nil },
+            codexGroupEnvironment: { _ in ["CODEX_HOME": directory.path] }, isolateByDefault: true)
+        defer { engine.stop() }
+        engine.updateDiscovery(sessions, records: records)
+        let rows = try await engine.terminalProfileSaveCandidates(readWindowLayout: false)
+        try expectEqual(rows.count, sessions.count)
+        try expectEqual(counts.withLock { $0.calls }, 6)
+        try expect((2...4).contains(counts.withLock { $0.peak }))
+        for row in rows {
+            try expectEqual(row.conversations.map(\.title), [row.entry.cwd])
+            try expectEqual(row.entry.conversationID, "", "A shared folder must not bind one thread to two tabs")
+        }
+        let firstID = sessions[0].id, otherID = sessions[6].id
+        async let first = engine.remoteCodexConversations(sessionID: firstID)
+        async let other = engine.remoteCodexConversations(sessionID: otherID)
+        let (a, b) = try await (first, other)
+        try expectEqual(a.items.first?.id, b.items.first?.id)
+        try expectEqual(a.sessionID, firstID)
+        try expectEqual(b.sessionID, otherID)
+        try expectEqual(counts.withLock { $0.calls }, 7)
+        let next = try await engine.remoteCodexConversations(sessionID: firstID)
+        try expect(next.items.first?.id != a.items.first?.id, "A finished lookup must not survive a conversation change")
+        try expectEqual(counts.withLock { $0.calls }, 8)
+    }
+
     func testCodexProfileNameBindingRequiresUniqueFullNamedConversation() throws {
         let id="00000000-0000-4000-8000-000000000001",name="대화 이름 · cafe\u{301}"
         let named=CodexQueueConversation(id:id,title:"abbreviated label",name:name)

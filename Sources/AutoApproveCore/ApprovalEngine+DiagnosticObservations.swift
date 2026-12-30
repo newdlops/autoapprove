@@ -135,10 +135,7 @@ extension ApprovalEngine {
                turn.observedAt >= (groupConversationStarts[current.id]?.since ?? .distantPast),
                turn.observedAt >= (profileClearOrigins[current.id]?.at ?? .distantPast),
                UUID(uuidString: turn.state.threadID) == bound { candidates.insert(bound) }
-            if let status, status.session.pid == current.pid, status.session.started == current.started, status.session.tty == current.tty,
-               status.session.cwd == current.cwd, status.home == home,
-               status.terminalName == nil || current.terminalTitle == status.session.terminalTitle ||
-                   CodexProfileConversationBinding.terminalName(current.terminalTitle, cwd: current.cwd) == status.terminalName {
+            if let status, status.home == home, status.matches(current, home: home), status.matchesTitle(current) {
                 consider(status.conversationID)
                 if let old = status.contradictedRollout { excluded.insert(old) }
             }

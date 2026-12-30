@@ -59,39 +59,55 @@ package enum CodexGroupNamedConversation {
     /// activity indicator. Old threads in the same directory can share that label.
     package static func lookup(title: String, cwd: String, home: String, resumed: UUID? = nil,
                        loadedIDs: () throws -> [String] = { [] }) -> String? {
-        guard let label = CodexProfileConversationBinding.terminalName(title, cwd: cwd),
-              let db = try? CodexHistoryAccess.open(URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path,
+        guard CodexProfileConversationBinding.terminalName(title, cwd: cwd) != nil else { return nil }
+        return names(home: home, cwd: cwd)?.lookup(title: title, cwd: cwd, resumed: resumed, loadedIDs: loadedIDs)
+    }
+
+    /// Immutable for one observation of a server/folder. Preserve all UUIDs
+    /// for a label so duplicate or truncated names never become first wins.
+    struct Names {
+        var full: [String: Set<UUID>] = [:]
+        var abbreviated: [String: Set<UUID>] = [:]
+
+        func lookup(title: String, cwd: String, resumed: UUID?, loadedIDs: () throws -> [String]) -> String? {
+            guard let label = CodexProfileConversationBinding.terminalName(title, cwd: cwd) else { return nil }
+            let exact = full[label] ?? []
+            let matches = resumed == nil ? exact : labels(title: title, cwd: cwd).reduce(into: Set<UUID>()) {
+                $0.formUnion(abbreviated[$1] ?? [])
+            }
+            if let resumed, matches.contains(resumed) {
+                if matches.count > 1 {
+                    guard let loaded = try? loadedIDs(),
+                          matches.intersection(loaded.compactMap(UUID.init(uuidString:))) == [resumed] else { return nil }
+                }
+                return resumed.uuidString.lowercased()
+            }
+            guard matches.count == 1, let only = matches.first, exact.contains(only) else { return nil }
+            return only.uuidString.lowercased()
+        }
+    }
+
+    static func names(home: String, cwd: String) -> Names? {
+        guard let db = try? CodexHistoryAccess.open(URL(fileURLWithPath: home).appendingPathComponent("state_5.sqlite").path,
                                                    subject: "대화 이름") else { return nil }
         defer { sqlite3_close_v2(db) }
-        let labels = labels(title: title, cwd: cwd)
         var statement: OpaquePointer?
         let sql = "SELECT id, name FROM threads WHERE cwd = ? AND archived = 0 AND name IS NOT NULL"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
         guard sqlite3_bind_text(statement, 1, cwd, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return nil }
-        var matches = Set<UUID>()
-        var exact = Set<UUID>()
+        var result = Names()
         var step = sqlite3_step(statement)
         while step == SQLITE_ROW {
-            if let raw = sqlite3_column_text(statement, 1) {
+            if let raw = sqlite3_column_text(statement, 1), let column = sqlite3_column_text(statement, 0),
+               let id = UUID(uuidString: String(cString: column)) {
                 let name = String(cString: raw)
-                if (resumed == nil ? name == label : labels.contains(rendered(name))),
-                   let column = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: column)) {
-                    matches.insert(id)
-                    if name == label { exact.insert(id) }
-                }
+                result.full[name, default: []].insert(id)
+                result.abbreviated[rendered(name), default: []].insert(id)
             }
             step = sqlite3_step(statement)
         }
-        guard step == SQLITE_DONE else { return nil }
-        if let resumed, matches.contains(resumed) {
-            if matches.count > 1 {
-                guard let loaded = try? loadedIDs(),
-                      matches.intersection(loaded.compactMap(UUID.init(uuidString:))) == [resumed] else { return nil }
-            }
-            return resumed.uuidString.lowercased()
-        }
-        return matches.count == 1 ? exact.first?.uuidString.lowercased() : nil
+        return step == SQLITE_DONE ? result : nil
     }
 
     static func title(in frame: TerminalScreen, cwd: String) -> String? {

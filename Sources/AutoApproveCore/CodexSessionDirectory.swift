@@ -24,10 +24,14 @@ struct CodexSessionDirectoryReader {
     var connected: (Int32, String) -> Bool
     var read: (String, String) -> JSONObject?
     var loaded: (String) throws -> [String]
+    var names: (CodexConversationScope) -> CodexGroupNamedConversation.Names? = {
+        CodexGroupNamedConversation.names(home: $0.home, cwd: $0.cwd)
+    }
 
     static func live() -> Self {
         let connections = CodexThreadSettingsConnection(timeout: 2)
         var inventories: [String: Result<[String], Error>] = [:]
+        var indexes: [CodexConversationScope: CodexGroupNamedConversation.Names] = [:]
         return Self(connected: { pid, home in
             CodexServerLocation.connectedHome(pid: pid, hints: [home]) == home
         }, read: { connections.read(home: $0, id: $1) }, loaded: { home in
@@ -38,6 +42,11 @@ struct CodexSessionDirectoryReader {
             }
             inventories[home] = result
             return try result.get()
+        }, names: { scope in
+            if let names = indexes[scope] { return names }
+            let names = CodexGroupNamedConversation.names(home: scope.home, cwd: scope.cwd)
+            indexes[scope] = names
+            return names
         })
     }
 
@@ -56,7 +65,9 @@ struct CodexSessionDirectoryReader {
         } else if previous == nil, let launch = resume ?? binding {
             id = launch
         } else {
-            guard let nameID = CodexGroupNamedConversation.lookup(title: title, cwd: session.cwd, home: home),
+            guard CodexProfileConversationBinding.terminalName(title, cwd: session.cwd) != nil,
+                  let nameID = names(.init(home: home, cwd: session.cwd))?.lookup(
+                    title: title, cwd: session.cwd, resumed: nil, loadedIDs: { [] }),
                   let named = UUID(uuidString: nameID) else { return nil }
             id = named
         }
@@ -68,8 +79,8 @@ struct CodexSessionDirectoryReader {
         guard let thread = read(home, uuid), CodexQueueTransport.matchesThread(thread, id: uuid, expectedDirectory: nil),
               let cwd = thread["cwd"] as? String, let name = thread["name"] as? String,
               CodexGroupNamedConversation.labels(title: title, cwd: cwd).contains(CodexGroupNamedConversation.rendered(name)),
-              CodexGroupNamedConversation.lookup(title: title, cwd: cwd, home: home, resumed: id,
-                                                  loadedIDs: { try loaded(home) }) == uuid else { return nil }
+              names(.init(home: home, cwd: cwd))?.lookup(title: title, cwd: cwd, resumed: id,
+                                                        loadedIDs: { try loaded(home) }) == uuid else { return nil }
         return CodexSessionDirectory(tty: session.tty, terminal: session.terminal, tab: tab, home: home, id: id, cwd: cwd)
     }
 }
@@ -147,18 +158,21 @@ extension ApprovalEngine {
             return (session, process, home, tab?.terminalSessionID, observed)
         }
         guard !inputs.isEmpty else { return [:] }
-        let matches = try await Task.detached(priority: priority) {
+        // Each home owns its connection and name indexes for this pass only.
+        let batches = Dictionary(grouping: inputs, by: { $0.2 })
+        let results = try await sessionMetadataReads.map(Array(batches.values), priority: priority) { batchInputs in
             let batch = reader()
             var result: [String: CodexSessionDirectory] = [:]
-            for (session, process, home, tab, observed) in inputs {
-                try Task.checkCancellation()
-                let resume = arguments(process).flatMap(SessionRestartCommand.codexResumeID(arguments:))
+            for (session, process, home, tab, observed) in batchInputs {
+                let resume = observed == nil && saved[session.id] == nil
+                    ? arguments(process).flatMap(SessionRestartCommand.codexResumeID(arguments:)) : nil
                 result[session.id] = batch.resolve(session, home: home, tab: tab, observed: observed,
                                                    saved: saved[session.id], resume: resume)
             }
             return result
-        }.value
+        }
         try Task.checkCancellation()
+        let matches = results.reduce(into: [String: CodexSessionDirectory]()) { $0.merge($1) { first, _ in first } }
         return matches.filter { runtime, value in
             (saved[runtime] == codexDirectories[runtime] || codexDirectories[runtime] == value) &&
                 !matches.contains { $0.key != runtime && $0.value.home == value.home && $0.value.id == value.id }

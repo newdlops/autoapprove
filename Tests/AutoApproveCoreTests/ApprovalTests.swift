@@ -724,6 +724,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session profiles: unconfirmed tab stops only its saved window",tests.testTerminalProfileUnconfirmedTabStopsOnlyItsWindow),
             ("Session profiles: exact identity, explicit daemon picker and stale process",tests.testTerminalProfileCaptureBindsExactConversationsAndRejectsStalePID),
             ("Session profiles: restore skips AX/pickers and save shares fresh conversation lists",tests.testTerminalProfileRestorationSkipsLayoutAndPickersAndSaveSharesLists),
+            ("Session profiles: conversation lookup bounds independent reads and shares overlapping requests", tests.testSharedConversationReads),
             ("Session profiles: full named Codex binding excludes ambiguous and preview matches",tests.testCodexProfileNameBindingRequiresUniqueFullNamedConversation),
             ("Session profiles: named daemon conversations persist and resume automatically",tests.testTerminalProfileAutomaticallySavesNamedDaemonConversationsAndResumesThem),
             ("Session profiles: changed native title rejects a stale Codex conversation",tests.testTerminalProfileNamedConversationRejectsChangedNativeTitle),

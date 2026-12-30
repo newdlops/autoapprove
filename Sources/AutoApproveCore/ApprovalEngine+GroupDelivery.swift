@@ -962,14 +962,14 @@ extension ApprovalEngine {
               screenConnections[host]?.enabled == true, let adapter = screenAdapters[host], let restart = adapter.restart else {
             return fail("이 터미널(\(original.hostTitle))은 다시 시작 입력을 지원하지 않습니다. Terminal, iTerm2, AutoApprove PTY에서만 다시 시작합니다.")
         }
-        func valid(_ value: String?) -> String? { value.flatMap { UUID(uuidString: $0) != nil ? $0 : nil } }
-        var conversation = valid(original.agent != .codex ? original.providerID : questionThreadBySession[id] ?? original.codexApprovalBinding?.threadID)
-        let observed = try? await readSessionGroupSessions(runtimeID: id, reconcile: false, useStatusCache: false).first
-        if conversation == nil, let status = groupStatusIdentities[id], status.matches(original, home: observed?.providerHome) {
-            conversation = valid(status.conversationID)
+        func valid(_ value: String?) -> String? {
+            if original.agent == .codex { return currentCodexID(id, value) == nil ? nil : value }
+            return value.flatMap { UUID(uuidString: $0) != nil ? $0 : nil }
         }
+        let observed = try? await readSessionGroupSessions(runtimeID: id, reconcile: false).first
         if observed?.providerIdentityAmbiguous == true { return fail("원래 대화를 식별하지 못해 재시작을 중단했습니다.") }
-        conversation = valid(observed?.conversationID) ?? conversation
+        var conversation = valid(observed?.conversationID) ?? valid(original.agent != .codex
+            ? original.providerID : questionThreadBySession[id] ?? original.codexApprovalBinding?.threadID)
         let scopedReader = terminalProcessReader
         @Sendable func reader() throws -> [ProcessRecord] { try scopedReader(original.tty, original.pid) }
         guard let records = try? await Task.detached(operation: { try reader() }).value,

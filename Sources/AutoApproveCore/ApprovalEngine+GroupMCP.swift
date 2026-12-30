@@ -140,42 +140,6 @@ extension ApprovalEngine {
         }
     }
 
-    /// Read the original tab without selecting it. A shared server can own every
-    /// rollout in a folder, so its home or a running thread alone cannot bind a tab.
-    func groupNamedConversation(_ original: AgentSession, checkResumeTitle: Bool = false) async -> (id: String, home: String, name: String)? {
-        guard original.agent == .codex, let host = ScreenHost(kind: original.terminal),
-              [.terminal, .iterm].contains(host), remoteCanRead(original),
-              let adapter = screenAdapters[host] else { return nil }
-        let target = ScreenTarget(tty: original.tty, handle: original.screenHandle,
-                                  sourcePID: original.pid, sourceStarted: original.started)
-        func readFrame() async -> TerminalScreen? {
-            try? await adapter.isolatedRead(host) {
-                let snapshot = try (adapter.identityScreens ?? adapter.screens)([target])
-                guard snapshot.failures.isEmpty, snapshot.screens.count == 1,
-                      snapshot.screens[0].tty == target.tty else { return nil as TerminalScreen? }
-                return snapshot.screens[0]
-            }
-        }
-        guard let first = await readFrame(), let title = CodexGroupNamedConversation.title(in: first, cwd: original.cwd),
-              let name = CodexProfileConversationBinding.terminalName(title, cwd: original.cwd),
-              var server = try? await questionTransport.queueHome(original) else { return nil }
-        let home = server.home
-        let record = records.first { $0.key == original.id && $0.agent == .codex }
-        let arguments = processArgumentsReader
-        guard let id = await Task.detached(priority: .utility, operation: { () -> String? in
-            let resumed = checkResumeTitle ? record.flatMap(arguments).flatMap(SessionRestartCommand.codexResumeID(arguments:)) : nil
-            return CodexGroupNamedConversation.lookup(title: title, cwd: original.cwd, home: home, resumed: resumed) {
-                try CodexSubagentApprovals.loadedThreadIDs(CodexQueueConnection(home: home))
-            }
-        }).value else { return nil }
-        server.threadID = id
-        guard CodexGroupNamedConversation.compatible(first, id: id), (try? await codexQueue.validate(server, original.cwd)) != nil,
-              let last = await readFrame(), CodexGroupNamedConversation.compatible(last, id: id),
-              let lastTitle = CodexGroupNamedConversation.title(in: last, cwd: original.cwd),
-              CodexProfileConversationBinding.terminalName(lastTitle, cwd: original.cwd) == name else { return nil }
-        return (id, home, name)
-    }
-
     public func restoreGroupLeader(_ group: SessionGroup, leaderID: UUID, childID: UUID, target: SessionGroupLiveSession) async throws {
         let live = try await readSessionGroupSessions(reconcile: false, useStatusCache: false)
         let store = SessionGroupStore(directory: paths.directory)
@@ -852,10 +816,7 @@ extension ApprovalEngine {
                     groupStatusIdentities.removeValue(forKey: current.id)
                 }
             } else if useStatusCache, let status, let statusID, !excluded.contains(statusID), !result.providerIdentityAmbiguous {
-                let nameChanged = status.terminalName.map { name in
-                    current.terminalTitle != status.session.terminalTitle &&
-                        CodexProfileConversationBinding.terminalName(current.terminalTitle, cwd: current.cwd) != name
-                } ?? false
+                let nameChanged = !status.matchesTitle(current)
                 if !nameChanged && (observedID == nil || observedID == status.contradictedRollout) {
                     result.conversationID = status.conversationID
                     result.providerHome = result.providerHome ?? status.home
