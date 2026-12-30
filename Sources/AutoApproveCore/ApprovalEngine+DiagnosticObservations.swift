@@ -108,6 +108,7 @@ extension ApprovalEngine {
                   processHome == nil || source.providerHome == nil || processHome == source.providerHome,
                   homes.isEmpty || source.providerHome.map(homes.contains) != false,
                   let home = source.providerHome ?? homes.first, let clears else {
+                codexConnectionIndicators.removeValue(forKey: current.id)
                 row.conversationID = nil; row.providerIdentityAmbiguous = true
                 return row
             }
@@ -142,15 +143,6 @@ extension ApprovalEngine {
                 if let old = status.contradictedRollout { excluded.insert(old) }
             }
             if let id = mcp?.conversationID { candidates.insert(id) }
-            if candidates.isEmpty, let snapshot = groupConnectionObservation,
-               (0..<5).contains(Date().timeIntervalSince(snapshot.at)),
-               snapshot.at >= (groupConversationStarts[current.id]?.since ?? .distantPast),
-               snapshot.at >= (profileClearOrigins[current.id]?.at ?? .distantPast),
-               let cached = snapshot.sessions.first(where: { $0.id == current.id && $0.providerHome == home }),
-               !cached.providerIdentityAmbiguous, cached.session.pid == current.pid, cached.session.started == current.started,
-               cached.session.tty == current.tty, cached.session.cwd == current.cwd,
-               let previous = cached.conversationID.flatMap(UUID.init(uuidString:)),
-               groupConversationStarts[current.id]?.id.flatMap(UUID.init(uuidString:)) == previous { candidates.insert(previous) }
             for target in managed {
                 for witness in target.witnesses where witness.pid == current.pid && witness.started == current.started && witness.tty == current.tty {
                     consider(witness.threadID)
@@ -160,6 +152,7 @@ extension ApprovalEngine {
             candidates = candidates.filter { !isRetiredCodexConversation(current.id, id: $0) }
             row.providerIdentityAmbiguous = candidates.count > 1
             row.conversationID = candidates.count == 1 ? candidates.first?.uuidString.lowercased() : nil
+            updateCodexConnectionIndicator(&row, excluding: excluded)
             return row
         }
     }

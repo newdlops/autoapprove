@@ -419,6 +419,8 @@ public struct SessionGroupLiveSession: Identifiable, Equatable {
     public var messagingName: String?
     var tabShell: SessionGroupTabShell?
     var providerIdentityAmbiguous = false
+    // May keep an indicator steady during an empty read. Never a live conversation ID.
+    var lastConfirmedCodexID: UUID?
     var codexGroupDelegate: CodexGroupDelegation.Caller?
     var codexIdentityFromMCP = false
     var codexDirectory: CodexSessionDirectory?
@@ -463,6 +465,7 @@ public struct SessionGroupMemberOperation: Equatable {
     public let lastDeliveryFailure: String?
     public let isDeliveryBlocked: Bool
     public var terminalPhase: SessionPhase? = nil
+    public var retainedConversationPhase: SessionPhase? = nil
 }
 
 public enum SessionGroupMatching {
@@ -674,6 +677,19 @@ public enum SessionGroupMatching {
         if candidates.count == 1 { return candidates[0] }
         guard candidates.isEmpty else { return nil }
         return match(member, in: live)
+    }
+
+    /// Only the original running process can retain the display of a previously
+    /// matched member. A second tab claiming the same ID makes it ambiguous.
+    public static func showsLastConfirmedConversation(_ member: SessionGroupMember, in live: [SessionGroupLiveSession]) -> Bool {
+        guard member.agent == .codex, let id = UUID(uuidString: member.conversationID),
+              let row = connection(member, in: live), row.id == member.runtimeID,
+              row.conversationID == nil, !row.providerIdentityAmbiguous, row.lastConfirmedCodexID == id,
+              let home = row.providerHome, member.providerHome == nil || member.providerHome == home,
+              member.tabShell?.identifies(row.tabShell) != false,
+              permitsIdentityRefresh(member, candidate: row, conversation: id, live: live) else { return false }
+        return !live.contains { $0.id != row.id && $0.session.phase != .ended &&
+            $0.providerHome == home && $0.lastConfirmedCodexID == id }
     }
 
     package static func policySession(_ member: SessionGroupMember, in live: [SessionGroupLiveSession]) -> SessionGroupLiveSession? {

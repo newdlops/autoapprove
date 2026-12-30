@@ -218,6 +218,7 @@ import AutoApproveCore
                     let member = entry.member
                     let match = matches[member.id]
                     let connection = SessionGroupMatching.connection(member, in: live)
+                    let retained = match == nil && SessionGroupMatching.showsLastConfirmedConversation(member, in: live)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .top) {
                             if group.isLeader(member.id) {
@@ -228,8 +229,9 @@ import AutoApproveCore
                             roleMenu(member, in: group)
                             Button("제거") { remove(member, from: group) }.disabled(loading)
                         }
-                        Text("\(member.agent.title) · \(match != nil ? "실행 중" : connection == nil ? "연결 확인 필요" : "대화 확인 필요") · \(roleText(member, in: group))")
+                        Text("\(member.agent.title) · \(match != nil || retained ? "실행 중" : connection == nil ? "연결 확인 필요" : "대화 확인 필요") · \(roleText(member, in: group))")
                             .font(.caption).foregroundStyle(.secondary)
+                            .help(retained ? "같은 탭에서 마지막으로 확인한 대화입니다. 메시지를 보낼 때 대상 대화를 다시 확인합니다." : "")
                         if let warning = warnings[member.id] {
                             Label(warning, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                             if let connection { Text(connection.session.tty).font(.caption.monospaced()).textSelection(.enabled) }

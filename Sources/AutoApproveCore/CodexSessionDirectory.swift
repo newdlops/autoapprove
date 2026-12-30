@@ -106,6 +106,7 @@ extension ApprovalEngine {
     }
 
     func retireCodexDirectory(_ runtime: String) {
+        codexConnectionIndicators.removeValue(forKey: runtime)
         guard var saved = codexDirectories[runtime], !saved.retired else { return }
         saved.retired = true
         var next = codexDirectories

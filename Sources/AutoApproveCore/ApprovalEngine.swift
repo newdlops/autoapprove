@@ -414,6 +414,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     private var groupBadgeSessionIDs: Set<String> = []
     var groupBadgeRefreshedAt = Date.distantPast
     var groupConversationStarts: [String: (id: String?, since: Date)] = [:]
+    // Presentation only. Never persisted, used for targeting, or copied into a profile.
+    var codexConnectionIndicators: [String: CodexConnectionIndicator] = [:]
     private let profileAutosaveQueue = DispatchQueue(label: "AutoApprove.profile-autosave", qos: .utility)
     var profileClearOrigins: [String: (id: String, at: Date)] = [:]
     private var profileClearReads: [String: Task<Void, Never>] = [:]
@@ -462,6 +464,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupStatusIdentities[runtime] = GroupStatusIdentity(session: session, conversationID: id, home: target.providerHome,
                                                              contradictedRollout: old)
         groupConversationStarts[runtime] = (id, at)
+        updateCodexConnectionIndicator(&live)
         groupConnectionObservation = nil
         clearFencedCodexVerification(runtime)
         rememberCodexDirectories([live])
@@ -1474,6 +1477,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupReadScreens.removeAll()
         groupMCPIdentities.removeAll()
         invalidatedGroupConversationIDs.removeAll()
+        codexConnectionIndicators.removeAll()
         cohortExecutionTasks.values.forEach{$0.cancel()};cohortExecutionTasks.removeAll()
         goalRecoveryTask?.cancel();goalRecoveryTask=nil
         appUpdates.stop(); updateReceiver.stop()
@@ -7564,6 +7568,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if let old = sessions[session.id],
                old.pid != session.pid || old.started != session.started || old.tty != session.tty || old.cwd != session.cwd || old.agent != session.agent {
                 discardGroupMCPIdentities(for: session.id)
+                codexConnectionIndicators.removeValue(forKey: session.id)
                 groupStatusIdentities.removeValue(forKey: session.id)
                 profileConversations.removeValue(forKey: session.id)
                 profileConversationQueries.removeValue(forKey: session.id)
@@ -7590,6 +7595,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if newlyEnded {
                 prepareExitRecovery(key)
                 discardGroupMCPIdentities(for: key)
+                codexConnectionIndicators.removeValue(forKey: key)
                 groupStatusIdentities.removeValue(forKey: key)
                 invalidatedGroupConversationIDs.removeValue(forKey: key)
                 groupConnectionObservation = nil
@@ -9246,14 +9252,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 welcomeUnderStatus = previousFrame.raw
             }
         }
-        if session.agent == .codex, !screenContentsUnchanged,
-           profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil || codexDirectories[sessionID] != nil ||
-               groupConversationStarts[sessionID]?.id != nil || session.codexApprovalBinding != nil || questionThreadBySession[sessionID] != nil ||
-               sessionGroupBadges[sessionID]?.role == .leader || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }),
-           raw.prefix(1024).contains(">_ OpenAI Codex (v"),
-           !ScreenTextEquality.identical(previousFrame?.raw, raw),
-           previousFrame?.generation != generation || !ScreenTextEquality.identical(previousFrame?.welcomeUnderStatus, raw),
-           CodexStatusIdentity.isWelcomeReset(raw) {
+        let tracksConversation = session.agent == .codex && !screenContentsUnchanged &&
+            (profileConversationQueries[sessionID] != nil || profileConversations[sessionID] != nil || groupStatusIdentities[sessionID] != nil || codexDirectories[sessionID] != nil ||
+             groupConversationStarts[sessionID]?.id != nil || session.codexApprovalBinding != nil || questionThreadBySession[sessionID] != nil ||
+             sessionGroupBadges[sessionID]?.role == .leader || groupMCPIdentities.values.contains(where: { $0.runtimeID == sessionID }))
+        let welcomeChanged = (tracksConversation || (!screenContentsUnchanged && codexConnectionIndicators[sessionID] != nil)) &&
+            raw.prefix(1024).contains(">_ OpenAI Codex (v") &&
+            !ScreenTextEquality.identical(previousFrame?.raw, raw) &&
+            (previousFrame?.generation != generation || !ScreenTextEquality.identical(previousFrame?.welcomeUnderStatus, raw)) &&
+            CodexStatusIdentity.isWelcomeReset(raw)
+        if welcomeChanged && !tracksConversation {
+            // An indicator established by diagnostics alone must never start clear recovery.
+            codexConnectionIndicators.removeValue(forKey: sessionID)
+        }
+        if welcomeChanged && tracksConversation {
             let enteredWelcome = previousFrame.map { frame in
                 !frame.raw.prefix(1024).contains(">_ OpenAI Codex (v") || !CodexStatusIdentity.isWelcomeReset(frame.raw)
             } == true
@@ -9276,6 +9288,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 }
                 groupStatusIdentities.removeValue(forKey: sessionID)
                 groupConversationStarts[sessionID] = (nil, now)
+                codexConnectionIndicators.removeValue(forKey: sessionID)
                 clearFencedCodexVerification(sessionID)
                 groupConnectionObservation = nil
             }

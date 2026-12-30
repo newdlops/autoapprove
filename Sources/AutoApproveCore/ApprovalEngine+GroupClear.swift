@@ -479,6 +479,7 @@ extension ApprovalEngine {
                     retireCodexDirectory(current.id)
                 }
                 groupStatusIdentities.removeValue(forKey: current.id)
+                codexConnectionIndicators.removeValue(forKey: current.id)
                 groupConnectionObservation = nil
                 groupConversationStarts[current.id] = (nil, issued)
                 clearFencedCodexVerification(current.id)

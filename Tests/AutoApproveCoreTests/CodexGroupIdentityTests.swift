@@ -362,6 +362,134 @@ extension ApprovalTests {
         print("Codex mailbox fixture \(route) submitted two messages in one prompt after \(Int(submittedAt * 1000)) ms")
     }
 
+    @MainActor func testCodexConnectionIndicatorContinuity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse("900002 1 ttys902 900002 900002 Mon Nov 16 10:00:00 2026 /fixture/codex")
+        let process = records[0], screen = CodexGroupScreen(), home = "/fixture/home"
+        let engine = try ApprovalEngine(paths: AppPaths(directory: root), processReader: { records },
+            codexGroupReader: { _ in screen.location() }, codexGroupEnvironment: { _ in ["CODEX_HOME": home] },
+            isolateByDefault: true)
+        defer { engine.stop() }
+        var session = AgentSession(id: process.key, agent: .codex, pid: process.pid, started: process.started,
+                                   tty: "/dev/" + process.tty, cwd: "/fixture", terminal: .terminal)
+        session.phase = .idle
+        engine.updateDiscovery([session], records: records)
+        screen.setRollout(screen.id)
+        let first = try await engine.sessionGroupSessions()
+        guard let member = first.first?.member else { throw AppError.message("Missing fixture process") }
+        let group = SessionGroup(name: "fixture", members: [member], leaderMemberID: member.id)
+        try expectEqual(member.conversationID, screen.id)
+        engine.groupConnectionObservation?.at = .distantPast
+        let aged = engine.sessionGroupOperations(group, inboxes: [:])[member.id]
+        try expectNil(aged?.phase)
+        try expect(aged?.retainedConversationPhase != nil)
+        try expectEqual(aged?.input, .unverified)
+        screen.clearRollout()
+        for _ in 0..<3 {
+            let gap = try await engine.sessionGroupSessions()
+            try expect(SessionGroupMatching.showsLastConfirmedConversation(member, in: gap))
+            try expectNil(gap.first?.conversationID)
+            try expectNil(SessionGroupMatching.match(member, in: gap))
+            try expectNil(engine.groupConversationStarts[session.id]?.id)
+            try expectNil(engine.groupStatusIdentities[session.id])
+            let operation = engine.sessionGroupOperations(group, inboxes: [:])[member.id]
+            try expectNil(operation?.phase)
+            try expect(operation?.retainedConversationPhase != nil)
+            try expectEqual(operation?.input, .unverified)
+            var duplicate = first[0]
+            duplicate.session.id = "unrelated"
+            try expectFalse(SessionGroupMatching.showsLastConfirmedConversation(member, in: gap + [duplicate]))
+        }
+        let next = UUID().uuidString.lowercased()
+        screen.setRollout(next)
+        let replaced = try await engine.sessionGroupSessions()
+        try expectEqual(replaced.first?.conversationID, next)
+        screen.clearRollout()
+        let current = try await engine.sessionGroupSessions()
+        try expectFalse(SessionGroupMatching.showsLastConfirmedConversation(member, in: current))
+        try expect(SessionGroupMatching.showsLastConfirmedConversation(replaced[0].member, in: current))
+        try expect(screen.inputs.isEmpty)
+    }
+
+    @MainActor func testCodexConnectionIndicatorInvalidation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { [] }, isolateByDefault: true)
+        defer { engine.stop() }
+        let session = AgentSession(id: "runtime", agent: .codex, pid: 900001, started: "start",
+                                   tty: "/dev/ttys901", cwd: "/fixture", terminal: .terminal)
+        let id = UUID(), home = "/fixture/home"
+        var live = SessionGroupLiveSession(session: session, conversationID: id.uuidString, providerHome: home)
+        live.tabShell = .init(host: .terminal, tty: session.tty, shellRuntime: "shell", terminalSessionID: UUID())
+        var empty = live
+        empty.conversationID = nil
+        engine.rememberCodexDirectories([live])
+        engine.updateCodexConnectionIndicator(&empty)
+        try expectNil(empty.lastConfirmedCodexID, "A saved directory alone must not establish a live identity")
+        let invalidations: [(inout SessionGroupLiveSession) -> Void] = [
+            { $0.session.pid += 1 }, { $0.session.started = "later" }, { $0.session.tty = "/dev/ttys902" },
+            { $0.session.terminal = .iterm }, { $0.session.cwd = "/other" }, { $0.providerHome = "/other" },
+            { $0.tabShell?.terminalSessionID = UUID() },
+            { $0.tabShell = .init(host: .terminal, tty: session.tty, shellRuntime: "new", terminalSessionID: $0.tabShell?.terminalSessionID) },
+            { $0.session.phase = .ended }, { $0.providerIdentityAmbiguous = true },
+            { $0.session.codexApprovalBinding = .init(threadID: UUID().uuidString, title: "changed") }
+        ]
+        for invalidate in invalidations {
+            engine.updateCodexConnectionIndicator(&live)
+            var gap = empty
+            gap.session.terminalTitle = "[ ! ] Action Required | Different title"
+            gap.session.phase = .working
+            engine.updateCodexConnectionIndicator(&gap)
+            try expectEqual(gap.lastConfirmedCodexID, id)
+            invalidate(&gap)
+            engine.updateCodexConnectionIndicator(&gap)
+            try expectNil(gap.lastConfirmedCodexID)
+            engine.updateCodexConnectionIndicator(&empty)
+            try expectNil(empty.lastConfirmedCodexID, "Restoring old attributes must not revive a revoked ID")
+        }
+        engine.updateCodexConnectionIndicator(&live)
+        engine.profileClearOrigins[session.id] = (id.uuidString, Date())
+        engine.updateCodexConnectionIndicator(&empty)
+        try expectNil(empty.lastConfirmedCodexID)
+        engine.profileClearOrigins.removeAll()
+        engine.updateCodexConnectionIndicator(&live)
+        engine.retireCodexDirectory(session.id)
+        engine.updateCodexConnectionIndicator(&empty)
+        try expectNil(empty.lastConfirmedCodexID)
+    }
+
+    @MainActor func testCodexConnectionIndicatorDiagnostics() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse("900002 1 ttys902 900002 900002 Mon Nov 16 10:00:00 2026 /fixture/codex")
+        let process = records[0], id = UUID().uuidString.lowercased(), home = "/fixture/home"
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { records },
+            codexGroupReader: { _ in nil }, codexGroupEnvironment: { _ in ["CODEX_HOME": home] },
+            isolateByDefault: true, codexAccountTargets: { _ in [] })
+        defer { engine.stop() }
+        var session = AgentSession(id: process.key, agent: .codex, pid: process.pid, started: process.started,
+                                   tty: "/dev/" + process.tty, cwd: "/fixture", terminal: .terminal)
+        session.codexApprovalBinding = .init(threadID: id, title: "fixture")
+        engine.updateDiscovery([session], records: records)
+        @MainActor func report(_ age: TimeInterval) async -> JSONObject {
+            engine.codexTurns[session.id] = (.init(threadID: id), Date().addingTimeInterval(-age))
+            let result = await engine.diagnostics(nodeID: "fixture", name: "fixture")
+            return (result["sessions"] as? [JSONObject])?.first ?? [:]
+        }
+        try expectEqual(await report(60)["threadIdentified"] as? Bool, false)
+        try expectEqual(await report(1)["threadIdentified"] as? Bool, true)
+        let idle = await report(3600)
+        try expectEqual(idle["threadIdentified"] as? Bool, true)
+        try expectEqual(idle["threadEvidence"] as? String, "last_confirmed")
+        try expectNil(engine.groupConnectionObservation)
+        try expectNil(engine.groupConversationStarts[session.id])
+        try expectNil(engine.groupStatusIdentities[session.id])
+        try expectNil(engine.codexDirectories[session.id])
+        engine.invalidatedGroupConversationIDs[session.id] = [UUID(uuidString: id)!]
+        try expectEqual(await report(1)["threadIdentified"] as? Bool, false)
+    }
+
     func testGroupIdentityObservationsCoalesceConcurrentReaders() async throws {
         let directory = URL(fileURLWithPath: "/private/tmp/aa-group-observation-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

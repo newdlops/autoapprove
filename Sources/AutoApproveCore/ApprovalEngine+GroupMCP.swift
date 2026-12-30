@@ -739,9 +739,12 @@ extension ApprovalEngine {
         let epoch = observationEpoch
         let pending = Task {
             defer { if observationEpoch == epoch { groupIdentityObservationTask = nil } }
-            let observed = try await readSessionGroupSessions()
+            var observed = try await readSessionGroupSessions()
             try Task.checkCancellation()
             guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
+            for index in observed.indices {
+                updateCodexConnectionIndicator(&observed[index])
+            }
             let now = Date()
             let previousStarts = groupConversationStarts
             groupConversationStarts = Dictionary(uniqueKeysWithValues: observed.map { row in
@@ -859,6 +862,12 @@ extension ApprovalEngine {
                 }
             }
             applyCodexDirectory(to: &result, original: observation.session)
+            // A scoped refresh can see a replacement before the next full scan.
+            if let indicator = codexConnectionIndicators[current.id],
+               result.providerIdentityAmbiguous || result.providerHome != indicator.home ||
+               result.conversationID.map({ UUID(uuidString: $0) != indicator.id }) == true {
+                codexConnectionIndicators.removeValue(forKey: current.id)
+            }
             if let id = result.conversationID.flatMap(UUID.init(uuidString:)), isRetiredCodexConversation(current.id, id: id) || useStatusCache && issuedClears.contains(where: {
                 $0.identifies(current) && $0.providerHome == result.providerHome && UUID(uuidString: $0.beforeID) == id
             }) {

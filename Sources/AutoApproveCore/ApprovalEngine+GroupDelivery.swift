@@ -742,6 +742,22 @@ extension ApprovalEngine {
             value.session = live
             return value
         }
+        // The graph can show continuity even when a delivery needs a fresh read.
+        // Never feed retained IDs to groupOperationInput or the delivery path.
+        let displayRows = (groupConnectionObservation?.sessions ?? []).compactMap { observed -> SessionGroupLiveSession? in
+            guard let session = sessions[observed.id], session.phase != .ended,
+                  !isBackgroundGroupSession(session) else { return nil }
+            var row = observed
+            row.session = session
+            guard let home = row.providerHome, let indicator = codexConnectionIndicators[row.id],
+                  indicator == CodexConnectionIndicator(row, home: home, id: indicator.id),
+                  canRetainCodexConnection(row, home: home, id: indicator.id),
+                  (row.conversationID.flatMap(UUID.init(uuidString:)) ?? row.lastConfirmedCodexID) == indicator.id
+            else { row.lastConfirmedCodexID = nil; return row }
+            row.lastConfirmedCodexID = indicator.id
+            row.conversationID = nil
+            return row
+        }
         return Dictionary(uniqueKeysWithValues: group.members.map { member in
             let live = UUID(uuidString: member.conversationID) == nil ? nil : SessionGroupMatching.match(member, in: current)
             let terminal = member.runtimeID.flatMap { sessions[$0] }.flatMap { session -> AgentSession? in
@@ -755,6 +771,7 @@ extension ApprovalEngine {
                 ?? observedTerminal.map { groupDisplayPhase($0, observation: nil) }
             let inbox = inboxes[member.id]
             let input = groupOperationInput(live, stopped: stopped, clearing: pendingClear(groupID: group.id, memberID: member.id) != nil)
+            let retained = live == nil && SessionGroupMatching.showsLastConfirmedConversation(member, in: displayRows)
             let count = inbox?.unacknowledgedCount ?? 0
             let blocked: Bool
             if case .deferred = input { blocked = true } else { blocked = false }
@@ -763,7 +780,8 @@ extension ApprovalEngine {
                 lastAcknowledgedAt: inbox?.lastAcknowledgedAt, firstPendingAt: inbox?.firstPendingAt,
                 lastDeliveryFailure: inbox?.lastDeliveryFailure,
                 isDeliveryBlocked: count > 0 && (inbox?.hasParkedMessage == true ||
-                    inbox?.hasNotificationHead == true && (blocked || inbox?.headDidNotStart == true)), terminalPhase: displayPhase))
+                    inbox?.hasNotificationHead == true && (blocked || inbox?.headDidNotStart == true)), terminalPhase: displayPhase,
+                retainedConversationPhase: retained ? displayPhase : nil))
         })
     }
 

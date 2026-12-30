@@ -82,7 +82,7 @@ public enum RemoteDiagnostics {
                     row.id == session.id && row.session.pid == session.pid && row.session.started == session.started &&
                     row.session.tty == session.tty && row.session.cwd == session.cwd && !row.providerIdentityAmbiguous &&
                     row.providerHome != nil && (target == nil || row.providerHome == target?.home) &&
-                    row.conversationID.flatMap(UUID.init(uuidString:)) != nil
+                    (row.conversationID.flatMap(UUID.init(uuidString:)) != nil || row.lastConfirmedCodexID != nil)
                 }
             } else {
                 let ids = Set(target?.witnesses.filter { $0.pid == session.pid && $0.started == session.started && $0.tty == session.tty }
@@ -96,6 +96,9 @@ public enum RemoteDiagnostics {
                 "connection":target==nil ? "unverified":"managed","detail":target==nil ? "이 실행의 관리형 서버 연결 증거를 확인하지 못했습니다.":"원본 PID·시작·TTY와 서버 연결 증거를 확인했습니다.",
                 "parentShell":shell.map{safe(($0.executable as NSString).lastPathComponent)} ?? (login==nil ? "확인 불가":"login 직접 실행"),
                 "threadIdentified":identified]
+            if identified, observations?.contains(where: { $0.id == session.id && $0.lastConfirmedCodexID != nil }) == true {
+                row["threadEvidence"] = "last_confirmed"
+            }
             if let target {row["serverID"]=homeID(target.home)}
             if same,let process {row["process"]=["parentPID":Int(process.parent),"processGroup":Int(process.processGroup),"foregroundGroup":Int(process.foregroundGroup),"foreground":process.isForeground,"started":safe(process.started),"independentChildWork":hasIndependentWork.contains(process.pid)] as JSONObject}
             return row

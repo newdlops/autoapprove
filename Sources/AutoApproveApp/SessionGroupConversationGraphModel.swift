@@ -12,13 +12,15 @@ struct GraphMemberOperation: Equatable {
     var lastDeliveryFailure: String?
     var isDeliveryBlocked: Bool
     var terminalPhase: SessionPhase? = nil
+    var retainedConversationPhase: SessionPhase? = nil
 }
 
 extension GraphMemberOperation {
     init(_ operation: SessionGroupMemberOperation) {
         self.init(phase: operation.phase, input: operation.input, unacknowledgedCount: operation.unacknowledgedCount,
                   lastAcknowledgedAt: operation.lastAcknowledgedAt, firstPendingAt: operation.firstPendingAt,
-                  lastDeliveryFailure: operation.lastDeliveryFailure, isDeliveryBlocked: operation.isDeliveryBlocked, terminalPhase: operation.terminalPhase)
+                  lastDeliveryFailure: operation.lastDeliveryFailure, isDeliveryBlocked: operation.isDeliveryBlocked, terminalPhase: operation.terminalPhase,
+                  retainedConversationPhase: operation.retainedConversationPhase)
     }
 }
 
