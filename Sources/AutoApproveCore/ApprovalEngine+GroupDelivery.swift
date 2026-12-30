@@ -548,6 +548,9 @@ extension ApprovalEngine {
                     _ = try await refreshSessionGroupMemberID(groupID: group.id, memberID: recipient.id, expectedGroup: group,
                         expectedRuntimeID: original.id, allowStatusCommand: false)
                 } catch {
+                    if pollTask != nil, tabConversationTask == nil, tabConversationRetryAfter[original.id, default: .distantPast] <= Date() {
+                        refreshSessionGroupBadges()
+                    }
                     throw RemoteHTTPError(409, "수신 탭의 세션 ID 갱신을 보류했습니다. " + error.localizedDescription, diagnostics: ["delivery": "not_started"])
                 }
                 throw RemoteHTTPError(409, "수신 탭의 세션 ID를 확인했습니다. 전달을 다시 시도합니다.", diagnostics: ["delivery": "not_started"])
@@ -1267,9 +1270,12 @@ extension ApprovalEngine {
                 self.groupBadgeRefreshPending = false
                 let groups = (try? SessionGroupStore(directory: self.paths.directory).load()) ?? []
                 var next: [String: SessionGroupBadge] = [:]
-                if !groups.isEmpty, let live = try? await self.sessionGroupSessions() {
+                let followTabs = self.pollTask != nil && !self.remoteInputStopped && !self.snapshot.paused
+                if !groups.isEmpty || (followTabs && !self.codexDirectories.isEmpty),
+                   let live = try? await self.sessionGroupSessions() {
                     let refreshed = (try? SessionGroupStore(directory: self.paths.directory).load()) ?? groups
                     next = SessionGroupBadge.badges(groups: refreshed, live: live)
+                    if followTabs { self.scheduleTabConversationRecovery(live, groups: refreshed) }
                 }
                 guard !Task.isCancelled else { return }
                 self.groupBadgeRefreshedAt = Date()

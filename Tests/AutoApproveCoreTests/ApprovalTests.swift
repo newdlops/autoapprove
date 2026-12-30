@@ -1125,6 +1125,9 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
 #if DEBUG
         cases.insert(contentsOf: [
             ("Session groups: status recovery mailbox identity never opens a modal", tests.testMailboxDoesNotOpenStatus),
+            ("Session groups: automatic tab recovery follows a new conversation and restores the composer", tests.testAutomaticTabConversationRecovery),
+            ("Session groups: automatic tab recovery resumes unsent messages exactly once", tests.testAutomaticTabConversationDelivery),
+            ("Session groups: automatic tab recovery protects input, duplicate identities and ambiguous reads", tests.testAutomaticTabConversationLimits),
             ("Session profiles: background status opens and restores only its own Codex modal", tests.testProfileBackgroundStatusLifecycle),
             ("Session profiles: background status restores the composer after profile cancellation", tests.testProfileCancellationRestoresWelcome),
             ("Session profiles: background status after clear ignores retired title and rollout", tests.testProfileClearRetiredTitle),

@@ -390,6 +390,8 @@ extension ApprovalEngine {
         if !replacing, member.runtimeID == runtime, UUID(uuidString: member.conversationID) != uuid {
             autosaveClearedConversation(confirmed,
                                         previous: [member.conversationID], groupID: groupID, memberID: memberID)
+            wakeGroupMailbox(runtime)
+            groupDeliveryChanges.notify()
         }
         refreshSessionGroupBadges()
         return SessionGroupIdentityRefresh(conversationID: uuid.uuidString.lowercased(), mergedMemberID: conflicts.first?.id, changed: UUID(uuidString: member.conversationID) != uuid)
@@ -936,6 +938,8 @@ extension ApprovalEngine {
                           old.conversationID != member.conversationID, let runtime = member.runtimeID, old.runtimeID == runtime,
                           let row = observed.first(where: { $0.id == runtime && $0.conversationID == member.conversationID }) else { continue }
                     autosaveClearedConversation(row, previous: [old.conversationID], groupID: group.id, memberID: member.id)
+                    wakeGroupMailbox(runtime)
+                    groupDeliveryChanges.notify()
                 }
             }
         }

@@ -416,6 +416,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupConversationStarts: [String: (id: String?, since: Date)] = [:]
     // Presentation only. Never persisted, used for targeting, or copied into a profile.
     var codexConnectionIndicators: [String: CodexConnectionIndicator] = [:]
+    var tabConversationTask: Task<Void, Never>?
+    var tabConversationRetryAfter: [String: Date] = [:]
     private let profileAutosaveQueue = DispatchQueue(label: "AutoApprove.profile-autosave", qos: .utility)
     var profileClearOrigins: [String: (id: String, at: Date)] = [:]
     private var profileClearReads: [String: Task<Void, Never>] = [:]
@@ -1478,6 +1480,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupMCPIdentities.removeAll()
         invalidatedGroupConversationIDs.removeAll()
         codexConnectionIndicators.removeAll()
+        tabConversationTask?.cancel()
+        tabConversationTask = nil
+        tabConversationRetryAfter.removeAll()
         cohortExecutionTasks.values.forEach{$0.cancel()};cohortExecutionTasks.removeAll()
         goalRecoveryTask?.cancel();goalRecoveryTask=nil
         appUpdates.stop(); updateReceiver.stop()
@@ -1851,6 +1856,17 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     private var profileConversations: [String: ProfileConversation] = [:]
     private var profileConversationQueries: [String: UUID] = [:]
+
+    func canReadTabConversation(_ runtime: String) -> Bool {
+        profileConversationQueries[runtime] == nil && !groupStatusQueries.contains(runtime)
+    }
+
+    func rememberTabConversation(_ live: SessionGroupLiveSession, id: UUID, home: String, name: String?) {
+        profileConversations[live.id] = ProfileConversation(session: live.session, id: id, home: home, name: name, confirmedInStatus: true)
+        groupStatusIdentities[live.id] = GroupStatusIdentity(session: live.session, conversationID: id.uuidString.lowercased(),
+                                                            home: home, terminalName: name)
+        clearFencedCodexVerification(live.id)
+    }
 
     // A cleared tab can retain its launch arguments, title and approval binding
     // long after the new thread has opened. None can revive the predecessor.
@@ -9276,6 +9292,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             if enteredWelcome && !receiptAlreadyCoversWelcome {
                 observeManualCodexClear(session)
                 retireCodexDirectory(sessionID)
+                tabConversationRetryAfter.removeValue(forKey: sessionID)
+                if pollTask != nil { groupBadgeRefreshedAt = .distantPast }
             }
             profileConversationQueries.removeValue(forKey: sessionID)
             profileConversations.removeValue(forKey: sessionID)
@@ -10520,6 +10538,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
         defer {
             if before != .idle, sessions[id]?.phase == .idle {
                 wakeGroupMailbox(id)
+                if pollTask != nil, sessions[id]?.agent == .codex, groupConversationStarts[id]?.id == nil,
+                   sessionGroupBadges[id] != nil || codexDirectories[id] != nil {
+                    groupBadgeRefreshedAt = .distantPast
+                }
             }
         }
         var activity = observed

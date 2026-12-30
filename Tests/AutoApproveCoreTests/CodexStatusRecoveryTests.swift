@@ -53,6 +53,11 @@ private final class StatusTabFixture: @unchecked Sendable {
         try lock.withLock {
             guard target.tty == "/dev/" + records[1].tty, target.sourceIdentity?.pid == records[1].pid,
                   raw == screen else { throw AppError.message("Wrong tab or frame") }
+            if !status, screen == Self.idle, input.text.contains("resume-fixture-message") {
+                trace.append("queued message")
+                screen = Self.working
+                return .sent
+            }
             if !status, input.text == "/status", screen == Self.idle || screen == Self.welcome {
                 composer = screen
                 trace.append(input.text)
@@ -151,6 +156,106 @@ private final class StatusTabFixture: @unchecked Sendable {
 }
 
 extension ApprovalTests {
+    @MainActor func testAutomaticTabConversationDelivery() async throws {
+        let tab = StatusTabFixture()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, original, worker) = try await tab.setup(known: false)
+        defer { engine.stop() }
+        let store = SessionGroupStore(directory: tab.directory)
+        var group = original
+        group.members[1].conversationID = UUID().uuidString.lowercased()
+        try store.save([group], expected: [original])
+        let mailbox = try engine.groupMailbox(), message = UUID()
+        _ = try mailbox.enqueue(id: message, groupID: group.id, senderID: group.members[0].id,
+                                recipientID: group.members[1].id, kind: .message, text: "resume-fixture-message")
+        try mailbox.noteAttempt(message, result: "not_started", retryAt: .distantFuture)
+        let gap = try await engine.sessionGroupSessions()
+        engine.scheduleTabConversationRecovery(gap, groups: [group])
+        await engine.tabConversationTask?.value
+        let sent = try await waitForGroup(10) { (try? mailbox.message(message)?.lastResult) == "direct_submitted" }
+        try expect(sent, "Unsent work was not resumed: \(try mailbox.message(message)?.lastError ?? "no error")")
+        let updated = try store.load()
+        try expectEqual(updated[0].members[1].conversationID, tab.ids[1])
+        let live = try await engine.sessionGroupSessions()
+        engine.scheduleTabConversationRecovery(live, groups: updated)
+        try expectNil(engine.tabConversationTask)
+        engine.wakeGroupMailbox(worker.id)
+        try await Task.sleep(for: .milliseconds(200))
+        try expectEqual(tab.writes, ["/status", "escape", "queued message"])
+        try expectEqual(try mailbox.message(message)?.lastResult, "direct_submitted")
+    }
+
+    @MainActor func testAutomaticTabConversationRecovery() async throws {
+        let tab = StatusTabFixture()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, original, worker) = try await tab.setup(known: false)
+        defer { engine.stop() }
+        let store = SessionGroupStore(directory: tab.directory)
+        let previous = UUID().uuidString.lowercased()
+        var group = original
+        group.members[1].conversationID = previous
+        try store.save([group], expected: [original])
+        engine.rememberCodexDirectories([SessionGroupLiveSession(session: worker, conversationID: previous, providerHome: "/fixture/home")])
+        engine.retireCodexDirectory(worker.id)
+        engine.mailboxIdentityRetryAfter[worker.id] = .distantFuture
+        tab.show(StatusTabFixture.welcome)
+        let gap = try await engine.sessionGroupSessions()
+        try expectNil(SessionGroupMatching.match(group.members[1], in: gap))
+        engine.scheduleTabConversationRecovery(gap, groups: [group])
+        guard let job = engine.tabConversationTask else { throw AppError.message("Missing original-tab recovery") }
+        engine.scheduleTabConversationRecovery(gap, groups: [group])
+        await job.value
+        try expectEqual(tab.writes, ["/status", "left", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.welcome)
+        guard let updated = try store.load().first else { throw AppError.message("Missing saved group") }
+        try expectEqual(updated.members[1].conversationID, tab.ids[1])
+        try expectEqual(updated.members[1].runtimeID, worker.id)
+        try expectEqual(updated.members.map(\.id), original.members.map(\.id))
+        try expectEqual(updated.leaderMemberIDs, original.leaderMemberIDs)
+        try expectEqual(engine.codexDirectories[worker.id]?.id, UUID(uuidString: tab.ids[1]))
+        try expectEqual(engine.groupConversationStarts[worker.id]?.id, tab.ids[1])
+        try expectNil(engine.mailboxIdentityRetryAfter[worker.id])
+        let live = try await engine.sessionGroupSessions()
+        try expectEqual(SessionGroupMatching.match(updated.members[1], in: live)?.id, worker.id)
+        try expectNil(SessionGroupMatching.match(group.members[1], in: live))
+        engine.scheduleTabConversationRecovery(live, groups: [updated])
+        try expectNil(engine.tabConversationTask)
+        try expectEqual(tab.writes, ["/status", "left", "escape"])
+    }
+
+    @MainActor func testAutomaticTabConversationLimits() async throws {
+        let tab = StatusTabFixture()
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, original, worker) = try await tab.setup(known: false)
+        defer { engine.stop() }
+        let store = SessionGroupStore(directory: tab.directory)
+        var group = original
+        group.members[1].conversationID = UUID().uuidString.lowercased()
+        var other = SessionGroupMember(agent: .codex, title: "other", cwd: worker.cwd, conversationID: tab.ids[1], providerHome: "/fixture/home")
+        other.runtimeID = "another-process"
+        group.members.append(other)
+        try store.save([group], expected: [original])
+        let live = try await engine.sessionGroupSessions()
+        guard let row = live.first(where: { $0.id == worker.id }) else { throw AppError.message("Missing terminal") }
+        var ambiguous = row
+        ambiguous.providerIdentityAmbiguous = true
+        engine.scheduleTabConversationRecovery([ambiguous], groups: [group])
+        try expectNil(engine.tabConversationTask)
+        for frame in [StatusTabFixture.working, "Codex\n› draft\n ? for shortcuts", tab.modal(tab.ids[1])] {
+            tab.show(frame)
+            _ = try? await engine.followTabConversation(row, groups: [group])
+            try expectEqual(tab.writes, [])
+            try expectEqual(tab.visible, frame)
+        }
+        tab.show(StatusTabFixture.idle)
+        try await engine.followTabConversation(row, groups: [group])
+        try expectEqual(tab.writes, ["/status", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.idle)
+        try expectEqual(try store.load(), [group])
+        try expectNil(engine.groupStatusIdentities[worker.id])
+        try expectNil(engine.codexDirectories[worker.id])
+    }
+
     @MainActor func testProfileBackgroundStatusLifecycle() async throws {
         let tab = StatusTabFixture()
         defer { try? FileManager.default.removeItem(at: tab.directory) }
