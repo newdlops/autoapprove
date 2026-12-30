@@ -16,6 +16,7 @@ struct SessionProfileDraft: Identifiable {
     var groups:[TerminalProfileGroup]=[]
     var baseline: TerminalSessionProfile?
     var capturesLiveSessions=false
+    var requestedLayout=false
 }
 
 struct SessionProfileEntryFilter:Equatable {
@@ -224,14 +225,19 @@ struct SessionProfileEntryFilter:Equatable {
             let candidates=try await captureForSaving(readWindowLayout,previousEntries)
             guard !candidates.isEmpty else {throw AppError.message("실행 중인 에이전트 세션이 없습니다. 터미널에서 CLI를 연 뒤 다시 저장해주세요.")}
             var snapshot=SessionProfileDraft(profileID:replacing?.id ?? UUID(),name:replacing?.name ?? "",candidates:candidates,
-                groups:try captureGroups(candidates),baseline:baseline,capturesLiveSessions:true)
-            if !readWindowLayout && !previousEntries.isEmpty {
+                groups:try captureGroups(candidates),baseline:baseline,capturesLiveSessions:true,requestedLayout:readWindowLayout)
+            if !previousEntries.isEmpty {
+                let occupied = Set(candidates.compactMap { $0.entry.terminalTab?.windowOrder })
                 for index in snapshot.candidates.indices {
                     let entry = snapshot.candidates[index].entry
                     guard entry.host == .terminal, entry.resumesConversation, entry.terminalTab == nil else { continue }
-                    snapshot.candidates[index].entry.terminalTab = previousEntries.first {
+                    let saved = previousEntries.first {
                         $0.host == .terminal && $0.key == entry.key
                     }?.terminalTab
+                    // Do not mix an old window with a newly captured one at the same position.
+                    if let saved, !readWindowLayout || !occupied.contains(saved.windowOrder) {
+                        snapshot.candidates[index].entry.terminalTab = saved
+                    }
                 }
             }
             draft=snapshot

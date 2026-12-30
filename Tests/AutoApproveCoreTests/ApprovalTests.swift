@@ -708,6 +708,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session profiles: fixed resume grammar and native host contracts",tests.testTerminalProfileFixedCommandsAndNativeHostContracts),
             ("Session profiles: optional conversation starts CLI and saves separate entries",tests.testTerminalProfileFreshCLICommandsAndPrivateFiles),
             ("Session profiles: passive layout and foreground focus preservation",tests.testTerminalProfileFocusPreservation),
+            ("Session profiles: save conversations without requiring Terminal tab positions",tests.testProfileSavingWithUnavailableLayout),
             ("Session profiles: fresh CLI tabs and bounded duplicate launch receipts",tests.testTerminalProfileFreshCLIRestoreKeepsTabsAndReceipts),
             ("Session profiles: duplicate prevention, missing folder and uncertain delivery",tests.testTerminalProfileRestoreDeduplicationAndPartialFailure),
             ("Session profiles: unavailable SSD skips only its own tabs and retries without duplicates",tests.testProfileVolumeReconnect),

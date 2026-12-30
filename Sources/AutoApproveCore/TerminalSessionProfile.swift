@@ -124,7 +124,7 @@ public struct TerminalSessionProfile: Codable, Equatable, Identifiable, Sendable
         for index in profile.entries.indices {
             if newCLIIDs.contains(profile.entries[index].id) {profile.entries[index].conversationID=""}
             else if !profile.entries[index].resumesConversation {
-                throw AppError.message("이어갈 대화를 확인하지 못한 항목이 있습니다. 대화를 선택하거나 ‘새 CLI 실행’을 선택해주세요.")
+                throw AppError.message("‘ID 확인’ 항목에서 이어갈 대화를 선택해주세요.")
             }
         }
         return try profile.validated()

@@ -22,9 +22,9 @@ struct SessionProfilesWindow: View {
                         if controller.loading {ProgressView().controlSize(.small).accessibilityLabel("프로필 불러오는 중")}
                     }.padding(.horizontal,16).padding(.top,20)
                     Text("작업 폴더와 CLI, 이어갈 대화를 파일로 저장합니다.").font(.callout).foregroundStyle(.secondary).padding(.horizontal,16)
-                    Toggle("저장할 때 현재 창·탭 배치 읽기",isOn:$readWindowLayout)
+                    Toggle("창·탭 배치도 저장",isOn:$readWindowLayout)
                         .toggleStyle(.checkbox).padding(.horizontal,16).disabled(controller.busy)
-                        .help("Terminal 탭을 차례로 선택해 창 묶음과 순서를 확인합니다. 기본 저장으로 갱신하면 일치하는 대화의 기존 배치를 사용합니다.")
+                        .help("확인 가능한 창과 탭의 순서를 함께 저장합니다.")
                     if !controller.profiles.isEmpty {
                         Picker("초기화 후 자동저장", selection: Binding(get: { controller.autosaveProfileID }, set: controller.selectAutosaveProfile)) {
                             Text("사용 안 함").tag(nil as UUID?)
@@ -237,6 +237,9 @@ private struct ProfileDraftRow:Identifiable {
     var canQueryConversation = false
     var startsNewCLI=false
     var conversationFilter = ""
+    var needsID: Bool {
+        included && !startsNewCLI && UUID(uuidString: entry.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)) == nil
+    }
 }
 
 private extension CodexProfileConversation {
@@ -377,7 +380,7 @@ struct SessionProfileEditor:View {
         let entry = item.entry
         let title = entry.title.isEmpty ? entry.agentTitle : entry.title
         let expanded = expandedRowID == item.id
-        let needsID = item.included && !item.startsNewCLI && UUID(uuidString: entry.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)) == nil
+        let needsID = item.needsID
         return HStack(spacing: 10) {
             Toggle("저장에 포함", isOn: row.included)
                 .toggleStyle(.checkbox).labelsHidden()
@@ -498,7 +501,8 @@ struct SessionProfileEditor:View {
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             Text("세션 프로필 저장").font(.title2.weight(.semibold))
-            Text("기존 작업을 복원하려면 이어갈 대화를 저장하세요. 새 대화를 시작하려는 항목만 ‘새 CLI 실행’을 선택하세요.")
+            Text(draft.requestedLayout && rows.contains { $0.included && $0.entry.host == .terminal && $0.entry.terminalTab == nil }
+                 ? "위치를 모르는 탭은 기본 배치로 복원합니다." : "저장할 세션을 선택하세요.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Text("프로필 이름")
@@ -525,7 +529,12 @@ struct SessionProfileEditor:View {
                 Label(message,systemImage:"exclamationmark.circle").font(.callout).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
             }
             HStack(spacing:10) {
-                Text("대화 \(rows.filter {$0.included && !$0.startsNewCLI}.count)개 · 새 CLI \(rows.filter {$0.included && $0.startsNewCLI}.count)개").font(.caption).foregroundStyle(.secondary)
+                Text("대화 \(rows.filter {$0.included && !$0.startsNewCLI && !$0.needsID}.count)개 · 새 CLI \(rows.filter {$0.included && $0.startsNewCLI}.count)개").font(.caption).foregroundStyle(.secondary)
+                if rows.contains(where: \.needsID), rows.contains(where: { $0.included && !$0.needsID }) {
+                    Button("ID 미확인 항목 제외") {
+                        for index in rows.indices where rows[index].needsID { rows[index].included = false }
+                    }.controlSize(.small).disabled(saving || resolving != nil)
+                }
                 if saving {ProgressView().controlSize(.small)}
                 Spacer()
                 Button("취소",action:cancel).keyboardShortcut(.cancelAction).disabled(saving)

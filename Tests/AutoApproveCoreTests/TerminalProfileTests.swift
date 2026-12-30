@@ -212,6 +212,63 @@ extension ApprovalTests {
         try expect(try specific.resumeCommand().contains("'codex' 'resume'"))
     }
 
+    func testProfileSavingWithUnavailableLayout() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("""
+        106791 1 ttys321 106791 106791 Wed Oct 28 12:00:00 2026 /fixture/claude
+        106792 1 ttys322 106792 106792 Wed Oct 28 12:00:00 2026 /fixture/claude
+        106793 1 ttys323 106793 106793 Wed Oct 28 12:00:00 2026 /fixture/claude
+        """)
+        let sessions = records.map { record in
+            var row = AgentSession(id:record.key,agent:.claude,pid:record.pid,started:record.started,
+                                   tty:"/dev/"+record.tty,cwd:"/fixture/project",terminal:.terminal)
+            row.providerID = UUID().uuidString.lowercased()
+            return row
+        }
+        let registered = sessions.map { ClaudeSessionRegistration(processID:$0.id,kind:"interactive",
+            activity:.init(providerID:$0.providerID!,status:"idle",changedAt:Date())) }
+        let tabs = sessions.enumerated().map { index, session in
+            var row = TerminalProfileTabSnapshot(tty:session.tty,windowID:UInt32(50+index),windowOrder:index,tabOrder:0,selected:true)
+            row.tabLabel = "project"
+            return row
+        }
+        let group = TerminalNativeTabGroup(id:1,tabs:[1,2,3],selected:2)
+        let partial = try TerminalProfileNativeCapture.capture(tabs,visible:[51:group],standalone:[],
+                                                               labels:[1:"project",2:"project",3:"project"],availableOnly:true)
+        try expectEqual(partial.map(\.tty),[sessions[1].tty])
+        try expectEqual(partial.map(\.tabOrder),[1])
+        let shared = try TerminalProfileNativeCapture.capture(tabs,visible:[51:group],standalone:[],
+                                                              labels:[1:"project",2:"active",3:"shell"],availableOnly:true)
+        try expectEqual(shared,partial,"Two windows must not claim the same tab")
+        for scenario in ["partial","denied","invalid","cancel"] {
+            let root = directory.appendingPathComponent(scenario)
+            let engine = try ApprovalEngine(paths:.init(directory:root),claudeRegistryReader:{_ in registered},
+                processReader:{records},profileExecutionSettingsReader:{_ in nil},terminalProfileLayoutReader:{ _ in
+                    switch scenario {
+                    case "denied": throw TerminalProfileAccessError.accessibilityDenied
+                    case "invalid": return partial + partial
+                    case "cancel": throw CancellationError()
+                    default: return partial
+                    }
+                })
+            defer { engine.stop() }
+            engine.updateDiscovery(sessions,records:records,claudeRegistrations:registered)
+            do {
+                let rows = try await engine.terminalProfileSaveCandidates(readWindowLayout:true)
+                try expect(scenario != "cancel")
+                try expectEqual(rows.count,3)
+                try expect(rows.allSatisfy { $0.captureIssue == nil && $0.entry.cwd == "/fixture/project" })
+                try expectEqual(rows.compactMap { $0.entry.terminalTab?.tabOrder },scenario == "partial" ? [1] : [])
+                let profile = try TerminalSessionProfile(name:scenario,entries:rows.map(\.entry)).validatedForSaving(newCLIIDs:[])
+                let store = TerminalProfileStore(directory:root.appendingPathComponent("profiles"))
+                let saved = try store.save(profile)
+                let read = try TerminalProfileStore.decode(TerminalProfileStore.read(store.file(saved.id)))
+                try expectEqual(Set(read.entries.map(\.conversationID)),Set(sessions.compactMap(\.providerID)))
+            } catch is CancellationError { try expectEqual(scenario,"cancel") }
+        }
+    }
+
     func testTerminalProfileFocusPreservation() async throws {
         let bar=TerminalNativeTabGroup(id:8,tabs:[11,12],selected:12)
         var left=TerminalProfileTabSnapshot(tty:"/dev/ttys410",windowID:81,windowOrder:1,tabOrder:0,selected:true)

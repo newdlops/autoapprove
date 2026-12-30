@@ -96,9 +96,19 @@ import AutoApproveCore
             resolved.conversations = []
             resolved.entry.conversationID = "00000000-0000-4000-8000-000000000002"
             return resolved
-        },save:{_ in},cancel:{}), name:"editor-pending-lookup", width:700, height:620, scheme:.light,root:root)
+        },save:{_ in},cancel:{}), name:"editor-pending-lookup", width:700, height:620, scheme:.light,root:root,
+            ready:{queried.count == pendingCandidates.count})
         guard queried == pendingCandidates.map(\.id) else { throw AppError.message("Unresolved tab blocked the next profile lookup") }
         print("PASS deferred tab lookup continues after an unavailable tab")
+        var optionalLayout = draft
+        optionalLayout.requestedLayout = true
+        optionalLayout.candidates[0].entry.terminalTab = nil
+        optionalLayout.candidates[0].entry.conversationID = "00000000-0000-4000-8000-000000000001"
+        optionalLayout.candidates[1].entry.conversationID = "00000000-0000-4000-8000-000000000002"
+        for scheme in [ColorScheme.light,.dark] {
+            try await render(SessionProfileEditor(draft:optionalLayout,save:{_ in},cancel:{}),
+                name:scheme == .dark ? "editor-layout-dark":"editor-layout-light",width:700,height:620,scheme:scheme,root:root)
+        }
         let dense = SessionProfileDraft(profileID: UUID(), name: "24개 세션", candidates: entries.enumerated().map {
             TerminalProfileCandidate(id: String($0.offset), entry: $0.element)
         }, capturesLiveSessions: true)
@@ -123,10 +133,18 @@ import AutoApproveCore
         try await render(SessionProfileEditor(draft:invalid,save:{_ in},cancel:{}),name:"editor-invalid-light",width:700,height:620,scheme:.light,root:root)
         print("PASS native profile views: 700×480 / 860×640 / 1100×800 light/dark, access denied, Terminal closed, empty, long error and optional/invalid conversation editor; synthetic data only")
     }
-    @MainActor static func render<V:View>(_ view:V,name:String,width:Int,height:Int,scheme:ColorScheme,root:URL) async throws {
+    @MainActor static func render<V:View>(_ view:V,name:String,width:Int,height:Int,scheme:ColorScheme,root:URL,ready:(() -> Bool)? = nil) async throws {
         let host=NSHostingView(rootView:view.frame(width:CGFloat(width),height:CGFloat(height)).background(Color(nsColor:.windowBackgroundColor)).environment(\.colorScheme,scheme))
         host.frame=NSRect(x:0,y:0,width:width,height:height);host.appearance=NSAppearance(named:scheme == .dark ? .darkAqua:.aqua)
         let window=NSWindow(contentRect:host.frame,styleMask:[.borderless],backing:.buffered,defer:false);window.isReleasedWhenClosed=false;window.contentView=host
+        if let ready {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            for _ in 0..<200 {
+                if ready() { break }
+                try await Task.sleep(for:.milliseconds(20))
+            }
+        }
         try await Task.sleep(for:.milliseconds(120))
         if let view=view as? SessionProfilesWindow {
             for _ in 0..<200 {

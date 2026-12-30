@@ -221,6 +221,10 @@ public enum TerminalProfileTopology {
     }
 
     public static func read(ttys:[String]) throws -> [TerminalProfileTabSnapshot] {
+        try read(ttys: ttys, availableOnly: false)
+    }
+
+    private static func read(ttys:[String], availableOnly:Bool) throws -> [TerminalProfileTabSnapshot] {
         guard !ttys.isEmpty else {return []}
         let gate=AutomationIPC.shared,owner=try TerminalProcessLookup.running()
         let reader=try TerminalNativeTabReader.terminal(owner:owner)
@@ -233,7 +237,7 @@ public enum TerminalProfileTopology {
                 rows[index].bounds=frames[rows[index].windowID]
                 rows[index].sourceProcess=owner
             }
-            let captured=try reader.capture(rows)
+            let captured=try reader.capture(rows, availableOnly: availableOnly)
             let final=try readRows(ttys,timeout:timeout)
             let verified=Dictionary(uniqueKeysWithValues:final.map { ($0.tty,$0) })
             guard rows.allSatisfy({ row in
@@ -247,13 +251,13 @@ public enum TerminalProfileTopology {
     }
 
     static func readForProfile(ttys:[String]) async throws -> [TerminalProfileTabSnapshot] {
-        let work=Task.detached(priority:.userInitiated) {try read(ttys:ttys)}
+        let work=Task.detached(priority:.userInitiated) {try read(ttys:ttys, availableOnly:true)}
         return try await withTaskCancellationHandler(operation:{try await work.value},onCancel:{work.cancel()})
     }
-    public static func apply(_ snapshots:[TerminalProfileTabSnapshot],to candidates:[TerminalProfileCandidate]) throws -> [TerminalProfileCandidate] {
+    public static func apply(_ snapshots:[TerminalProfileTabSnapshot],to candidates:[TerminalProfileCandidate], availableOnly:Bool = false) throws -> [TerminalProfileCandidate] {
         let terminal=candidates.filter {$0.entry.host == .terminal && $0.tty != nil}
         let wanted=Set(terminal.compactMap(\.tty)),rows=snapshots.filter {wanted.contains($0.tty)}
-        guard terminal.count==wanted.count,rows.count==wanted.count,Set(rows.map(\.tty))==wanted,Set(rows.map(\.tty)).count==rows.count,
+        guard terminal.count==wanted.count,availableOnly || rows.count==wanted.count,Set(rows.map(\.tty)).count==rows.count,
               rows.allSatisfy({$0.windowID>0 && (0..<512).contains($0.windowOrder)}) else {throw AppError.message("Terminal 창·탭 구성을 확인하지 못했습니다. 창을 다시 불러와주세요.")}
         let nativeGroups=Dictionary(grouping:snapshots,by:\.windowID)
         guard Set(nativeGroups.values.compactMap {$0.first?.windowOrder}).count==nativeGroups.count,

@@ -186,13 +186,22 @@ public final class TerminalNativeTabReader:@unchecked Sendable {
     }
 
     public func capture(_ rows: [TerminalProfileTabSnapshot]) throws -> [TerminalProfileTabSnapshot] {
+        try capture(rows, availableOnly: false)
+    }
+
+    func capture(_ rows: [TerminalProfileTabSnapshot], availableOnly: Bool) throws -> [TerminalProfileTabSnapshot] {
         let layout = try layoutWindows()
-        guard rows.allSatisfy({ layout.standalone.contains($0.windowID) }) || !layout.groups.isEmpty else {
+        guard availableOnly || rows.allSatisfy({ layout.standalone.contains($0.windowID) }) || !layout.groups.isEmpty else {
             throw AppError.message("Terminal의 현재 창과 탭을 확인하지 못했습니다. 배치를 다시 읽어주세요.")
         }
-        let hasHidden = rows.contains { layout.groups[$0.windowID] == nil && !layout.standalone.contains($0.windowID) }
+        let needsLabels = rows.contains { layout.groups[$0.windowID] == nil && !layout.standalone.contains($0.windowID) }
+        var labels: [Int: String] = [:]
+        if needsLabels {
+            do { labels = try tabLabels(in: layout) }
+            catch where availableOnly && !(error is CancellationError) { try Task.checkCancellation() }
+        }
         let captured = try TerminalProfileNativeCapture.capture(rows,visible:layout.groups,standalone:layout.standalone,
-            labels:hasHidden ? try tabLabels(in:layout) : [:])
+            labels:labels, availableOnly:availableOnly)
         guard layout.sameTabs(as:try layoutWindows()) else {
             throw AppError.message("읽는 동안 Terminal 창·탭 배치가 바뀌었습니다. 배치를 다시 읽어주세요.")
         }
@@ -375,19 +384,28 @@ struct TerminalProfileTabTitles {
 
 public enum TerminalProfileNativeCapture {
     public static func capture(_ rows: [TerminalProfileTabSnapshot], visible: [UInt32: TerminalNativeTabGroup],
-                               standalone: Set<UInt32>, labels: [Int: String]) throws -> [TerminalProfileTabSnapshot] {
+                               standalone: Set<UInt32>, labels: [Int: String], availableOnly: Bool = false) throws -> [TerminalProfileTabSnapshot] {
         let titles = TerminalProfileTabTitles(labels)
         let selected = Set(visible.values.map(\.selected))
-        return try capture(rows, original: Array(visible.values)) { row in
-            if let group = visible[row.windowID] { return group }
-            if standalone.contains(row.windowID) { return nil }
-            guard let token = titles.match(row), !selected.contains(token),
-                  var group = visible.values.first(where: { $0.tabs.contains(token) }) else {
-                throw AppError.message("숨겨진 Terminal 탭의 위치를 확인할 수 없습니다. 탭에 서로 다른 제목을 지정한 뒤 배치를 다시 읽어주세요.")
-            }
-            group.selected = token
-            return group
+        // Apple Events can report a window per tab. A missing AX window ID
+        // says nothing about visibility. Never guess a slot from a shared title.
+        var matches = [Int: Set<UInt32>]()
+        for (window, members) in Dictionary(grouping: rows, by: \.windowID) where visible[window] == nil && !standalone.contains(window) {
+            let tokens = Set(members.compactMap(titles.match))
+            guard tokens.count == 1, let token = tokens.first, !selected.contains(token) else { continue }
+            matches[token, default: []].insert(window)
         }
+        var resolved = visible
+        for (token, windows) in matches where windows.count == 1 {
+            guard let window = windows.first, var group = visible.values.first(where: { $0.tabs.contains(token) }) else { continue }
+            group.selected = token
+            resolved[window] = group
+        }
+        let located = rows.filter { resolved[$0.windowID] != nil || standalone.contains($0.windowID) }
+        guard availableOnly || located.count == rows.count else {
+            throw AppError.message("Terminal 탭 위치를 확인하지 못했습니다.")
+        }
+        return try capture(located, original: Array(visible.values)) { resolved[$0.windowID] }
     }
 
     static func capture(_ rows:[TerminalProfileTabSnapshot],original:[TerminalNativeTabGroup],

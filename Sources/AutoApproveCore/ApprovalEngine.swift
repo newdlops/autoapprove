@@ -2213,22 +2213,29 @@ private struct ScreenAnalysisStorageKey: Hashable {
             candidate.entry.host == .terminal && candidate.tty != nil && savedSlots.contains { $0.cwd == candidate.entry.cwd && $0.agent == candidate.entry.agent }
         }
         if !terminalTTYs.isEmpty && (exactLayout || needsSavedSlot) {
-            let layout: [TerminalProfileTabSnapshot]
+            // A layout is optional metadata. A failed layout read must not
+            // invalidate an independently verified process or conversation.
+            var layout: [TerminalProfileTabSnapshot] = []
             var departed = Set<String>()
-            if exactLayout {
-                do { layout = try await terminalProfileLayoutReader(inventoryTTYs) }
-                catch {
-                    try Task.checkCancellation()
+            do { layout = try await terminalProfileLayoutReader(inventoryTTYs) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                try Task.checkCancellation()
+                if exactLayout {
                     let inventoryPIDs = Set(inventory.map(\.pid))
                     let records = try await Task.detached(priority:.userInitiated) { ProcessDiscovery.index(try reader(inventoryPIDs)) }.value
                     for session in inventory where records[session.pid]?.key != session.id || sessions[session.id]?.phase == .ended {
                         departed.insert(session.id)
                     }
-                    guard !departed.isEmpty else { throw error }
-                    let remaining = Set(inventory.filter { !departed.contains($0.id) }.map(\.tty))
-                    layout = try await terminalProfileLayoutReader(remaining.sorted())
+                    if !departed.isEmpty {
+                        let remaining = Set(inventory.filter { !departed.contains($0.id) }.map(\.tty))
+                        do { layout = try await terminalProfileLayoutReader(remaining.sorted()) }
+                        catch is CancellationError { throw CancellationError() }
+                        catch { try Task.checkCancellation() }
+                    }
                 }
-            } else { layout = (try? await terminalProfileLayoutReader(inventoryTTYs)) ?? [] }
+            }
+            try Task.checkCancellation()
             if !layout.isEmpty || exactLayout {
                 let found = Set(layout.map(\.tty))
                 for index in result.indices {
@@ -2240,7 +2247,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         result[index].canQueryConversation = false
                     }
                 }
-                let positioned = try TerminalProfileTopology.apply(layout, to:result)
+                let positioned = (try? TerminalProfileTopology.apply(layout, to:result, availableOnly:true)) ?? result
                 if exactLayout { result = positioned }
                 let positions = Dictionary(uniqueKeysWithValues: positioned.map { ($0.id,$0.entry) })
                 for index in result.indices {
@@ -2347,8 +2354,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             for (index, value) in settings {
                 let entry = result[index].entry
                 result[index].entry.executionSettings = value
-                if result[index].entry.executionSettings == nil || (entry.agent == "codex" && result[index].entry.executionSettings?.serviceTier == nil) {
-                    result[index].detail = (result[index].detail.map { $0 + " " } ?? "") + "일부 실행 설정을 확인하지 못했습니다. 저장 화면에서 모델·추론 수준·처리 속도를 확인해주세요."
+                if value == nil || (entry.agent == "codex" && value?.serviceTier == nil) {
+                    result[index].detail = (result[index].detail.map { $0 + " " } ?? "") + "일부 실행 설정은 CLI 기본값을 사용합니다."
                 }
             }
         }

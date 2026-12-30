@@ -217,8 +217,23 @@ private actor LaunchLog {
         try check(changed.entries == changing.candidates.map(\.entry) && requests == [false,false],"Changing the live conversation leaves the saved snapshot intact")
         let bytes=try TerminalProfileStore.read(store.file(changed.id))
         await captures.captureCurrent(replacing:changed,readWindowLayout:true)
-        try check(requests.last==true && captures.error=="Layout unavailable" && captures.draft==nil,"Exact layout errors stay visible")
-        try check(try TerminalProfileStore.read(store.file(changed.id))==bytes,"Failed exact capture leaves the existing profile intact")
+        try check(requests.last==true && captures.error=="Layout unavailable" && captures.draft==nil,"Errors outside the optional layout reader stay visible")
+        try check(try TerminalProfileStore.read(store.file(changed.id))==bytes,"Failed capture leaves the existing profile intact")
+        var missingPosition = pinned
+        missingPosition.terminalTab = nil
+        let layoutCapture = SessionProfilesController(store:store,capture:{[]},captureForSaving:{_,_ in
+            [.init(id:"existing",entry:missingPosition),.init(id:"other",entry:liveEntry)]
+        })
+        await layoutCapture.captureCurrent(replacing:changed,readWindowLayout:true)
+        guard let draft = layoutCapture.draft else {throw AppError.message("Missing profile draft")}
+        try check(draft.requestedLayout && draft.candidates[0].entry.terminalTab==pinned.terminalTab,"Reusing a known conversation keeps its saved layout")
+        try check(draft.candidates[1].entry.terminalTab==nil,"A new conversation must not inherit the old placement")
+        liveEntry.terminalTab = .init(window:UUID(),windowOrder:2,tabOrder:1)
+        await layoutCapture.captureCurrent(replacing:changed,readWindowLayout:true)
+        guard let collision = layoutCapture.draft else {throw AppError.message("Missing mixed layout draft")}
+        try check(collision.candidates[0].entry.terminalTab==nil,"An old group must not collide with a current window")
+        try check(collision.candidates[1].entry.terminalTab==liveEntry.terminalTab,"Keep the current window")
+        _ = try TerminalSessionProfile(name:"Mixed",entries:collision.candidates.map(\.entry)).validatedForSaving(newCLIIDs:[])
         var queries = [String]()
         let lookup = SessionProfilesController(store:store,capture:{[]},captureForSaving:{_,_ in
             [.init(id:"selected",entry:liveEntry,canQueryConversation:true), .init(id:"other",entry:pinned)]

@@ -111,11 +111,17 @@ extension ApprovalTests {
             queueHome:{_ in .init(executable:"",home:root.path,threadID:"")})
         let queue = CodexQueueTransport(list:{_ in []},delete:{_,_ in .init(removed:[])},
             conversations:{_,_ in [.init(id:other,title:"Other",name:"Other")]})
+        let layoutBusy = OSAllocatedUnfairLock(initialState:0)
         let adapter = ScreenHostAdapter(screens:{_ in .init()},approve:{_,_,_ in .missingTarget},reveal:{_ in nil})
         let engine = try ApprovalEngine(paths:.init(directory:root),questionTransport:transport,processReader:{records},screenAdapters:[.terminal:adapter],codexQueue:queue,
             codexGroupReader:{ record in record.pid == records[0].pid ? .init(threadID:thread,database:root.appendingPathComponent("state_5.sqlite").path) : nil },
             profileExecutionSettingsReader:{ _ in .init(model:"model",reasoningEffort:"high") },isolateByDefault:true,terminalProfileLayoutReader:{ _ in
-                try gate.run(host:"Terminal",readOnly:true,budget:1) { throw AppError.message("Unexpected layout read") }
+                do {
+                    return try gate.run(host:"Terminal",readOnly:true,budget:1) { throw AppError.message("Unexpected layout read") }
+                } catch AutomationIPC.Failure.busy {
+                    layoutBusy.withLock { $0 += 1 }
+                    throw AutomationIPC.Failure.busy
+                }
             })
         defer { engine.stop() }
         let sessions = records.map { record in
@@ -124,11 +130,13 @@ extension ApprovalTests {
             return session
         }
         engine.updateDiscovery(sessions,records:records)
-        do {
-            _ = try await engine.terminalProfileSaveCandidates(readWindowLayout:true)
-            throw AppError.message("Expected live layout to require the occupied host")
-        } catch AutomationIPC.Failure.busy {}
+        let withLayout = try await engine.terminalProfileSaveCandidates(readWindowLayout:true)
+        try expectEqual(layoutBusy.withLock { $0 },1)
+        try expectEqual(withLayout.count,2)
+        try expectEqual(withLayout.first(where:{ $0.id == records[0].key })?.entry.conversationID,thread)
+        try expect(withLayout.allSatisfy { $0.entry.terminalTab == nil && $0.captureIssue == nil })
         let candidates = try await engine.terminalProfileSaveCandidates(readWindowLayout:false)
+        try expectEqual(layoutBusy.withLock { $0 },1)
         guard let unknown = candidates.first(where: { $0.id == records[1].key }) else { throw AppError.message("Missing unresolved session") }
         try expectEqual(unknown.conversations.map(\.id),[other])
         try expectEqual(unknown.entry.conversationID,"")
