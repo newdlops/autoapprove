@@ -8,6 +8,174 @@ import AutoApproveCore
 #endif
 
 extension ApprovalTests {
+#if DEBUG
+    func testTerminalDirectoryRouting() throws {
+        typealias AE = NSAppleEventDescriptor
+        let tty = "/dev/ttys111"
+        var row = TerminalProfileTabSnapshot(tty: tty, windowID: 42, windowOrder: 0, tabOrder: 1)
+        row.windowTitle = "Visible"
+        var sibling = row
+        sibling.tty = "/dev/ttys112"; sibling.tabOrder = 0; sibling.tabLabel = "Other"
+        let directory = TerminalTabDirectory([row, sibling])
+        try expectNil(directory.titles[tty])
+        try expectEqual(directory.titles[sibling.tty], "Other")
+        try expectEqual(TerminalTabDirectory([row]).titles[tty], "Visible")
+        try expectNil(TerminalTabDirectory([row, row]).windows[tty])
+
+        func code(_ name: String) -> OSType { name.utf8.reduce(0) { $0 << 8 | OSType($1) } }
+        func property(_ subject: AE?, _ key: String) -> AE? {
+            subject?.coerce(toDescriptorType: code("reco"))?.forKeyword(code(key))
+        }
+        var calls = 0
+        func read(_ first: () throws -> AE) throws -> TerminalSnapshot {
+            calls = 0
+            return try withoutActuallyEscaping(first) { reply in
+                var reader = TerminalAppleEventReader { subject, _ in
+                    calls += 1
+                    let tab = property(subject, "from"), window = property(tab, "from")
+                    try expectEqual(property(subject, "seld")?.typeCodeValue, code("pcnt"))
+                    try expectEqual(property(tab, "form")?.enumCodeValue, code("test"))
+                    try expectEqual(property(property(tab, "seld"), "obj2")?.stringValue, tty)
+                    if calls == 1 {
+                        try expectEqual(property(window, "form")?.enumCodeValue, code("ID  "))
+                        try expectEqual(property(window, "seld")?.int32Value, 42)
+                        return try reply()
+                    }
+                    try expectEqual(property(window, "form")?.enumCodeValue, code("indx"))
+                    return AE(string: "moved")
+                }
+                reader.windowHints = directory.windows
+                return try reader.screens(ttys: [tty], includeTitles: false)
+            }
+        }
+        try expectEqual(try read { AE(string: "hidden") }.screens.first?.contents, "hidden")
+        try expectEqual(calls, 1)
+        try expectEqual(try read { AE.list() }.screens.first?.contents, "moved")
+        try expectEqual(calls, 2)
+        try expectEqual(try read { throw NSError(domain: NSOSStatusErrorDomain, code: -1728) }.screens.first?.contents, "moved")
+        for status in [-1743, -1712] {
+            try expectThrows(try read { throw NSError(domain: NSOSStatusErrorDomain, code: status) })
+            try expectEqual(calls, 1)
+        }
+        let ambiguous = AE.list()
+        ambiguous.insert(AE(string: "one"), at: 1); ambiguous.insert(AE(string: "two"), at: 2)
+        try expect(try read { ambiguous }.screens.isEmpty)
+        try expectEqual(calls, 1)
+    }
+
+    @MainActor func testHiddenTabObservation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = ProcessDiscovery.parse((0..<6).map { i in
+            "\(95500+i) 1 ttys\(700+i) \(95500+i) \(95500+i) Wed Oct 28 22:01:00 2026 /fixture/codex"
+        }.joined(separator: "\n"))
+        let tabs = records.map { AgentSession(id: $0.key, agent: .codex, pid: $0.pid, started: $0.started,
+            tty: "/dev/" + $0.tty, cwd: "/fixture", terminal: .terminal) }
+        try expectEqual(tabs.count, 6)
+        let entered = OSAllocatedUnfairLock(initialState: false), resume = DispatchSemaphore(value: 0)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        var adapter = ScreenHostAdapter(screens: { _ in throw AppError.message("Unexpected screen read") },
+            approve: { _,_,_ in .missingTarget }, reveal: { _ in throw AppError.message("Unexpected tab selection") })
+        adapter.terminalIsInBackground = { true }
+        adapter.monitorDirectory = {
+            entered.withLock { $0 = true }
+            guard resume.wait(timeout: .now() + 8) == .success else { throw AutomationIPC.Failure.timeout }
+            return TerminalTabDirectory(tabs.enumerated().map { i, session in
+                var row = TerminalProfileTabSnapshot(tty: session.tty, windowID: UInt32(i+1), windowOrder: i, tabOrder: 0)
+                row.tabLabel = "Updated"
+                return row
+            })
+        }
+        adapter.identityScreens = { targets in
+            let n = calls.withLock { $0 += 1; return $0 }
+            if n > 1 { throw AutomationIPC.Failure.timeout }
+            var screens = targets.reversed().map { TerminalScreen(tty: $0.tty, contents: $0.tty) }
+            screens.append(screens[0])
+            return .init(screens: screens, failures: [.init(tty: tabs[0].tty, message: "missing")])
+        }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { records },
+            screenAdapters: [.terminal: adapter], isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { resume.signal(); engine.stop() }
+        engine.updateDiscovery(tabs, records: records)
+        engine.screenConnections[.terminal] = .init(enabled: true)
+        engine.requestTerminalDirectory(tabs)
+        for _ in 0..<400 where !entered.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try expect(entered.withLock { $0 })
+        let frames = await engine.conversationFrames(tabs)
+        try expectEqual(frames.count, 4)
+        for tab in tabs.dropFirst().dropLast() { try expectEqual(frames[tab.id]?.contents, tab.tty) }
+        try expect(try await engine.profileTabNames(tabs).isEmpty)
+        try expectEqual(calls.withLock { $0 }, 2)
+        engine.sessions[tabs[0].id]?.terminalTitle = "Renamed"
+        resume.signal()
+        for _ in 0..<200 where engine.sessions[tabs[1].id]?.terminalTitle != "Updated" {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try expectEqual(engine.sessions[tabs[0].id]?.terminalTitle, "Renamed")
+        try expectEqual(engine.sessions[tabs[1].id]?.terminalTitle, "Updated")
+    }
+
+    @MainActor func testParallelDirectoryObservation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.resolvingSymlinksInPath().path
+        let records = ProcessDiscovery.parse((0..<12).map { i in
+            "\(96500+i) 1 ttys\(600+i) \(96500+i) \(96500+i) Wed Oct 28 22:01:00 2026 /fixture/codex"
+        }.joined(separator: "\n"))
+        try expectEqual(records.count, 12)
+        let labels = Dictionary(uniqueKeysWithValues: records.map { ("Test-\($0.pid)", UUID()) })
+        let names = labels.mapValues { Set([$0]) }
+        let rows = records.map { process -> (SessionGroupLiveSession, [String: String]?) in
+            var session = AgentSession(id: process.key, agent: .codex, pid: process.pid, started: process.started,
+                tty: "/dev/" + process.tty, cwd: "/project", terminal: .terminal)
+            let label = "Test-\(process.pid)"
+            session.terminalTitle = label + " | project"
+            return (.init(session: session, conversationID: labels[label]?.uuidString.lowercased(), providerHome: home),
+                    ["CODEX_HOME": home])
+        }
+        let engine = try ApprovalEngine(paths: .init(directory: root), processReader: { records },
+            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        let counts = OSAllocatedUnfairLock(initialState: (active: 0, high: 0, reads: 0, index: 0))
+        engine.codexDirectoryReader = {
+            .init(connected: { _, path in path == home }, read: { _, id in
+                counts.withLock { state in
+                    state.active += 1; state.reads += 1
+                    state.high = max(state.high, state.active)
+                }
+                defer { counts.withLock { $0.active -= 1 } }
+                Thread.sleep(forTimeInterval: 0.08)
+                guard let name = labels.first(where: { $0.value == UUID(uuidString: id) })?.key else { return nil }
+                return ["id": id, "source": "cli", "cwd": "/project", "name": name, "status": ["type": "idle"],
+                        "model": "gpt-5", "reasoningEffort": "high", "serviceTier": "priority"]
+            }, loaded: { _ in [] }, names: { _ in
+                counts.withLock { $0.index += 1 }
+                return .init(full: names, abbreviated: names)
+            })
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let result = try await engine.readCodexDirectories(rows, records: ProcessDiscovery.index(records), priority: .userInitiated)
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        let state = counts.withLock { $0 }
+        print("Same-home observation: \(state.reads) reads, peak \(state.high), \(state.index) index, \(elapsed) ms")
+        try expectEqual(result.count, rows.count)
+        try expectEqual(state.reads, rows.count)
+        try expectEqual(state.index, 1)
+        try expect((2...4).contains(state.high))
+        for (var live, _) in rows {
+            guard let observed = result[live.id] else { throw AppError.message("Lost a tab") }
+            live.codexDirectory = observed.directory
+            live.codexObservation = observed
+            try expectEqual(TerminalProfileExecutionSettingsReader.read(live),
+                .init(model: "gpt-5", reasoningEffort: "high", serviceTier: "priority"))
+            live.conversationID = UUID().uuidString
+            try expectNil(observed.profileSettings(for: live))
+        }
+    }
+#endif
+
     func testBackgroundTerminalOwnerFollowsProcessLifetime() throws {
         let resolver = TerminalProcessLookup.AutomationOwner()
         let first = TerminalProcessIdentity(pid: 91, startedSeconds: 100, startedMicroseconds: 1)

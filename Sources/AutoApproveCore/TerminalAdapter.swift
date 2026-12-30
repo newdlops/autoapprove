@@ -238,6 +238,7 @@ public struct ScreenHostAdapter: Sendable {
     }
 
     public var screens: @Sendable ([ScreenTarget]) throws -> TerminalSnapshot
+    var monitorDirectory: (@Sendable () throws -> TerminalTabDirectory)?
     package var monitorScreens: (@Sendable ([ScreenTarget], @escaping @Sendable (TerminalScreen) -> Void) throws -> TerminalSnapshot)?
 
     func readMonitor(_ targets: [ScreenTarget], host: ScreenHost, waitForSlot: Bool) async throws -> (TerminalSnapshot, Set<String>) {
@@ -413,12 +414,10 @@ public struct ScreenHostAdapter: Sendable {
                 adapter.guardedApproval = { target, screen, agent, permit in
                     try TerminalAdapter.approve(tty: target.tty, expectedScreen: screen, agent: agent, permit: permit, fencedLease: target.fencedApprovalLease, agyLease: target.agyApprovalLease, sourcePID: target.sourcePID, sourceStarted: target.sourceStarted)
                 }
+                adapter.monitorDirectory = { try TerminalAppleEvents.monitorDirectory() }
                 adapter.monitorScreens = { targets, observed in
-                    let sources = Dictionary(grouping: targets, by: \.tty).compactMapValues { group -> String? in
-                        guard group.count == 1, let pid = group[0].sourcePID, let started = group[0].sourceStarted else { return nil }
-                        return "\(pid):\(started)"
-                    }
-                    return try TerminalAdapter.screens(ttys: targets.map(\.tty), includeCursor: false, purpose: .monitor, titleSources: sources, observed: observed)
+                    try TerminalAdapter.screens(ttys: targets.map(\.tty), includeCursor: false,
+                        includeTitles: false, purpose: .monitor, observed: observed)
                 }
             }
             if let terminalReader {
@@ -841,12 +840,8 @@ public enum TerminalAdapter {
     public static func screens(ttys: [String], includeCursor: Bool = true, includeTitles: Bool = true,
                                purpose: RemoteTerminalPerformance.NativePurpose = .other, freshTitles: Bool = false,
                                titleSources: [String: String] = [:], observed: ((TerminalScreen) -> Void)? = nil) throws -> TerminalSnapshot {
-        // A background monitor needs the terminal contents. Looking up an optional
-        // window title can occupy the same Apple-event channel until its deadline.
-        let deferTitles = purpose == .monitor && !freshTitles &&
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ScreenHost.terminal.bundleID
         guard let snapshot = try TerminalAppleEvents.screens(ttys: ttys, includeTitles: includeTitles,
-            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles, deferTitles: deferTitles, titleSources: titleSources, observed: observed,
+            includeCursor: includeCursor, purpose: purpose, freshTitles: freshTitles, titleSources: titleSources, observed: observed,
             fallback: { wanted in
                 guard try TerminalAppleEvents.readPermission() else { throw TerminalAdapterError.permissionDenied }
                 return try scriptScreens(ttys: ttys, includeCursor: includeCursor, includeTitles: !wanted.isEmpty, titleTTYS: Array(wanted))

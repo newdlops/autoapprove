@@ -18,8 +18,62 @@ struct CodexSessionDirectory: Codable, Equatable {
     }
 }
 
-/// One bounded connection and at most one loaded-thread inventory per home
-/// for the whole observation, including tabs with duplicate abbreviated names.
+/// The server already returned these fields when proving the directory. Only
+/// carry complete settings through the current profile capture, never to disk.
+struct CodexDirectoryObservation: Equatable, Sendable {
+    let directory: CodexSessionDirectory
+    let runtime: String
+    let settings: SessionGroupModelSettings?
+
+    init(_ directory: CodexSessionDirectory, runtime: String, thread: JSONObject) {
+        self.directory = directory
+        self.runtime = runtime
+        guard let model = thread["model"] as? String, let effort = thread["reasoningEffort"] as? String,
+              thread["serviceTier"] != nil else { settings = nil; return }
+        var value = SessionGroupModelSettings(model: model, reasoningEffort: effort, source: "codex_thread_read",
+            recordedAt: (thread["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)))
+        value.serviceTier = thread["serviceTier"] as? String
+        settings = value
+    }
+
+    func profileSettings(for live: SessionGroupLiveSession) -> SessionGroupModelSettings? {
+        guard live.id == runtime, live.codexDirectory == directory, !directory.retired,
+              live.providerHome == directory.home, live.session.agent == .codex,
+              live.session.tty == directory.tty, live.session.terminal == directory.terminal,
+              live.conversationID.flatMap(UUID.init(uuidString:)) == directory.id else { return nil }
+        return settings
+    }
+}
+
+/// Workers never share a socket. They do share the name index and loaded IDs
+/// for the same home, so ambiguous labels get one consistent answer per pass.
+private final class CodexDirectoryIndex: @unchecked Sendable {
+    private let inventoryLock = NSLock()
+    private let namesLock = NSLock()
+    private var inventories: [String: Result<[String], Error>] = [:]
+    private var names: [CodexConversationScope: CodexGroupNamedConversation.Names] = [:]
+
+    func sharingIndex(_ reader: CodexSessionDirectoryReader) -> CodexSessionDirectoryReader {
+        var copy = reader
+        copy.loaded = { home in
+            try self.inventoryLock.withLock {
+                let inventory = self.inventories[home] ?? Result { try reader.loaded(home) }
+                self.inventories[home] = inventory
+                return try inventory.get()
+            }
+        }
+        copy.names = { scope in
+            self.namesLock.withLock {
+                if let names = self.names[scope] { return names }
+                let names = reader.names(scope)
+                self.names[scope] = names
+                return names
+            }
+        }
+        return copy
+    }
+}
+
 struct CodexSessionDirectoryReader {
     var connected: (Int32, String) -> Bool
     var read: (String, String) -> JSONObject?
@@ -29,29 +83,26 @@ struct CodexSessionDirectoryReader {
     }
 
     static func live() -> Self {
+        CodexDirectoryIndex().sharingIndex(transport())
+    }
+
+    static func transport() -> Self {
         let connections = CodexThreadSettingsConnection(timeout: 2)
-        var inventories: [String: Result<[String], Error>] = [:]
-        var indexes: [CodexConversationScope: CodexGroupNamedConversation.Names] = [:]
         return Self(connected: { pid, home in
             CodexServerLocation.connectedHome(pid: pid, hints: [home]) == home
         }, read: { connections.read(home: $0, id: $1) }, loaded: { home in
-            if let cached = inventories[home] { return try cached.get() }
-            let result = Result {
-                guard let server = connections.server(home: home) else { throw CancellationError() }
-                return try CodexSubagentApprovals.loadedThreadIDs(server)
-            }
-            inventories[home] = result
-            return try result.get()
-        }, names: { scope in
-            if let names = indexes[scope] { return names }
-            let names = CodexGroupNamedConversation.names(home: scope.home, cwd: scope.cwd)
-            indexes[scope] = names
-            return names
+            guard let server = connections.server(home: home) else { throw CancellationError() }
+            return try CodexSubagentApprovals.loadedThreadIDs(server)
         })
     }
 
     func resolve(_ session: AgentSession, home: String, tab: UUID?, observed: UUID?,
                  saved: CodexSessionDirectory?, resume: UUID?) -> CodexSessionDirectory? {
+        observe(session, home: home, tab: tab, observed: observed, saved: saved, resume: resume)?.directory
+    }
+
+    func observe(_ session: AgentSession, home: String, tab: UUID?, observed: UUID?,
+                 saved: CodexSessionDirectory?, resume: UUID?) -> CodexDirectoryObservation? {
         guard let title = session.terminalTitle, !title.isEmpty, TerminalProfileEntry.path(home),
               connected(session.pid, home) else { return nil }
         if let saved, !saved.matches(session, home: home, tab: tab), observed == nil { return nil }
@@ -81,7 +132,8 @@ struct CodexSessionDirectoryReader {
               CodexGroupNamedConversation.labels(title: title, cwd: cwd).contains(CodexGroupNamedConversation.rendered(name)),
               names(.init(home: home, cwd: cwd))?.lookup(title: title, cwd: cwd, resumed: id,
                                                         loadedIDs: { try loaded(home) }) == uuid else { return nil }
-        return CodexSessionDirectory(tty: session.tty, terminal: session.terminal, tab: tab, home: home, id: id, cwd: cwd)
+        let directory = CodexSessionDirectory(tty: session.tty, terminal: session.terminal, tab: tab, home: home, id: id, cwd: cwd)
+        return CodexDirectoryObservation(directory, runtime: session.id, thread: thread)
     }
 }
 
@@ -143,7 +195,7 @@ extension ApprovalEngine {
     }
 
     func readCodexDirectories(_ rows: [(SessionGroupLiveSession, [String: String]?)], records: [Int32: ProcessRecord],
-                              priority: TaskPriority) async throws -> [String: CodexSessionDirectory] {
+                              priority: TaskPriority) async throws -> [String: CodexDirectoryObservation] {
         let saved = codexDirectories
         let reader = codexDirectoryReader, arguments = processArgumentsReader
         let inputs = rows.compactMap { row, environment -> (AgentSession, ProcessRecord, String, UUID?, UUID?)? in
@@ -158,24 +210,32 @@ extension ApprovalEngine {
             return (session, process, home, tab?.terminalSessionID, observed)
         }
         guard !inputs.isEmpty else { return [:] }
-        // Each home owns its connection and name indexes for this pass only.
-        let batches = Dictionary(grouping: inputs, by: { $0.2 })
-        let results = try await sessionMetadataReads.map(Array(batches.values), priority: priority) { batchInputs in
-            let batch = reader()
-            var result: [String: CodexSessionDirectory] = [:]
+        // Most tabs share one home. Split large homes as well, within the
+        // existing metadata queue's global concurrency limit.
+        let batches = Dictionary(grouping: inputs, by: { $0.2 }).values.flatMap { group in
+            let index = CodexDirectoryIndex()
+            let size = max(2, (group.count + SessionMetadataReads.limit - 1) / SessionMetadataReads.limit)
+            return stride(from: 0, to: group.count, by: size).map { offset in
+                (index, group[offset..<min(group.count, offset + size)])
+            }
+        }
+        let results = try await sessionMetadataReads.map(batches, priority: priority) { index, batchInputs in
+            let batch = index.sharingIndex(reader())
+            var result: [String: CodexDirectoryObservation] = [:]
             for (session, process, home, tab, observed) in batchInputs {
                 let resume = observed == nil && saved[session.id] == nil
                     ? arguments(process).flatMap(SessionRestartCommand.codexResumeID(arguments:)) : nil
-                result[session.id] = batch.resolve(session, home: home, tab: tab, observed: observed,
+                result[session.id] = batch.observe(session, home: home, tab: tab, observed: observed,
                                                    saved: saved[session.id], resume: resume)
             }
             return result
         }
         try Task.checkCancellation()
-        let matches = results.reduce(into: [String: CodexSessionDirectory]()) { $0.merge($1) { first, _ in first } }
-        return matches.filter { runtime, value in
-            (saved[runtime] == codexDirectories[runtime] || codexDirectories[runtime] == value) &&
-                !matches.contains { $0.key != runtime && $0.value.home == value.home && $0.value.id == value.id }
+        let matches = results.reduce(into: [String: CodexDirectoryObservation]()) { $0.merge($1) { first, _ in first } }
+        return matches.filter { runtime, observation in
+            let value = observation.directory
+            return (saved[runtime] == codexDirectories[runtime] || codexDirectories[runtime] == value) &&
+                !matches.contains { $0.key != runtime && $0.value.directory.home == value.home && $0.value.directory.id == value.id }
         }
     }
 }

@@ -222,7 +222,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     let codexGroupReader: @Sendable (ProcessRecord) throws -> CodexThreadLocation?
     var codexDirectories: [String: CodexSessionDirectory] = [:]
-    var codexDirectoryReader: @Sendable () -> CodexSessionDirectoryReader = { .live() }
+    var codexDirectoryReader: @Sendable () -> CodexSessionDirectoryReader = { .transport() }
     let codexGroupEnvironment: @Sendable (ProcessRecord) -> [String: String]?
     let groupModelSettingsReader: @Sendable ([SessionGroupLiveSession]) -> [String: SessionGroupModelSettings]
     let profileExecutionSettingsReader: @Sendable (SessionGroupLiveSession) -> TerminalProfileExecutionSettings?
@@ -625,6 +625,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var server: SocketServer?
     var pollTask: Task<Void, Never>?
     private var historyPollTask: Task<Void, Never>?
+    private var terminalDirectoryTask: Task<Void, Never>?
+    private var nextTerminalDirectoryRead: TimeInterval = 0
     private var screenPollTasks: [ScreenHost: Task<Void, Never>] = [:]
     private let monitoring = MonitoringActivity()
     package var sessionMonitoringActivity: NSObjectProtocol? { monitoring.token }
@@ -2126,10 +2128,6 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     profileRevisions[session.id] = proof.revision
                     detail = nil
                 }
-                if allowScreenIdentity, entry.conversationID.isEmpty, let named=await groupNamedConversation(session),
-                   currentCodexID(session.id, named.id) != nil {
-                    entry.conversationID=named.id;entry.providerHome=named.home;detail=nil
-                }
             } else if entry.conversationID.isEmpty {
                 if let id=sessions[session.id]?.providerID.flatMap(UUID.init(uuidString:)) {
                     entry.conversationID=id.uuidString.lowercased()
@@ -2140,6 +2138,19 @@ private struct ScreenAnalysisStorageKey: Hashable {
             }
             let supported = [.terminal,.iterm].contains(session.terminal)
             result.append(.init(id:session.id,entry:entry,conversations:choices,detail:detail,tty:supported ? session.tty:nil, canQueryConversation: session.agent == .codex && supported))
+        }
+        if allowScreenIdentity {
+            let unresolved = result.compactMap { candidate -> AgentSession? in
+                guard candidate.captureIssue == nil, candidate.canQueryConversation, candidate.entry.conversationID.isEmpty else { return nil }
+                return targetsByID[candidate.id]
+            }
+            let names = try await profileTabNames(unresolved)
+            for index in result.indices {
+                guard let named = names[result[index].id] else { continue }
+                result[index].entry.conversationID = named.id
+                result[index].entry.providerHome = named.home
+                result[index].detail = nil
+            }
         }
         let terminalTTYs=result.filter {$0.entry.host == .terminal}.compactMap(\.tty)
         var locatedTTYs = Set<String>()
@@ -2298,6 +2309,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 let home = entry.providerHome ?? TerminalProfileExecutionSettingsReader.home(for: session.agent)
                 var live = SessionGroupLiveSession(session: session, conversationID: entry.conversationID, providerHome: home)
                 live.codexDirectory = identities[candidate.id]?.codexDirectory
+                live.codexObservation = identities[candidate.id]?.codexObservation
                 return (index, live)
             }
             let settings = try await sessionMetadataReads.map(inputs, priority: .userInitiated) { index, live in (index, settingsReader(live)) }
@@ -6423,6 +6435,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func invalidateObservationTasks() {
         observationEpoch &+= 1
+        terminalDirectoryTask?.cancel(); terminalDirectoryTask = nil
+        nextTerminalDirectoryRead = 0
         for task in conversationListReads.values { task.cancel() }
         conversationListReads.removeAll()
         for entry in textObservationFlights.values { entry.flight.read.cancel() }
@@ -6692,6 +6706,37 @@ private struct ScreenAnalysisStorageKey: Hashable {
         monitoring.set(.screen, active: needed)
     }
 
+    /// Screen polling never awaits optional metadata. The stable tab inventory
+    /// covers inactive tabs as well, without asking Terminal to switch selection.
+    func requestTerminalDirectory(_ targets: [AgentSession]) {
+        guard terminalDirectoryTask == nil, ProcessInfo.processInfo.systemUptime >= nextTerminalDirectoryRead,
+              let read = screenAdapters[.terminal]?.monitorDirectory,
+              let connection = screenConnections[.terminal], connection.enabled, !connection.permissionBlocked else { return }
+        let epoch = observationEpoch
+        let unique = Dictionary(grouping: targets, by: \.tty).compactMapValues { $0.count == 1 ? $0.first : nil }
+        let work = Task.detached(priority: .utility) { try? read() }
+        terminalDirectoryTask = Task { [weak self] in
+            let directory = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+            guard let self, self.observationEpoch == epoch else { return }
+            self.terminalDirectoryTask = nil
+            guard !Task.isCancelled, !self.remoteInputStopped, let live = self.screenConnections[.terminal],
+                  live.enabled, !live.permissionBlocked, live.connectID == connection.connectID else { return }
+            self.nextTerminalDirectoryRead = ProcessInfo.processInfo.systemUptime + (directory == nil ? 2 : 8)
+            guard let directory else { return }
+            let owners = Dictionary(grouping: self.pollingTargets(.terminal), by: \.tty)
+            var changed = false
+            for (tty, original) in unique {
+                guard let title = directory.titles[tty], title != original.terminalTitle,
+                      let matches = owners[tty], matches.count == 1, let current = matches.first,
+                      current.id == original.id, current.pid == original.pid, current.started == original.started,
+                      current.terminalTitle == original.terminalTitle else { continue }
+                self.sessions[current.id]?.terminalTitle = title
+                changed = true
+            }
+            if changed { self.publish() }
+        }
+    }
+
     private func startObservationPolling() {
         guard pollTask != nil, !remoteInputStopped, !Task.isCancelled else { return }
         if historyPollTask == nil {
@@ -6783,6 +6828,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         }
                     }
                     let currentTargets = due.isEmpty ? targets : self.pollingTargets(host)
+                    // Don't add optional Apple events to a stalled Terminal.
+                    // Resume enumeration as soon as one monitor read succeeds.
+                    if host == .terminal, !currentTargets.isEmpty,
+                       currentTargets.contains(where: { (self.lastConfirmedScreenRead[$0.id] ?? -.infinity) >= started }) {
+                        self.requestTerminalDirectory(currentTargets)
+                    }
                     let nextIntervals = due.isEmpty ? intervals : self.screenReadPlan(host, targets: currentTargets).intervals
                     let delay = RemoteTerminalPolling.nextReadDelay(currentTargets.map(\.id),
                         intervals: nextIntervals, lastRead: self.screenReadAt,
@@ -8188,7 +8239,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let requests = targets.filter { sharedDates[$0.id] == nil }
             let viewerDates = sharedDates
             let waitForSlot = !monitoring || connection.admissionMisses >= 2
+            let observationStarted = ProcessInfo.processInfo.systemUptime
             let observation = try await observeTerminalText(requests, host: host, adapter: adapter, source: .monitor, waitForSlot: waitForSlot)
+            let observationElapsed = ProcessInfo.processInfo.systemUptime - observationStarted
             for id in observation.reused { sharedDates[id] = observation.dates[id] }
             let reusedScreens = sharedScreens, reusedDates = sharedDates
             var cached: [String: (analysis: ScreenAnalysis?, raw: String, observedAt: Date?)] = [:]
@@ -8271,8 +8324,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             screenConnections[host]?.admissionMisses = 0
             if hostTargets != nil, adapter.usesHostIPC {
                 if deferred.isEmpty {
-                    screenConnections[host]?.batchSize.completed(count: requests.count,
-                        elapsed: ProcessInfo.processInfo.systemUptime - readStartedUptime,
+                    // CPU work parsing long screens does not occupy the host channel.
+                    screenConnections[host]?.batchSize.completed(count: requests.count, elapsed: observationElapsed,
                         backgroundTerminal: host == .terminal && adapter.terminalIsInBackground())
                 } else {
                     screenConnections[host]?.batchSize.timedOut(count: requests.count)
@@ -8424,8 +8477,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     return true
                 }
                 if hostTargets != nil, adapter.usesHostIPC { screenConnections[host]?.batchSize.timedOut(count: targets.count) }
-                let retryDelay = adapter.usesHostIPC ? max(1, AutomationIPC.shared.readRetryDelay(host.title)) : 1
-                screenConnections[host]?.retryAfter = Date().addingTimeInterval(retryDelay)
+                // Pace the failed TTYs via screenReadAt below. Only the IPC
+                // circuit breaker can suspend other Terminal tabs in rotation.
+                let partial = host == .terminal && monitoring && (hostTargets?.count ?? 0) > targets.count
+                let cooldown = adapter.usesHostIPC ? AutomationIPC.shared.cooldownRemaining(host.title) : 0
+                let retryDelay = partial ? cooldown : max(1, cooldown)
+                if retryDelay > 0 {
+                    screenConnections[host]?.retryAfter = max(connection.retryAfter, Date().addingTimeInterval(retryDelay))
+                }
                 if !targets.isEmpty, relevant.isEmpty { return nil }
                 // After a scheduling gap, allow one fresh read of the same verified
                 // process before dropping its channel. Old frames cannot drive input.

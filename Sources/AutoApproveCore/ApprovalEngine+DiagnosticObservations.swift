@@ -82,7 +82,8 @@ extension ApprovalEngine {
         let directories = try await readCodexDirectories(rows, records: ProcessDiscovery.index(records), priority: priority)
         return rows.map { observation, environment in
             var row = observation
-            row.codexDirectory = directories[row.id]
+            row.codexObservation = directories[row.id]
+            row.codexDirectory = row.codexObservation?.directory
             return (row, environment)
         }
     }

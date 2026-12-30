@@ -46,6 +46,16 @@ extension ApprovalTests {
         try expectEqual(rows.map(\.tabLabel), ["A", "B", "C"])
         try expectThrows(try reader([ids, ttys, titles, names, ids, changed]).positionRows())
 
+        let selected = list([.init(string: "/dev/b"), .null(), .init(string: "/dev/c")])
+        let settings = list([list([.init(string: "Basic"), .init(string: "Ocean")]), list([.init(string: "Basic")])])
+        let profile = try reader([ids, ttys, titles, names, selected, settings, ids, ttys]).positionRows(includeProfile: true)
+        try expectEqual(profile.map(\.selected), [false, true, true])
+        try expectEqual(profile.map(\.selectedTTY), ["/dev/b", "/dev/b", "/dev/c"])
+        try expectEqual(profile.map(\.customTitle), ["A", "B", "C"])
+        try expectEqual(profile.map(\.settingsName), ["Basic", "Ocean", "Basic"])
+        try expectThrows(try reader([ids, ttys, titles, names, selected, settings, ids, changed]).positionRows(includeProfile: true))
+        try expectThrows(try reader([ids, ttys, titles, names, selected, list([])]).positionRows(includeProfile: true))
+
         let duplicate = list([list([.init(string: "/dev/a"), .init(string: "/dev/b")]), list([.init(string: "/dev/a")])])
         try expectEqual(try reader([ids, duplicate, titles, names, ids, duplicate]).positionRows().map(\.tty),
                         ["/dev/a", "/dev/b", "/dev/a"])

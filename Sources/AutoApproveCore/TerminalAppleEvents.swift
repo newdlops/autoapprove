@@ -29,6 +29,8 @@ public struct TerminalAppleEventReader {
     private let purpose: RemoteTerminalPerformance.NativePurpose
     private static let slowBatchThreshold: TimeInterval = 1.5
     private static let slowContentsThreshold: TimeInterval = 0.25
+    // A window is only a search hint. Every read still includes the exact TTY predicate.
+    package var windowHints: [String: UInt32] = [:]
 
     public init(timeout: TimeInterval = 8, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                 batchTitles: Bool = true, titleBatchUnavailable: @escaping () -> Void = {},
@@ -397,11 +399,25 @@ public struct TerminalAppleEventReader {
             }
             for tty in targets {
                 do {
-                    let tab = try matching("ttab", property: ["ttty"], tty: tty, container: windows)
+                    var tab = try matching("ttab", property: ["ttty"], tty: tty, container: windows)
                     let contents: [String]
                     if let batched = contentsByTTY?[tty] { contents = [batched] }
                     else {
-                        contents = try RemoteTerminalPerformance.shared.measure(.terminalContents) { try get(property("pcnt", of: tab),.text) }
+                        contents = try RemoteTerminalPerformance.shared.measure(.terminalContents) {
+                            if let id = windowHints[tty], id > 0, let number = Int32(exactly: id) {
+                                let window = try object("cwin", form: "ID  ", selector: .init(int32: number))
+                                let scoped = try matching("ttab", property: ["ttty"], tty: tty, container: window)
+                                do {
+                                    let values = try get(property("pcnt", of: scoped), .text)
+                                    if !values.isEmpty { tab = scoped; return values }
+                                } catch TerminalReadEventError.incompatible {
+                                    // Older Terminal implementations may lack this object form.
+                                } catch let error as NSError where error.domain == NSOSStatusErrorDomain &&
+                                    [-1728, -1700, -1708].contains(error.code) {}
+                                // The tab may have moved. Use the same deadline, never a selected tab.
+                            }
+                            return try get(property("pcnt", of: tab), .text)
+                        }
                     }
                     guard contents.count <= 1 else { throw TerminalReadEventError.ambiguous }
                     guard let screen = contents.first else { continue }
@@ -517,6 +533,24 @@ package struct TerminalMonitorTitles {
     package mutating func invalidate(tty: String) { entries.removeValue(forKey: tty) }
 }
 
+/// One stable native enumeration supplies both routing hints and tab labels.
+/// A window's name can describe a different tab in a multi-tab window.
+struct TerminalTabDirectory: Sendable {
+    let windows: [String: UInt32]
+    let titles: [String: String]
+
+    init(_ rows: [TerminalProfileTabSnapshot]) {
+        let byWindow = Dictionary(grouping: rows, by: \.windowID)
+        let unique = Dictionary(grouping: rows, by: \.tty).compactMapValues { $0.count == 1 ? $0.first : nil }
+        windows = unique.mapValues(\.windowID)
+        titles = unique.compactMapValues { row in
+            let fallback = byWindow[row.windowID]?.count == 1 ? row.windowTitle : nil
+            return [row.tabLabel, fallback].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
+    }
+}
+
 enum TerminalAppleEvents {
     private static let lock = NSLock()
     private static var incompatiblePID: pid_t?
@@ -529,6 +563,40 @@ enum TerminalAppleEvents {
     private static var slowTitlesBatchUntil: TimeInterval = 0
     private static var cacheOwner: TerminalProcessIdentity?
     private static var titles = TerminalMonitorTitles()
+    private static var routes: (owner: TerminalProcessIdentity, windows: [String: UInt32], until: TimeInterval)?
+
+    /// Yield the Terminal channel after each property so a pending input or
+    /// validation never has to wait for the whole directory scan.
+    private static func directoryRows(owner: TerminalProcessIdentity, profile: Bool) throws -> [TerminalProfileTabSnapshot] {
+        let rows = try TerminalAppleEventReader(timeout: profile ? 5 : 3) { subject, remaining in
+            try AutomationIPC.shared.run(host: ScreenHost.terminal.title, readOnly: true,
+                budget: min(remaining, profile ? 1 : 0.55), admissionWait: min(remaining, profile ? 0.8 : 0.25),
+                tripsBreaker: false, monitor: true) {
+                try inputEvent(owner: owner, subject: subject, timeout: remaining, tripsBreaker: false)
+            }
+        }.positionRows(includeProfile: profile)
+        try Task.checkCancellation()
+        guard TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw AutomationIPC.Failure.invalidated }
+        return rows
+    }
+
+    static func profileRows(owner: TerminalProcessIdentity, ttys: [String]) throws -> [TerminalProfileTabSnapshot] {
+        do {
+            let rows = try directoryRows(owner: owner, profile: true)
+            return try TerminalProfileTopology.normalizedRows(rows, ttys: ttys)
+        } catch TerminalReadEventError.incompatible {
+            return try TerminalProfileTopology.readRows(ttys, timeout: 5)
+        } catch let error as NSError where error.domain == NSOSStatusErrorDomain && [-1700, -1708, -1728].contains(error.code) {
+            return try TerminalProfileTopology.readRows(ttys, timeout: 5)
+        }
+    }
+
+    static func monitorDirectory() throws -> TerminalTabDirectory {
+        let owner = try TerminalProcessLookup.automation.resolve()
+        let directory = try TerminalTabDirectory(directoryRows(owner: owner, profile: false))
+        lock.withLock { routes = (owner, directory.windows, ProcessInfo.processInfo.systemUptime + 30) }
+        return directory
+    }
 
     static func profileWindowMetadata(tty:String,owner suppliedOwner:TerminalProcessIdentity? = nil, admissionWait:TimeInterval = 0) throws -> TerminalWindowMetadata? {
         let owner=try suppliedOwner ?? TerminalProcessLookup.running()
@@ -642,14 +710,14 @@ enum TerminalAppleEvents {
             slowTitlesBatchPID = nil; slowTitlesBatchUntil = 0
         }
         let unsupported = incompatiblePID == pid || (includeCursor && incompatiblePresentationPID == pid)
-        // Terminal's multi-tab title batch has shown multi-second tail latency.
-        // Keep batches for explicit presentation reads, but scope optional
-        // monitor metadata to exact TTYs.
-        let batchTitles = incompatibleTitlesPID != pid && purpose != .monitor && !freshTitles
+        // Explicit identity checks can also batch fresh titles. Both sides
+        // of the batch validate the TTY vector independently of cached labels.
+        let batchTitles = incompatibleTitlesPID != pid && purpose != .monitor
         let slowContentsFallback = slowContentsBatchPID == pid && now < slowContentsBatchUntil
         let slowTitlesFallback = slowTitlesBatchPID == pid && now < slowTitlesBatchUntil
         let suppressTitleReads = !freshTitles && (deferTitles || slowContentsFallback || slowTitlesFallback)
         let batchContents = incompatibleContentsPID != pid && !slowContentsFallback
+        let hints = routes.flatMap { $0.owner == owner && now < $0.until ? $0.windows : nil } ?? [:]
         let plan = titles.plan(ttys: includeTitles ? ttys : [], sources: titleSources, fresh: freshTitles, deferred: suppressTitleReads, now: now)
         lock.unlock()
         func withTitles(_ input: TerminalSnapshot) -> TerminalSnapshot {
@@ -669,14 +737,14 @@ enum TerminalAppleEvents {
             return snapshot
         }
         if unsupported { return try fallback.map { try withTitles($0(plan.read)) } }
-        let reader = TerminalAppleEventReader(timeout:5,batchTitles: batchTitles, titleBatchUnavailable: {
+        var reader = TerminalAppleEventReader(timeout:5,batchTitles: batchTitles, titleBatchUnavailable: {
             lock.lock(); incompatibleTitlesPID = pid; lock.unlock()
         }, batchContents: batchContents, contentsBatchUnavailable: {
             lock.lock(); incompatibleContentsPID = pid; lock.unlock()
         }, slowContentsBatch: {
             lock.lock()
             slowContentsBatchPID = pid
-            slowContentsBatchUntil = ProcessInfo.processInfo.systemUptime + 300
+            slowContentsBatchUntil = ProcessInfo.processInfo.systemUptime + 3
             lock.unlock()
         }, slowTitlesBatch: {
             lock.lock()
@@ -699,6 +767,7 @@ enum TerminalAppleEvents {
             guard let value = reply.paramDescriptor(forKeyword: aeCode("----")) else { throw TerminalReadEventError.incompatible }
             return value
         }
+        reader.windowHints = hints
         do {
             return try withTitles(reader.screens(ttys: ttys, includeTitles: !plan.read.isEmpty,
                 titleTTYS: Array(plan.read), observed: observed,
@@ -746,7 +815,7 @@ extension TerminalAppleEventReader {
 
     /// Keep window and tab arrays nested until the complete address map has been rechecked.
     /// Non-document Terminal windows can have a missing ID and no scriptable tabs.
-    package func positionRows(includeTitles: Bool = true) throws -> [TerminalProfileTabSnapshot] {
+    package func positionRows(includeTitles: Bool = true, includeProfile: Bool = false) throws -> [TerminalProfileTabSnapshot] {
         let deadline = clock() + timeout
         let windows = try allWindows()
         let tabs = try object("ttab", form: "indx", selector: allOrdinal(), container: windows)
@@ -762,10 +831,16 @@ extension TerminalAppleEventReader {
         let tabGroups = try listItems(addresses, limit: 512)
         let titleGroups = includeTitles ? try listItems(get("titl", of: tabs), limit: 512) : []
         let names = includeTitles ? try listItems(get("pnam", of: windows), limit: 512) : []
+        let selected = includeProfile ? try listItems(get("ttty", of: property("tcnt", of: windows)), limit: 512) : []
+        let settings = includeProfile ? try listItems(get("pnam", of: property("tcst", of: tabs)), limit: 512) : []
         func isMissing(_ item: NSAppleEventDescriptor) -> Bool {
             item.descriptorType == aeCode("null") || (item.descriptorType == aeCode("type") && item.typeCodeValue == aeCode("msng"))
         }
         let validWindowCount = windowIDs.filter { !isMissing($0) }.count
+        if includeProfile {
+            guard includeTitles, [windowIDs.count, validWindowCount].contains(selected.count),
+                  [windowIDs.count, validWindowCount].contains(settings.count) else { throw TerminalReadEventError.incompatible }
+        }
         guard [windowIDs.count, validWindowCount].contains(tabGroups.count),
               !includeTitles || (tabGroups.count == titleGroups.count && [windowIDs.count, validWindowCount].contains(names.count)) else {
             throw TerminalReadEventError.ambiguous
@@ -779,6 +854,13 @@ extension TerminalAppleEventReader {
             let ttys = try strings(tabGroups[groupIndex])
             let titles = includeTitles ? try listItems(titleGroups[groupIndex], limit: 4096) : []
             guard !includeTitles || titles.count == ttys.count else { throw TerminalReadEventError.ambiguous }
+            let active = includeProfile ? selected[selected.count == windowIDs.count ? i : order].stringValue : nil
+            let profiles = includeProfile ? try strings(settings[settings.count == windowIDs.count ? i : order]) : []
+            if includeProfile {
+                guard profiles.count == ttys.count, ttys.isEmpty || active.map(ttys.contains) == true else {
+                    throw TerminalReadEventError.incompatible
+                }
+            }
             for (tabOrder, tty) in ttys.enumerated() {
                 guard tty.hasPrefix("/dev/") else { throw TerminalReadEventError.incompatible }
                 var row = TerminalProfileTabSnapshot(tty: tty, windowID: id, windowOrder: order, tabOrder: tabOrder)
@@ -787,6 +869,12 @@ extension TerminalAppleEventReader {
                     row.windowTitle = isMissing(name) ? nil : name.stringValue
                     let title = titles[tabOrder]
                     if !isMissing(title), let value = title.stringValue, !value.isEmpty { row.tabLabel = value }
+                }
+                if includeProfile {
+                    row.selectedTTY = active
+                    row.selected = tty == active
+                    row.settingsName = profiles[tabOrder]
+                    row.customTitle = row.tabLabel
                 }
                 rows.append(row)
             }

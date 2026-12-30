@@ -276,7 +276,8 @@ package final class AutomationIPC: @unchecked Sendable {
             _ = flight.finished.wait(timeout:.now() + min(0.025,max(0,flight.deadline-now)))
         }
     }
-    package func run<T>(host:String,readOnly:Bool,budget:TimeInterval,admissionWait:TimeInterval = 0,tripsBreaker:Bool = true,body:@escaping () throws -> T) throws -> T {
+    package func run<T>(host:String,readOnly:Bool,budget:TimeInterval,admissionWait:TimeInterval = 0,tripsBreaker:Bool = true,
+                        monitor:Bool = false,body:@escaping () throws -> T) throws -> T {
         try Task.checkCancellation()
         if let parent = Thread.current.threadDictionary[threadKey] as? Flight {
             try lock.withLock {
@@ -303,7 +304,7 @@ package final class AutomationIPC: @unchecked Sendable {
             return try result.get()
         }
         guard !Thread.isMainThread || Bundle.main.bundleIdentifier != "local.autoapprove.mac" else { throw Failure.busy }
-        let flight = try acquire(host,readOnly:readOnly,budget:budget,admissionWait:admissionWait,tripsBreaker:tripsBreaker,body:body)
+        let flight = try acquire(host,readOnly:readOnly,budget:budget,admissionWait:admissionWait,tripsBreaker:tripsBreaker,monitor:monitor,body:body)
         return try wait(flight,host:host)
     }
     package func runInput<T>(host:String,budget:TimeInterval,admissionWait:TimeInterval = 0,body:@escaping () throws -> T) throws -> T {
@@ -401,7 +402,7 @@ package final class AutomationIPC: @unchecked Sendable {
         }
     }
 
-    private func acquire<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admissionWait:TimeInterval, tripsBreaker:Bool = true,
+    private func acquire<T>(_ host:String, readOnly:Bool, budget:TimeInterval, admissionWait:TimeInterval, tripsBreaker:Bool = true, monitor:Bool = false,
                             body:@escaping () throws -> T) throws -> ResultFlight<T> {
         var admission = Admission(until:now + admissionWait)
         defer { release(admission,host:host) }
@@ -410,7 +411,8 @@ package final class AutomationIPC: @unchecked Sendable {
         defer { if let registration { changes.remove(registration) } }
         while true {
             try Task.checkCancellation()
-            switch try attempt(host,readOnly:readOnly,budget:budget,admission:&admission,purpose:readOnly ? .validation : .input,tripsBreaker:tripsBreaker,body:body) {
+            let purpose: Purpose = readOnly ? (monitor ? .monitor : .validation) : .input
+            switch try attempt(host,readOnly:readOnly,budget:budget,admission:&admission,purpose:purpose,tripsBreaker:tripsBreaker,body:body) {
             case .granted(let flight): return flight
             case .probe(let flight):
                 do { _ = try wait(flight,host:host) } catch { lock.withLock { reject(host,purpose:.input) }; throw Failure.open }

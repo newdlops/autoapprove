@@ -1126,6 +1126,9 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Automation IPC: hidden Terminal tabs keep exact routing when moved or closed", tests.testTerminalDirectoryRouting),
+            ("Session profiles: grouped identity reads proceed during a delayed tab inventory", tests.testHiddenTabObservation),
+            ("Session directory changes: share the index and bound parallel reads within a single home", tests.testParallelDirectoryObservation),
             ("Session groups: status recovery mailbox identity never opens a modal", tests.testMailboxDoesNotOpenStatus),
             ("Session groups: automatic tab recovery follows a new conversation and restores the composer", tests.testAutomaticTabConversationRecovery),
             ("Session groups: automatic tab recovery resumes unsent messages exactly once", tests.testAutomaticTabConversationDelivery),

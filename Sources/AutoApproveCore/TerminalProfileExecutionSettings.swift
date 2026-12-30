@@ -69,7 +69,7 @@ public enum TerminalProfileExecutionSettingsReader {
 
     public static func read(_ live: SessionGroupLiveSession) -> TerminalProfileExecutionSettings? {
         guard !live.providerIdentityAmbiguous else { return nil }
-        let value = reader.read(live)
+        let value = live.codexObservation?.profileSettings(for: live) ?? reader.read(live)
         let settings = TerminalProfileExecutionSettings(model: value?.model, reasoningEffort: value?.reasoningEffort, serviceTier: live.session.agent == .codex ? value?.serviceTier : nil)
         return settings.isEmpty ? nil : try? settings.validated(agent: live.session.agent.rawValue)
     }

@@ -424,6 +424,7 @@ public struct SessionGroupLiveSession: Identifiable, Equatable {
     var codexGroupDelegate: CodexGroupDelegation.Caller?
     var codexIdentityFromMCP = false
     var codexDirectory: CodexSessionDirectory?
+    var codexObservation: CodexDirectoryObservation?
     // Process revalidation still uses session.cwd, even for a daemon-backed
     // thread whose current project is different from the launch directory.
     var workingDirectory: String {

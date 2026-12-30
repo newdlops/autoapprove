@@ -1,10 +1,11 @@
 import Foundation
 
 final class SessionMetadataReads: Sendable {
+    static let limit = 4
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "AutoApprove.session-metadata"
-        queue.maxConcurrentOperationCount = 4
+        queue.maxConcurrentOperationCount = SessionMetadataReads.limit
         return queue
     }()
 

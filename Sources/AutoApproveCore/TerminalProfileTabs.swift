@@ -229,8 +229,8 @@ public enum TerminalProfileTopology {
         let gate=AutomationIPC.shared,owner=try TerminalProcessLookup.running()
         let reader=try TerminalNativeTabReader.terminal(owner:owner)
         let timeout=min(45,max(8,Double(ttys.count)*1.5))
-        return try gate.run(host:"Terminal",readOnly:true,budget:timeout+8,admissionWait:3) {
-            var rows=try readRows(ttys,timeout:timeout)
+        func capture(_ read: () throws -> [TerminalProfileTabSnapshot]) throws -> [TerminalProfileTabSnapshot] {
+            var rows=try read()
             let windows=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
             let frames=TerminalProfileWindowPlacement.frames(windows,owner:owner.pid)
             for index in rows.indices {
@@ -238,7 +238,7 @@ public enum TerminalProfileTopology {
                 rows[index].sourceProcess=owner
             }
             let captured=try reader.capture(rows, availableOnly: availableOnly)
-            let final=try readRows(ttys,timeout:timeout)
+            let final=try read()
             let verified=Dictionary(uniqueKeysWithValues:final.map { ($0.tty,$0) })
             guard rows.allSatisfy({ row in
                 guard let current=verified[row.tty] else {return false}
@@ -247,6 +247,14 @@ public enum TerminalProfileTopology {
             }) else {throw AppError.message("읽는 동안 Terminal 창·탭 배치가 바뀌었습니다. 배치를 다시 읽어주세요.")}
             guard TerminalProcessLookup.identity(pid: owner.pid) == owner else { throw TerminalProfileAccessError.terminalNotRunning }
             return captured
+        }
+        // Saving a profile only observes the layout. Release the host slot
+        // between native properties and throughout the accessibility scan.
+        if availableOnly {
+            return try capture { try TerminalAppleEvents.profileRows(owner: owner, ttys: ttys) }
+        }
+        return try gate.run(host:"Terminal",readOnly:true,budget:timeout+8,admissionWait:3) {
+            try capture { try readRows(ttys,timeout:timeout) }
         }
     }
 

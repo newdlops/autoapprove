@@ -64,17 +64,31 @@ extension ApprovalEngine {
     /// A profile lookup and the group reader can use the same first frame.
     /// Confirmation always reads a fresh frame on the original TTY.
     func conversationFrame(_ session: AgentSession, includeTitle: Bool = true) async -> TerminalScreen? {
-        guard let host = ScreenHost(kind: session.terminal), [.terminal, .iterm].contains(host),
-              remoteCanRead(session), let adapter = screenAdapters[host] else { return nil }
-        let target = ScreenTarget(tty: session.tty, handle: session.screenHandle,
-                                  sourcePID: session.pid, sourceStarted: session.started)
-        return try? await adapter.isolatedRead(host) {
-            let read = includeTitle ? adapter.identityScreens : adapter.validationScreens
-            let snapshot = try (read ?? adapter.screens)([target])
-            guard snapshot.failures.isEmpty, snapshot.screens.count == 1,
-                  snapshot.screens[0].tty == target.tty else { return nil }
-            return snapshot.screens[0]
+        await conversationFrames([session], includeTitle: includeTitle)[session.id]
+    }
+
+    /// One host timeout per pass, not one per missing ID. Never pair by array order.
+    func conversationFrames(_ originals: [AgentSession], includeTitle: Bool = true) async -> [String: TerminalScreen] {
+        var result: [String: TerminalScreen] = [:]
+        for host in [ScreenHost.terminal, .iterm] {
+            let rows = originals.filter { $0.terminal == host.kind && remoteCanRead($0) }
+            guard !rows.isEmpty, !Task.isCancelled, let adapter = screenAdapters[host] else { continue }
+            let owners = Dictionary(grouping: rows, by: \.tty)
+            let targets = rows.filter { owners[$0.tty]?.count == 1 }.map {
+                ScreenTarget(tty: $0.tty, handle: $0.screenHandle, sourcePID: $0.pid, sourceStarted: $0.started)
+            }
+            let read = (includeTitle ? adapter.identityScreens : adapter.validationScreens) ?? adapter.screens
+            guard !targets.isEmpty, let snapshot = try? await adapter.isolatedRead(host, { try read(targets) }),
+                  !snapshot.failures.contains(where: { $0.tty == nil }) else { continue }
+            if targets.count == 1, !snapshot.failures.isEmpty || snapshot.screens.count != 1 { continue }
+            let failed = Set(snapshot.failures.compactMap(\.tty))
+            for (tty, frames) in Dictionary(grouping: snapshot.screens, by: \.tty) {
+                guard !failed.contains(tty), frames.count == 1, let group = owners[tty], group.count == 1,
+                      let session = group.first else { continue }
+                result[session.id] = frames.first
+            }
         }
+        return result
     }
 
     func groupNamedConversation(_ original: AgentSession, checkResumeTitle: Bool = false) async -> (id: String, home: String, name: String)? {
@@ -84,6 +98,13 @@ extension ApprovalEngine {
 
     private func verifiedTabName(_ original: AgentSession, first: TerminalScreen,
                                  checkResumeTitle: Bool) async -> (id: String, home: String, name: String)? {
+        guard let candidate = await tabNameCandidate(original, first: first, checkResumeTitle: checkResumeTitle),
+              let last = await conversationFrame(original), confirmsTabName(original, candidate, last: last) else { return nil }
+        return candidate
+    }
+
+    private func tabNameCandidate(_ original: AgentSession, first: TerminalScreen,
+                                  checkResumeTitle: Bool) async -> (id: String, home: String, name: String)? {
         guard let title = CodexGroupNamedConversation.title(in: first, cwd: original.cwd),
               let name = CodexProfileConversationBinding.terminalName(title, cwd: original.cwd),
               var server = try? await questionTransport.queueHome(original) else { return nil }
@@ -97,12 +118,35 @@ extension ApprovalEngine {
             }
         }).value else { return nil }
         server.threadID = id
-        guard currentCodexID(original.id, id) != nil, CodexGroupNamedConversation.compatible(first, id: id), (try? await codexQueue.validate(server, original.cwd)) != nil,
-              let last = await conversationFrame(original), CodexGroupNamedConversation.compatible(last, id: id),
-              let lastTitle = CodexGroupNamedConversation.title(in: last, cwd: original.cwd),
-              CodexProfileConversationBinding.terminalName(lastTitle, cwd: original.cwd) == name,
-              currentCodexID(original.id, id) != nil else { return nil }
+        guard currentCodexID(original.id, id) != nil, CodexGroupNamedConversation.compatible(first, id: id),
+              (try? await codexQueue.validate(server, original.cwd)) != nil else { return nil }
         return (id, home, name)
+    }
+
+    private func confirmsTabName(_ original: AgentSession, _ candidate: (id: String, home: String, name: String),
+                                 last: TerminalScreen) -> Bool {
+        guard CodexGroupNamedConversation.compatible(last, id: candidate.id),
+              let title = CodexGroupNamedConversation.title(in: last, cwd: original.cwd),
+              CodexProfileConversationBinding.terminalName(title, cwd: original.cwd) == candidate.name else { return false }
+        return currentCodexID(original.id, candidate.id) != nil
+    }
+
+    func profileTabNames(_ targets: [AgentSession]) async throws -> [String: (id: String, home: String)] {
+        let first = await conversationFrames(targets)
+        let pending = targets.filter { first[$0.id] != nil }
+        guard !pending.isEmpty else { return [:] }
+        let names = try await sessionMetadataReads.mapAsync(pending, priority: .userInitiated) { session -> (id: String, home: String, name: String)? in
+            guard let frame = first[session.id] else { return nil }
+            return await self.tabNameCandidate(session, first: frame, checkResumeTitle: false)
+        }
+        let candidates = zip(pending, names).compactMap { session, name in name.map { (session, $0) } }
+        let last = await conversationFrames(candidates.map { $0.0 })
+        var result: [String: (id: String, home: String)] = [:]
+        for (session, candidate) in candidates {
+            guard let frame = last[session.id], confirmsTabName(session, candidate, last: frame) else { continue }
+            result[session.id] = (candidate.id, candidate.home)
+        }
+        return result
     }
 
     /// The terminal tab header can remain readable while its screen is clipped.
