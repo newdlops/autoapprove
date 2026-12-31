@@ -6618,9 +6618,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var updates = await codexQuestions.collect(inputs, partial: sessionIDs != nil)
         guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return nil }
         for session in codexTargets where reading[session.id] == nil {
-            let message = !session.automatic && projectCodexActivity(session).canReconnectCodexApprovals
-                ? "이전 대화의 연결이 남아 있습니다. 자동 승인을 켜면 현재 탭의 대화를 다시 확인합니다."
-                : "대화 연결 확인에서 현재 대화를 확인해주세요."
+            let message: String
+            if codexDirectories[session.id]?.retired == true {
+                message = "초기화 후 새 대화 ID를 확인하고 있습니다. 이전 대화의 승인은 보류합니다."
+            } else if !session.automatic && projectCodexActivity(session).canReconnectCodexApprovals {
+                message = "이전 대화의 연결이 남아 있습니다. 자동 승인을 켜면 현재 탭의 대화를 다시 확인합니다."
+            } else {
+                message = "대화 연결 확인에서 현재 대화를 확인해주세요."
+            }
             updates.append(.init(sessionID: session.id, questions: nil, error: message))
         }
         let originals = Dictionary(uniqueKeysWithValues: codexTargets.map { ($0.id, $0) })
@@ -9972,6 +9977,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func fencedCodexThreadBinding(for session: AgentSession) -> FencedCodexThreadBinding {
         let id = session.id
+        // A -> B -> clear may leave a much older approval selection A.
+        // The directory tombstone outlives the in-memory clear epoch. It
+        // fences the whole tab, including A, until a replacement is verified.
+        if codexDirectories[id]?.retired == true { return .conflicted }
         // While a group clear or welcome reset is awaiting confirmation of the new
         // conversation ID, hold fenced verification rather than falling back to stale IDs.
         if let start = groupConversationStarts[id], start.id == nil, start.since > .distantPast {
@@ -11929,7 +11938,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     public func connectCurrentCodexApprovals(sessionID: String) async throws {
         guard let session = sessions[sessionID], session.agent == .codex, session.phase != .ended else { throw AppError.message("실행 중인 Codex 세션을 선택해주세요.") }
-        if session.codexApprovalBinding != nil || store.value("codexApprovalBinding:" + sessionID) == "" { return }
+        if session.codexApprovalBinding != nil || codexDirectories[sessionID]?.retired == true ||
+            store.value("codexApprovalBinding:" + sessionID) == "" { return }
         let thread: String
         var matchedName: String?
         if let known = questionThreadBySession[sessionID] { thread = known }

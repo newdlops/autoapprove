@@ -1,4 +1,5 @@
 import Foundation
+import os
 import AutoApproveCore
 
 private final class OSFixture:@unchecked Sendable {
@@ -189,7 +190,12 @@ extension ApprovalTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), fixture = OSFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let gate = ObservationReadGate(blocking: 1)
-        let (engine, _) = try await osEngine(fixture, root: root, readCodex: { _ in _ = try gate.enter([]); return nil })
+        let expired = OSAllocatedUnfairLock(initialState: false)
+        let (engine, _) = try await osEngine(fixture, root: root, readCodex: { _ in
+            do { _ = try gate.enter([]) }
+            catch { expired.withLock { $0 = true }; throw error }
+            return nil
+        })
         defer { gate.release(0); engine.stop() }
         let live = ProcessDiscovery.sessions(fixture.records).map { original -> AgentSession in
             var session = original
@@ -208,6 +214,8 @@ extension ApprovalTests {
         let older = Task { try await engine.applyGroupOSPermissions(group, kinds: [.files, .camera], allow: true) }
         try await gate.waitForReads(1)
         let latest = try await engine.applyGroupOSPermissions(group, kinds: [.camera], allow: false)
+        try expectFalse(expired.withLock { $0 }, "The newer edit must finish before the blocked read expires")
+        try expect(gate.reads.count >= 2, "Edits revalidate the owner independently")
         try expect(latest.allSatisfy { $0.outcome == .alreadySet })
         try engine.setOSPermissionPolicy(live[0].id, allowed: [.microphone])
         gate.release(0)

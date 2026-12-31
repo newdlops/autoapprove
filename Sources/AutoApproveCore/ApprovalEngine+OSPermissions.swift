@@ -28,7 +28,9 @@ extension ApprovalEngine {
             }
         }
         if let discoveryTask { await discoveryTask.value }
-        var observed = try await readSessionGroupSessions(reconcile: false, priority: .userInitiated)
+        // Each edit needs its own ownership check. Joining an older edit's
+        // blocked read can also reverse which policy is applied last.
+        var observed = try await readSessionGroupSessions(reconcile: false, priority: .userInitiated, shareMetadata: false)
         let unresolved = expected.members.filter { SessionGroupMatching.policySession($0, in: observed) == nil }
         if !unresolved.isEmpty {
             let needsDiscovery = unresolved.contains { member in
@@ -42,7 +44,7 @@ extension ApprovalEngine {
             if needsDiscovery || missingIdentity {
                 try Task.checkCancellation()
                 guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
-                observed = try await readSessionGroupSessions(reconcile: false, priority: .userInitiated)
+                observed = try await readSessionGroupSessions(reconcile: false, priority: .userInitiated, shareMetadata: false)
             }
         }
         try Task.checkCancellation()

@@ -54,6 +54,28 @@ extension ApprovalTests {
         try expectNil(engine.daemonTarget(route))
         engine.publish()
         try expect(engine.snapshot.sessions.first(where: { $0.id == id })?.codexApprovalConflict == true)
+        // Restart during the next clear. Only B's retired record and the
+        // much older A selection remain, with no in-memory transition.
+        let confirmed = engine.codexDirectories
+        engine.retireCodexDirectory(id)
+        engine.groupStatusIdentities[id] = nil
+        engine.groupConversationStarts[id] = nil
+        engine.questionThreadBySession[id] = nil
+        engine.invalidatedGroupConversationIDs[id] = nil
+        var oldSelection = updated.session
+        oldSelection.channel = .terminalScreen
+        oldSelection.codexApprovalBinding?.discovered = nil
+        engine.sessions[id] = oldSelection
+        engine.publish()
+        try expectNil(engine.codexHistorySession(oldSelection))
+        try expectNil(engine.statusTarget(oldSelection))
+        try expectNil(engine.daemonTarget(route))
+        try expect(engine.snapshot.sessions.first?.automaticWaitingForConnection == true)
+        engine.sessions[id]?.codexApprovalBinding = nil
+        engine.publish()
+        try expectFalse(engine.snapshot.sessions.first?.canApprove == true)
+        engine.sessions[id] = oldSelection
+        engine.saveCodexDirectories(confirmed)
         engine.sessions[id]?.codexApprovalBinding?.discovered = true
         engine.transitionCodexConversation(id, to: next, at: Date())
         try expectEqual(engine.sessions[id]?.codexApprovalBinding?.threadID, next.uuidString.lowercased())
