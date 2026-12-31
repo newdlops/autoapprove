@@ -1130,6 +1130,7 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
 #if DEBUG
         cases.insert(contentsOf: [
             ("Session reliability: passive observation, pinned and automatic roots", tests.testIsolatedConversationTransitions),
+            ("Session reliability: explicit switch reconnects only the verified replacement tab", tests.testCodexSwitchReconnection),
             ("Session reliability: consecutive approvals and original waiting owner", tests.testApprovalContinuityAndOwnership),
             ("Session reliability: loaded process evidence without a title", tests.testBackgroundIDWithoutTitle),
             ("Session reliability: chronological audit cursor and matching filters", tests.testAuditClassificationAndSeek),

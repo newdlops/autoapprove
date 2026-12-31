@@ -179,6 +179,12 @@ public struct AgentSession: Identifiable, Codable, Equatable {
     }
     public var needsReview: Bool { (interruption?.needsAttention == true && interruption?.acknowledgedAt == nil) || (phase != .ended && (osPermissionWaiting==true || phase == .approval || phase == .input || questions.contains { $0.needsAnswer || $0.reply?.phase == .sending })) }
     public var canApprove: Bool { agent != .shell && phase != .ended && codexApprovalConflict != true && (codexApprovalMonitoring == true || channel != .none || backgroundChildren.contains(where: \.canApprove)) }
+    /// A local opt-in can request a fresh check. This never grants permission to send input.
+    public var canReconnectCodexApprovals: Bool {
+        agent == .codex && terminal == .terminal && phase != .ended && channel != .none &&
+            codexApprovalConflict == true && codexApprovalBinding != nil && codexApprovalBinding?.discovered != false
+    }
+    public var canEnableAutomatic: Bool { canApprove || canReconnectCodexApprovals }
     public var automaticWaitingForConnection: Bool { automatic && !canApprove && phase != .ended }
     public var canReveal: Bool {
         phase != .ended && (terminal == .terminal || terminal == .iterm || (terminal == .orca && orcaHandle != nil)

@@ -396,7 +396,7 @@ private enum SessionListSort: String, CaseIterable {
     }
     private func sessionRow(_ session: AgentSession, grouped: Bool) -> some View {
         SessionRow(session: session, modelLabel: viewUpdates.compactModelLabel(session), position: viewUpdates.position(session), paused: engine.snapshot.paused, selected: selection.contains(session.id),
-            setAutomatic: { enabled in perform { try engine.setAutomatic(session.id, enabled: enabled) } },
+            setAutomatic: { enabled in setAutomatic(session, enabled: enabled) },
             reveal: { reveal(session) })
             .tag(session.id)
             .padding(.vertical, 2)
@@ -651,13 +651,17 @@ private enum SessionListSort: String, CaseIterable {
     }
     @ViewBuilder private var detail: some View {
         if selection.count > 1 {
-            let canEnable = engine.snapshot.sessions.contains { selection.contains($0.id) && $0.canApprove }
+            let canEnable = engine.snapshot.sessions.contains { selection.contains($0.id) && $0.canEnableAutomatic }
             let canDisable = engine.snapshot.sessions.contains { selection.contains($0.id) && $0.automatic }
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(selection.count)개 세션 선택됨").font(.title2.weight(.semibold))
                 SessionBatchSettingsButton(engine: engine, sessions: engine.snapshot.sessions.filter { selection.contains($0.id) }, modelUpdates: viewUpdates)
                 HStack {
-                    Button("자동 승인 켜기") { for id in selection where engine.snapshot.sessions.first(where: { $0.id == id })?.canApprove == true { perform { try engine.setAutomatic(id, enabled: true) } } }
+                    Button("자동 승인 켜기") {
+                        for session in engine.snapshot.sessions where selection.contains(session.id) && session.canEnableAutomatic {
+                            setAutomatic(session, enabled: true)
+                        }
+                    }
                         .disabled(!canEnable)
                         .help(canEnable ? "선택한 연결 세션의 자동 승인을 켭니다.\n" + AppHelp.automaticDescription : "선택한 세션 중 연결된 세션이 없습니다. 연결 설정을 먼저 확인하세요.")
                     Button("자동 승인 끄기") { for id in selection { perform { try engine.setAutomatic(id, enabled: false) } } }
@@ -669,7 +673,7 @@ private enum SessionListSort: String, CaseIterable {
         } else if let id = selection.first, let session = engine.snapshot.sessions.first(where: { $0.id == id }) {
             VStack(spacing:0) {
             SessionDetail(session: session, events: engine.snapshot.events.filter { event in event.sessionID == id || session.backgroundChildren.contains(where: { $0.id == event.sessionID }) }, paused: engine.snapshot.paused, openingTerminal: openingTerminal,
-                          setAutomatic: { enabled in perform { try engine.setAutomatic(id, enabled: enabled) } },
+                          setAutomatic: { enabled in setAutomatic(session, enabled: enabled) },
                           resetAutomation: { try engine.resetAutomation(id) },
                           reveal: { reveal(session) }, edit: { editingSession = session }, connect: { openWindow(id: "settings") }, showHistory: { openWindow(id: "history") },
                           dismissQuestion: { questionID in perform { try engine.dismissQuestion(sessionID: id, questionID: questionID) } },
@@ -718,6 +722,17 @@ private enum SessionListSort: String, CaseIterable {
             if let row = clickedRow(in: content), let id = rowIDs[row], ids.contains(id) { return singleSession([id]) }
         }
         return singleSession(ids)
+    }
+    private func setAutomatic(_ session: AgentSession, enabled: Bool) {
+        if enabled && session.canReconnectCodexApprovals {
+            Task { @MainActor in
+                do { try await engine.requestAutomatic(session.id, enabled: true) }
+                catch is CancellationError {}
+                catch { self.error = error.localizedDescription }
+            }
+        } else {
+            perform { try engine.setAutomatic(session.id, enabled: enabled) }
+        }
     }
     private func perform(_ operation: () throws -> Void) { do { try operation() } catch { self.error = error.localizedDescription } }
     private func readVisibleNotifications() {
@@ -807,7 +822,7 @@ private struct SessionRowDisplay: View, Equatable {
                 if session.agent != .shell {
                     Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: actions.setAutomatic))
                         .labelsHidden().toggleStyle(.switch).controlSize(.mini)
-                        .disabled(!session.canApprove && !session.automatic).help(AppHelp.automatic(session, paused: paused))
+                        .disabled(!session.canEnableAutomatic && !session.automatic).help(AppHelp.automatic(session, paused: paused))
                 }
             }
             HStack(spacing: 5) {
@@ -1016,7 +1031,7 @@ private struct SessionDetail: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Toggle("자동 승인", isOn: Binding(get: { session.automatic }, set: setAutomatic))
-                                .font(.headline).toggleStyle(.switch).disabled(!session.canApprove && !session.automatic)
+                                .font(.headline).toggleStyle(.switch).disabled(!session.canEnableAutomatic && !session.automatic)
                                 .help(AppHelp.automatic(session, paused: paused))
                             Spacer()
                             Button {
@@ -1031,7 +1046,7 @@ private struct SessionDetail: View {
                                 .foregroundStyle(automationResetFailed ? Color.red : Color.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if !session.canApprove { Button("연결 설정") { connect() }.help(AppHelp.connections) }
+                        if !session.canEnableAutomatic { Button("연결 설정") { connect() }.help(AppHelp.connections) }
                     }
                 }
                 if session.agent == .codex, let approvalEngine, session.phase != .ended {
@@ -1171,7 +1186,7 @@ private struct SessionDetail: View {
                     if let progress=session.codexProgressRecovery {
                         CodexProgressStatusView(progress:progress,paused:paused,automatic:session.automatic,working:session.phase == .working,check:checkCodexProgress,cancel:cancelCodexProgress).padding(.top,8)
                     }
-                    if let error = session.completionError {
+                    if let error = session.completionError, session.agent != .codex || error != session.codexQuestionsError {
                         Label(error, systemImage: "bell.slash").font(.caption).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                             .help("이 세션의 작업 완료를 확인하지 못했습니다. 기록을 다시 읽으면 자동으로 갱신합니다.\n" + error)

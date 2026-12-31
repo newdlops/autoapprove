@@ -28,6 +28,10 @@ enum AppHelp {
     }
 
     static func approvalSource(_ session: AgentSession) -> String {
+        if session.canReconnectCodexApprovals {
+            return session.automatic ? "이전 대화와 연결돼 있습니다. 대화 연결 확인에서 현재 대화를 선택하세요."
+                : "자동 승인을 켜면 이 탭의 현재 대화를 다시 확인하고 연결합니다."
+        }
         if session.codexApprovalConflict == true {
             return "현재 대화 ID를 확인하는 동안 승인 입력을 보류합니다. 고정한 부모 대화가 있으면 연결할 대화를 확인하세요."
         }

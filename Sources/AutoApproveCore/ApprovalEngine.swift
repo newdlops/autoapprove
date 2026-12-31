@@ -6594,14 +6594,35 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if !publishedDiscovery { publish() }
     }
 
+    // The CLI may keep its launch directory even after the thread moves.
+    // Use the thread's directory only for a matching, still-active binding.
+    func codexHistorySession(_ session: AgentSession) -> AgentSession? {
+        guard let binding = session.codexApprovalBinding else { return session }
+        guard currentApprovalRoot(session) else { return nil }
+        guard let directory = codexDirectories[session.id], !directory.retired,
+              directory.tty == session.tty, directory.terminal == session.terminal,
+              UUID(uuidString: binding.threadID) == directory.id else { return session }
+        var source = session
+        source.cwd = directory.cwd
+        return source
+    }
+
     private func refreshCodexHistory(sessionIDs: Set<String>? = nil) async -> (targetCount: Int, responsive: Bool)? {
         let epoch = observationEpoch
         let automationEpochs = automationRuntime.epochs
         let automationDefaultEpoch = automationRuntime.defaultEpoch
         let codexTargets = sessions.values.filter { $0.agent == .codex && $0.phase != .ended && (sessionIDs?.contains($0.id) ?? true) }
         if sessionIDs != nil && codexTargets.isEmpty { return (0, false) }
-        let updates = await codexQuestions.collect(codexTargets, partial: sessionIDs != nil)
+        let inputs = codexTargets.compactMap { codexHistorySession($0) }
+        let reading = Dictionary(uniqueKeysWithValues: inputs.map { ($0.id, $0.cwd) })
+        var updates = await codexQuestions.collect(inputs, partial: sessionIDs != nil)
         guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch else { return nil }
+        for session in codexTargets where reading[session.id] == nil {
+            let message = !session.automatic && projectCodexActivity(session).canReconnectCodexApprovals
+                ? "이전 대화의 연결이 남아 있습니다. 자동 승인을 켜면 현재 탭의 대화를 다시 확인합니다."
+                : "대화 연결 확인에서 현재 대화를 확인해주세요."
+            updates.append(.init(sessionID: session.id, questions: nil, error: message))
+        }
         let originals = Dictionary(uniqueKeysWithValues: codexTargets.map { ($0.id, $0) })
         updateCodexQuestions(updates.filter { update in
             let id = update.sessionID
@@ -6609,6 +6630,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             return (automationEpochs[id] ?? automationDefaultEpoch) == automationRuntime.epoch(id)
                 && original.pid == current.pid && original.started == current.started && original.tty == current.tty
                 && original.cwd == current.cwd && original.codexApprovalBinding?.threadID == current.codexApprovalBinding?.threadID
+                && reading[id] == codexHistorySession(current)?.cwd
         })
         let responsive = codexTargets.contains { target in
             guard let current = sessions[target.id] else { return false }
@@ -7976,16 +7998,84 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return result
     }
 
+    /// Only an explicit switch action can replace an old binding of unknown origin.
+    /// Group jobs and passive window refreshes cannot make this choice.
+    public func requestAutomatic(_ id: String, enabled: Bool) async throws {
+        guard enabled, let original = sessions[id], projectCodexActivity(original).canReconnectCodexApprovals else {
+            return try setAutomatic(id, enabled: enabled)
+        }
+        let epoch = observationEpoch, revision = automaticPreferenceRevision[id]
+        let saved = codexDirectories[id]
+        let rows = try await readSessionGroupSessions(selectedIDs: [id], reconcile: false, useStatusCache: false,
+                                                       priority: .userInitiated, shareMetadata: false)
+        try Task.checkCancellation()
+        guard epoch == observationEpoch, revision == automaticPreferenceRevision[id], let row = rows.first,
+              let saved, let binding = verifiedApprovalReplacement(original, saved: saved, row: row) else {
+            throw AppError.message("현재 탭의 대화를 확인하지 못했습니다. 대화 연결 확인에서 현재 대화를 선택해주세요.")
+        }
+        try setAutomatic(id, enabled: true, replacement: binding)
+    }
+
+    func verifiedApprovalReplacement(_ original: AgentSession, saved: CodexSessionDirectory,
+                                     row: SessionGroupLiveSession) -> CodexApprovalBinding? {
+        let id = original.id
+        guard !remoteInputStopped, !automaticInputBusy(id), !codexAccountInputHeld(id),
+              let current = sessions[id], current.id == row.id, current.pid == original.pid,
+              current.started == original.started, current.tty == original.tty, current.cwd == original.cwd,
+              current.terminalTitle == row.session.terminalTitle,
+              let old = original.codexApprovalBinding, old.discovered != false,
+              current.codexApprovalBinding?.threadID == old.threadID, current.codexApprovalBinding?.discovered == old.discovered,
+              store.value("codexApprovalBinding:" + id) != "", projectCodexActivity(current).canReconnectCodexApprovals,
+              let tab = saved.tab, tab == row.tabShell?.terminalSessionID, !saved.retired,
+              saved.matches(current, home: saved.home, tab: tab), row.providerHome == saved.home,
+              let evidence = row.codexDirectory, evidence.id == saved.id, evidence.tab == tab,
+              evidence == codexDirectories[id], evidence.home == saved.home, !evidence.retired,
+              row.conversationID.flatMap(UUID.init(uuidString:)) == saved.id, UUID(uuidString: old.threadID) != saved.id,
+              canRetainCodexConnection(row, home: saved.home, id: saved.id),
+              !sessions.values.contains(where: { other in
+                  guard other.id != id, other.phase != .ended, other.agent == .codex else { return false }
+                  if let bound = other.codexApprovalBinding, UUID(uuidString: bound.threadID) == saved.id { return true }
+                  guard let directory = codexDirectories[other.id], !directory.retired else { return false }
+                  return directory.home == saved.home && directory.id == saved.id
+              }) else { return nil }
+        var candidate = current
+        let binding = CodexApprovalBinding(threadID: saved.id.uuidString.lowercased(),
+                                           title: current.displayedTerminalTitle, discovered: true)
+        candidate.codexApprovalBinding = binding
+        guard currentApprovalRoot(candidate) else { return nil }
+        return binding
+    }
+
     public func setAutomatic(_ id: String, enabled: Bool) throws {
+        try setAutomatic(id, enabled: enabled, replacement: nil)
+    }
+
+    private func setAutomatic(_ id: String, enabled: Bool, replacement: CodexApprovalBinding?) throws {
         let target = ownerID(id) ?? id
-        guard var session = sessions[target], presentedSessions().first(where: { $0.id == target })?.canApprove == true || !enabled else { throw AppError.message("이 세션의 승인 연결을 먼저 설정해주세요.") }
+        guard var session = sessions[target] else { throw AppError.message("이 세션의 승인 연결을 먼저 설정해주세요.") }
+        if let replacement {
+            guard enabled, target == id else { throw CancellationError() }
+            session.codexApprovalBinding = replacement
+            guard currentApprovalRoot(session) else { throw CancellationError() }
+        } else if enabled {
+            guard let row = presentedSessions().first(where: { $0.id == target }), projectCodexActivity(row).canApprove else {
+                throw AppError.message("이 세션의 승인 연결을 먼저 설정해주세요.")
+            }
+        }
         var nextParents = claudeParents
         // Explicit control of an orphan starts a new, independent opt-in.
         if ownerID(id) == nil { nextParents.removeValue(forKey: id) }
-        try store.setValues(["automatic:\(target)": enabled ? "true" : "false", "claudeParents": String(decoding: try JSONEncoder().encode(nextParents), as: UTF8.self)])
+        var values = ["automatic:\(target)": enabled ? "true" : "false", "claudeParents": String(decoding: try JSONEncoder().encode(nextParents), as: UTF8.self)]
+        if let replacement {
+            values["codexApprovalBinding:" + target] = String(decoding: try JSONEncoder().encode(replacement), as: UTF8.self)
+        }
+        try store.setValues(values)
         claudeParents = nextParents
         automaticPreferenceRevision[target, default: 0] &+= 1
         session.automatic = enabled; sessions[target] = session
+        if let replacement {
+            transitionCodexConversation(target, to: UUID(uuidString: replacement.threadID), at: Date())
+        }
         reconcileCodexStatusObserver()
         if let owned = managedPTY.owned(tty: session.tty) { ptyAutomatic[owned.descriptor.ptyID] = enabled }
         for member in groupIDs(target) { screens[member]?.scheduledID = nil }
@@ -9032,6 +9122,20 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 do {response=["result":try await self.inspectCodexAccount(home:params["home"] as? String ?? NSHomeDirectory()+"/.codex").json]}
                 catch {response=["error":error.localizedDescription]}
                 if let id=message["id"] {response["id"]=id};_ = peer.send(response)
+            }
+            return
+        }
+        if method == "automatic", let id = params["sessionID"] as? String, params["enabled"] as? Bool == true,
+           let session = sessions[id], projectCodexActivity(session).canReconnectCodexApprovals {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var response: JSONObject
+                do {
+                    try await self.requestAutomatic(id, enabled: true)
+                    response = ["result": ["enabled": true]]
+                } catch { response = ["error": error.localizedDescription] }
+                if let key = message["id"] { response["id"] = key }
+                _ = peer.send(response)
             }
             return
         }
@@ -11825,7 +11929,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
     public func connectCurrentCodexApprovals(sessionID: String) async throws {
         guard let session = sessions[sessionID], session.agent == .codex, session.phase != .ended else { throw AppError.message("실행 중인 Codex 세션을 선택해주세요.") }
-        if session.codexApprovalBinding != nil { return }
+        if session.codexApprovalBinding != nil || store.value("codexApprovalBinding:" + sessionID) == "" { return }
         let thread: String
         var matchedName: String?
         if let known = questionThreadBySession[sessionID] { thread = known }
@@ -11843,7 +11947,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if let matchedName {
             guard CodexProfileConversationBinding.terminalName(sessions[sessionID]?.terminalTitle, cwd: session.cwd) == matchedName else { throw AppError.message("현재 세션의 대화가 바뀌었습니다.") }
         }
-        try await connectCodexApprovals(sessionID: sessionID, threadID: thread)
+        try await connectCodexApprovals(sessionID: sessionID, threadID: thread, discovered: true, observing: true)
     }
     private func subagentGoalTarget(_ session:AgentSession,root:String) async throws ->CodexReplyTarget {
         guard session.agent == .codex,session.phase != .ended,session.codexApprovalBinding?.threadID==root else {throw AppError.message("연결된 부모 대화를 다시 확인해주세요.")}
@@ -12020,10 +12124,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
     public func codexApprovalSubagents(sessionID: String) async throws -> [CodexSubagentRow] {
         guard let session = sessions[sessionID], let binding = session.codexApprovalBinding,
               session.agent == .codex, session.phase != .ended else { throw AppError.message("연결된 Codex 부모 대화를 선택해주세요.") }
+        guard let source = codexHistorySession(session) else { throw AppError.message("현재 대화와 연결된 부모 대화가 다릅니다.") }
         let target = try await questionTransport.prepareQueue(session, binding.threadID)
         try validateCodexQueueSession(session, threadID: binding.threadID)
-        let activity = try await Task.detached(priority: .utility) { try CodexSubagentApprovals.readActivity(target: target, cwd: session.cwd) }.value
+        let activity = try await Task.detached(priority: .utility) { try CodexSubagentApprovals.readActivity(target: target, cwd: source.cwd) }.value
         try validateCodexQueueSession(session, threadID: binding.threadID)
+        guard let live = sessions[sessionID], live.codexApprovalBinding?.threadID == binding.threadID,
+              codexHistorySession(live)?.cwd == source.cwd else { throw CancellationError() }
         sessions[sessionID]?.codexActivity = activity
         publish()
         return activity.children.map { CodexSubagentRow(id: $0.id, title: $0.title, status: $0.phase.title) }
@@ -12051,7 +12158,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try await connectCodexApprovals(sessionID: sessionID, threadID: threadID, discovered: false)
     }
 
-    func connectCodexApprovals(sessionID: String, threadID: String?, discovered: Bool) async throws {
+    func connectCodexApprovals(sessionID: String, threadID: String?, discovered: Bool, observing: Bool = false) async throws {
         guard let session = sessions[sessionID], session.agent == .codex, session.phase != .ended,
               !automaticInputBusy(sessionID) else { throw AppError.message("세션의 입력 처리가 끝난 뒤 다시 연결해주세요.") }
         var binding: CodexApprovalBinding?
@@ -12070,7 +12177,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               threadID == nil || !sessions.values.contains(where: { $0.id != sessionID && $0.phase != .ended && $0.codexApprovalBinding?.threadID == threadID }),
               !automaticInputBusy(sessionID) else { throw AppError.message("원본 세션이 바뀌었습니다.") }
         if discovered {
-            guard !remoteInputStopped, !snapshot.paused, sessions[sessionID]?.automatic == true,
+            guard !remoteInputStopped, observing || (!snapshot.paused && sessions[sessionID]?.automatic == true),
                   sessions[sessionID]?.codexApprovalBinding == nil, store.value("codexApprovalBinding:" + sessionID) == nil,
                   questionThreadBySession[sessionID].map({ $0 == threadID }) ?? true,
                   groupConversationStarts[sessionID].map({ $0.id == threadID || ($0.id == nil && $0.since == .distantPast) }) ?? true else { return }
@@ -12109,6 +12216,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupReadScreens.removeValue(forKey: runtime)
         groupConnectionObservation = nil
         retireApprovalWork(runtime)
+        sessions[runtime]?.codexQuestionsError = nil
+        sessions[runtime]?.completionError = nil
         if let prior = questionThreadBySession[runtime], prior.lowercased() != thread {
             questionThreadBySession.removeValue(forKey: runtime)
             sessions[runtime]?.queuedQuestions = nil
@@ -12252,7 +12361,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     do {
                         guard let current = self.sessions[id], current.phase != .ended,
                               current.codexApprovalBinding?.threadID == binding.threadID else { break }
-                        if !self.currentApprovalRoot(current) {
+                        guard let source = self.codexHistorySession(current) else {
                             await changes.waitForChange(timeout: 3)
                             continue
                         }
@@ -12261,6 +12370,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let approvalsEnabled = current.automatic && !self.snapshot.paused && holdReason == nil
                             let target = try await transport.prepareQueue(current, binding.threadID)
                             guard !Task.isCancelled, self.codexApprovalEpochs[id] == epoch else { break }
+                            if let saved = self.codexDirectories[id], !saved.retired, saved.home != target.home {
+                                throw AppError.message("현재 대화의 서버가 변경되었습니다.")
+                            }
                             if self.codexStatusHomes[id] != target.home {
                                 self.codexStatusHomes[id] = target.home
                                 self.reconcileCodexStatusObserver()
@@ -12268,14 +12380,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
                             let reader = self.processReader
                             let engine = self
                             let count = try await Task.detached(priority: .userInitiated) {
-                                try await CodexSubagentApprovals.poll(target: target, cwd: current.cwd, approvalsEnabled: approvalsEnabled,
-                                    guardPaths: { await engine.sessionGuardPaths(current.cwd) },
+                                try await CodexSubagentApprovals.poll(target: target, cwd: source.cwd, approvalsEnabled: approvalsEnabled,
+                                    guardPaths: { await engine.sessionGuardPaths(source.cwd) },
                                     observed: { activity in await engine.setCodexActivity(id, epoch: epoch, activity: activity) },
                                     guarded: { risk, key in
                                     await engine.recordCodexServerGuard(current, threadID: binding.threadID, epoch: epoch, risk: risk, key: key)
                                 }, authorize: { approval in
                                     guard let records = try? reader(), records.contains(where: { $0.key == current.id && $0.agent == .codex && "/dev/" + $0.tty == current.tty }) else { return false }
-                                    return await engine.reserveCodexApproval(current, threadID: binding.threadID, epoch: epoch, approval: approval)
+                                    return await engine.reserveCodexApproval(current, target: target, cwd: source.cwd, epoch: epoch, approval: approval)
                                 }, completed: { approval, confirmed in
                                     await engine.finishCodexApproval(current, approval: approval, confirmed: confirmed)
                                 })
@@ -12316,17 +12428,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
               session.codexApprovalBinding?.threadID == threadID else { return }
         recordToolGuard(risk, identity: "codex-server:" + key, session: session, source: "Codex 부모·서브에이전트")
     }
-    private func reserveCodexApproval(_ original: AgentSession, threadID: String, epoch: UUID, approval: CodexServerApproval) async -> Bool {
+    private func reserveCodexApproval(_ original: AgentSession, target: CodexReplyTarget, cwd: String, epoch: UUID, approval: CodexServerApproval) async -> Bool {
         let held = await userInputHasPriority(original.id, backgroundOnly: original.terminal == .terminal)
         guard !Task.isCancelled, !remoteInputStopped, !snapshot.paused, let current = sessions[original.id], current.automatic,
               !held, !automaticInputBusy(original.id),
               codexApprovalHoldReason(sessionID: original.id) == nil,
               current.phase != .ended, current.pid == original.pid, current.started == original.started,
               current.tty == original.tty, current.cwd == original.cwd,
-              currentApprovalRoot(current), current.codexApprovalBinding?.threadID == threadID,
+              codexHistorySession(current)?.cwd == cwd, current.codexApprovalBinding?.threadID == target.threadID,
+              codexDirectories[current.id].map({ !$0.retired && $0.home == target.home }) ?? true,
               codexApprovalEpochs[original.id] == epoch,
               store.value("codexApprovalAttempt:" + approval.key) == nil,
-              approval.unchangedDeletionRisk(in: sessionGuardPaths(current.cwd)) else { return false }
+              approval.unchangedDeletionRisk(in: sessionGuardPaths(cwd)) else { return false }
         return persistCodexReservation(original, approval: approval, key: approval.key)
     }
 

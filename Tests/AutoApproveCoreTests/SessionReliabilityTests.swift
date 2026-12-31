@@ -62,6 +62,92 @@ extension ApprovalTests {
         try expectNil(engine.daemonTarget(route))
     }
 
+    func testCodexSwitchReconnection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let records = ProcessDiscovery.parse("""
+        96732 1 ttys932 96732 96733 Wed Oct 28 22:00:00 2026 /bin/zsh
+        96733 96732 ttys932 96733 96733 Wed Oct 28 22:01:00 2026 /fixture/codex
+        """)
+        let home = directory.appendingPathComponent("server").path, tab = UUID()
+        let previous = UUID().uuidString.lowercased(), next = UUID(), thread = next.uuidString.lowercased()
+        let engine = try ApprovalEngine(paths: .init(directory: directory), processReader: { records },
+            codexGroupReader: { _ in nil }, codexGroupEnvironment: { _ in ["CODEX_HOME": home, "TERM_SESSION_ID": tab.uuidString] },
+            isolateByDefault: true, nativeKeyboardActivity: .inactive)
+        defer { engine.stop() }
+        let record = records[1], id = record.key
+        var session = AgentSession(id: id, agent: .codex, pid: record.pid, started: record.started,
+                                   tty: "/dev/" + record.tty, cwd: "/launch", terminal: .terminal)
+        session.terminalTitle = "Alpha | moved"
+        session.channel = .terminalScreen
+        session.phase = .idle
+        session.codexApprovalBinding = .init(threadID: previous, title: "Previous")
+        session.codexQuestionsError = "old thread"
+        session.completionError = "old thread"
+        let key = "codexApprovalBinding:" + id
+        let saved = CodexSessionDirectory(tty: session.tty, terminal: .terminal, tab: tab, home: home, id: next, cwd: "/moved")
+        engine.records = records
+        engine.screenConnections[.terminal] = .init(enabled: true)
+        engine.sessions[id] = session
+        engine.saveCodexDirectories([id: saved])
+        func reader(_ ids: [String]) {
+            engine.codexDirectoryReader = {
+                .init(connected: { pid, path in pid == record.pid && path == home }, read: { _, uuid in
+                    ["id": uuid, "source": "cli", "cwd": "/moved", "name": "Alpha", "status": ["type": "idle"]]
+                }, loaded: { _ in ids }, names: { _ in
+                    var names = CodexGroupNamedConversation.Names()
+                    names.full["Alpha"] = [next]
+                    names.abbreviated["Alpha"] = [next]
+                    return names
+                })
+            }
+        }
+        func checkHeld(_ reason: String) async throws {
+            var refused = false
+            do { try await engine.requestAutomatic(id, enabled: true) } catch { refused = true }
+            try expect(refused, reason)
+            try expectFalse(engine.sessions[id]?.automatic == true)
+            try expectEqual(engine.sessions[id]?.codexApprovalBinding?.threadID, previous)
+        }
+        reader([thread])
+        engine.publish()
+        try expectFalse(engine.snapshot.sessions.first?.canEnableAutomatic == true)
+        try await checkHeld("Explicit manual pin")
+        session.codexApprovalBinding?.discovered = nil
+        engine.sessions[id] = session
+        let legacy = String(decoding: try JSONEncoder().encode(session.codexApprovalBinding), as: UTF8.self)
+        try engine.store.set(key, legacy)
+        engine.publish()
+        try expect(engine.snapshot.sessions.first?.canEnableAutomatic == true)
+        try expectFalse(engine.snapshot.sessions.first?.canApprove == true)
+        try expectNil(engine.codexHistorySession(session))
+        try engine.store.set(key, "")
+        try await checkHeld("Explicit disconnect")
+        try engine.store.set(key, legacy)
+        reader([thread, previous])
+        try await checkHeld("Both conversations are loaded")
+        reader([thread])
+        engine.saveCodexDirectories([id: .init(tty: session.tty, terminal: .terminal, tab: UUID(), home: home,
+                                                 id: next, cwd: "/moved")])
+        try await checkHeld("Wrong terminal tab")
+        engine.saveCodexDirectories([id: saved])
+        try expectEqual(engine.store.value(key), legacy)
+        try await engine.requestAutomatic(id, enabled: true)
+        guard let current = engine.sessions[id], let route = engine.statusTarget(current),
+              let stored = engine.store.value(key) else { throw AppError.message("missing replacement") }
+        try expect(current.automatic)
+        try expectEqual(engine.store.value("automatic:" + id), "true")
+        try expectEqual(try JSONDecoder().decode(CodexApprovalBinding.self, from: Data(stored.utf8)).threadID, thread)
+        try expect(current.codexApprovalBinding?.discovered == true)
+        try expectEqual(engine.daemonTarget(route)?.thread, thread)
+        try expectEqual(engine.codexHistorySession(current)?.cwd, "/moved")
+        try expectEqual(current.cwd, "/launch")
+        try expectNil(current.codexQuestionsError)
+        try expectNil(current.completionError)
+        try engine.setAutomatic(id, enabled: false)
+        try expectFalse(engine.sessions[id]?.automatic == true)
+    }
+
     func testApprovalContinuityAndOwnership() throws {
         let first = UUID(), second = UUID()
         var edges = CodexStatusEdges()
