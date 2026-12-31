@@ -81,7 +81,7 @@ import AutoApproveCore
             case "pause", "resume": try printJSON(SocketClient.request(path: paths.socket, message: ["method": "pause", "params": ["paused": command == "pause"]]))
             case "enable", "disable":
                 guard arguments.count == 2 else { throw AppError.message("세션 ID를 지정해주세요. autoapprove status로 확인할 수 있습니다.") }
-                try printJSON(SocketClient.request(path: paths.socket, message: ["method": "automatic", "params": ["sessionID": arguments[1], "enabled": command == "enable"]]))
+                try printJSON(SocketClient.request(path: paths.socket, message: ["method": "automatic", "params": ["sessionID": arguments[1], "enabled": command == "enable"]], timeout: command == "enable" ? 30 : 3))
             case "restart":
                 // --no-resume restarts only; by default the session is then told to go on with its work.
                 let ids = arguments.dropFirst().filter { $0 != "--no-resume" }

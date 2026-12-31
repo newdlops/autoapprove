@@ -8011,6 +8011,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         let epoch = observationEpoch, revision = automaticPreferenceRevision[id]
         let saved = codexDirectories[id]
+        if let saved, saved.retired {
+            guard let check = try await recheckReviewedTab(original, saved: saved),
+                  epoch == observationEpoch, revision == automaticPreferenceRevision[id], codexDirectories[id] == saved else {
+                throw AppError.message("초기화 이후 현재 탭의 대화를 확인하지 못해 기존 연결을 유지했습니다.")
+            }
+            return try enableRecheckedTab(original, check: check)
+        }
         let rows = try await readSessionGroupSessions(selectedIDs: [id], reconcile: false, useStatusCache: false,
                                                        priority: .userInitiated, shareMetadata: false)
         try Task.checkCancellation()
@@ -8021,8 +8028,41 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try setAutomatic(id, enabled: true, replacement: binding)
     }
 
+    /// Stage the proven identity for the normal approval guards. No suspension,
+    /// publication or observer update until the single settings transaction succeeds.
+    private func enableRecheckedTab(_ original: AgentSession, check: RecheckedTab) throws {
+        let id = original.id, row = check.row
+        guard let directory = row.codexDirectory, let current = sessions[id],
+              projectCodexActivity(current).canReconnectCodexApprovals else { throw CancellationError() }
+        let previous = codexDirectories[id], clears = groupClearOperations, start = groupConversationStarts[id]
+        codexDirectories[id] = directory
+        groupClearOperations = check.clears
+        groupConversationStarts[id] = (row.conversationID, Date())
+        do {
+            guard let binding = verifiedApprovalReplacement(original, saved: directory, row: row, rechecked: true) else {
+                throw AppError.message("현재 탭과 승인 대상이 일치하지 않아 연결을 변경하지 않았습니다.")
+            }
+            let values = [
+                CodexSessionDirectory.key: String(decoding: try JSONEncoder().encode(codexDirectories), as: UTF8.self),
+                "sessionGroupClearOperations": String(decoding: try JSONEncoder().encode(check.clears), as: UTF8.self)
+            ]
+            try setAutomatic(id, enabled: true, replacement: binding, identityValues: values)
+        } catch {
+            codexDirectories[id] = previous
+            groupClearOperations = clears
+            groupConversationStarts[id] = start
+            throw error
+        }
+        let name = CodexProfileConversationBinding.terminalName(row.session.terminalTitle, cwd: row.session.cwd)
+        rememberTabConversation(row, id: directory.id, home: directory.home, name: name)
+        tabConversationRetryAfter.removeValue(forKey: id)
+        mailboxIdentityRetryAfter.removeValue(forKey: id)
+        groupClearChanges.notify()
+        refreshSessionGroupBadges()
+    }
+
     func verifiedApprovalReplacement(_ original: AgentSession, saved: CodexSessionDirectory,
-                                     row: SessionGroupLiveSession) -> CodexApprovalBinding? {
+                                     row: SessionGroupLiveSession, rechecked: Bool = false) -> CodexApprovalBinding? {
         let id = original.id
         guard !remoteInputStopped, !automaticInputBusy(id), !codexAccountInputHeld(id),
               let current = sessions[id], current.id == row.id, current.pid == original.pid,
@@ -8030,12 +8070,12 @@ private struct ScreenAnalysisStorageKey: Hashable {
               current.terminalTitle == row.session.terminalTitle,
               let old = original.codexApprovalBinding, old.discovered != false,
               current.codexApprovalBinding?.threadID == old.threadID, current.codexApprovalBinding?.discovered == old.discovered,
-              store.value("codexApprovalBinding:" + id) != "", projectCodexActivity(current).canReconnectCodexApprovals,
+              store.value("codexApprovalBinding:" + id) != "", rechecked || projectCodexActivity(current).canReconnectCodexApprovals,
               let tab = saved.tab, tab == row.tabShell?.terminalSessionID, !saved.retired,
               saved.matches(current, home: saved.home, tab: tab), row.providerHome == saved.home,
               let evidence = row.codexDirectory, evidence.id == saved.id, evidence.tab == tab,
               evidence == codexDirectories[id], evidence.home == saved.home, !evidence.retired,
-              row.conversationID.flatMap(UUID.init(uuidString:)) == saved.id, UUID(uuidString: old.threadID) != saved.id,
+              row.conversationID.flatMap(UUID.init(uuidString:)) == saved.id, rechecked || UUID(uuidString: old.threadID) != saved.id,
               canRetainCodexConnection(row, home: saved.home, id: saved.id),
               !sessions.values.contains(where: { other in
                   guard other.id != id, other.phase != .ended, other.agent == .codex else { return false }
@@ -8055,7 +8095,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         try setAutomatic(id, enabled: enabled, replacement: nil)
     }
 
-    private func setAutomatic(_ id: String, enabled: Bool, replacement: CodexApprovalBinding?) throws {
+    private func setAutomatic(_ id: String, enabled: Bool, replacement: CodexApprovalBinding?,
+                              identityValues: [String: String] = [:]) throws {
         let target = ownerID(id) ?? id
         guard var session = sessions[target] else { throw AppError.message("이 세션의 승인 연결을 먼저 설정해주세요.") }
         if let replacement {
@@ -8074,6 +8115,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if let replacement {
             values["codexApprovalBinding:" + target] = String(decoding: try JSONEncoder().encode(replacement), as: UTF8.self)
         }
+        values.merge(identityValues, uniquingKeysWith: { current, _ in current })
         try store.setValues(values)
         claudeParents = nextParents
         automaticPreferenceRevision[target, default: 0] &+= 1

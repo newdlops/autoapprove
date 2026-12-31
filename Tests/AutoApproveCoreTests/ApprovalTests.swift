@@ -1143,6 +1143,8 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
             ("Session groups: indexed overdue receipts and absent senders", tests.testIndexedDeliveryQueries),
             ("Session directory changes: share the index and bound parallel reads within a single home", tests.testParallelDirectoryObservation),
             ("Session groups: status recovery mailbox identity never opens a modal", tests.testMailboxDoesNotOpenStatus),
+            ("Session groups: automatic tab recovery rechecks a failed clear without another write", tests.testCodexRecheckAfterInconclusiveClear),
+            ("Session groups: automatic tab recovery reads spaced Codex model names", tests.testCodexSpacedModelStatus),
             ("Session groups: automatic tab recovery follows a new conversation and restores the composer", tests.testAutomaticTabConversationRecovery),
             ("Session groups: automatic tab recovery resumes unsent messages exactly once", tests.testAutomaticTabConversationDelivery),
             ("Session groups: automatic tab recovery protects input, duplicate identities and ambiguous reads", tests.testAutomaticTabConversationLimits),

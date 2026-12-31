@@ -21,7 +21,7 @@ extension ApprovalEngine {
         if let receipt = groupStatusIdentities[runtime], receipt.matches(session, home: home), receipt.contradictedRollout == id { return }
         if let issued = groupClearOperations?.reversed().lazy.flatMap(\.targets).first(where: {
             $0.identifies(session) && $0.providerHome == home
-        }), issued.phase == "issued" || (issued.phase == "needs_review" && issued.issuedAt != nil && issued.afterID == nil),
+        }), issued.phase == "issued" || (issued.phase == "needs_review" && issued.excludesPreviousConversation && issued.afterID == nil),
            let before = UUID(uuidString: issued.beforeID) {
             guard id != before else { return }
             groupMCPIdentities = groupMCPIdentities.filter {

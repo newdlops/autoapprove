@@ -36,7 +36,7 @@ extension ApprovalEngine {
         }) { return false }
         return !(groupClearOperations ?? []).contains { job in
             job.targets.contains { target in
-                target.dispatched && target.identifies(row.session) &&
+                target.excludesPreviousConversation && target.identifies(row.session) &&
                 target.providerHome == home && (UUID(uuidString: target.beforeID) == id || UUID(uuidString: target.savedID) == id)
             }
         }

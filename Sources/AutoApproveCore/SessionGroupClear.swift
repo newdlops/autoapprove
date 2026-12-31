@@ -39,6 +39,19 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     var dispatched: Bool {
         issuedAt != nil || (phase == "completed" && afterID.flatMap(UUID.init(uuidString:)) != nil)
     }
+    // A local approval switch can verify that the old conversation is still
+    // current. This is NOT a clear completion or permission to retry the write.
+    var reconfirmedBeforeAt: Date?
+    var unconfirmedPreviousID: UUID? {
+        guard phase == "needs_review", afterID == nil, issuedAt != nil, processVerifiedBefore == true,
+              let before = UUID(uuidString: beforeID), before == UUID(uuidString: savedID) else { return nil }
+        return before
+    }
+    var excludesPreviousConversation: Bool {
+        if let issuedAt, let reconfirmedBeforeAt, reconfirmedBeforeAt > issuedAt,
+           unconfirmedPreviousID != nil { return false }
+        return dispatched
+    }
     var awaitingModelReview: Bool { phase == "needs_review" && afterID != nil && !retainedSettings.isEmpty }
     public var terminal: Bool { ["completed", "failed", "needs_review"].contains(phase) }
     func identifies(_ session: AgentSession) -> Bool {

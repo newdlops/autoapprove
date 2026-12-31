@@ -104,7 +104,7 @@ private final class StatusTabFixture: @unchecked Sendable {
         }
     }
 
-    @MainActor func setup(known: Bool, predecessor: String? = nil) async throws -> (ApprovalEngine, SessionGroup, AgentSession) {
+    @MainActor func setup(known: Bool, predecessor: String? = nil, tabID: UUID? = nil) async throws -> (ApprovalEngine, SessionGroup, AgentSession) {
         let title = predecessor.map { _ in "Previous | project" }
         let sessions = records.map { row in
             var item = AgentSession(id: row.key, agent: row.agent!, pid: row.pid, started: row.started,
@@ -113,6 +113,12 @@ private final class StatusTabFixture: @unchecked Sendable {
             if item.agent == .codex { item.terminalTitle = title }
             return item
         }
+        let processes: [ProcessRecord] = {
+            guard tabID != nil else { return records }
+            var rows = records
+            rows[1].parent = 106013
+            return rows + ProcessDiscovery.parse("106013 1 fixture612 106013 106012 Wed Oct 28 11:59:00 2026 /bin/zsh")
+        }()
         let worker = records[1], formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEE MMM d HH:mm:ss yyyy"
@@ -133,18 +139,22 @@ private final class StatusTabFixture: @unchecked Sendable {
         })
         let engine = try ApprovalEngine(paths: .init(directory: directory), questionTransport: transport, claudeRegistryReader: { [self] rows in
             rows.filter { $0.agent == .claude }.map { .init(processID: $0.key, kind: "interactive", sessionID: ids[0], status: "idle") }
-        }, processReader: { [self] in records }, screenAdapters: [.terminal: adapter], terminalInputAvailable: { false },
+        }, processReader: { processes }, screenAdapters: [.terminal: adapter], terminalInputAvailable: { false },
             terminalInputIdentity: { $0 == worker.pid ? identity : nil }, codexQueue: queue,
             codexGroupReader: { [self] row in
                 if let predecessor, row.pid == worker.pid { return .init(threadID: predecessor, database: "/fixture/home/thread_history_1.sqlite") }
                 guard known, row.pid == worker.pid else { return nil }
                 return .init(threadID: ids[1], database: "/fixture/home/thread_history_1.sqlite")
-            }, codexGroupEnvironment: { _ in ["CODEX_HOME": "/fixture/home"] },
+            }, codexGroupEnvironment: { _ in
+                var environment = ["CODEX_HOME": "/fixture/home"]
+                environment["TERM_SESSION_ID"] = tabID?.uuidString
+                return environment
+            },
             isolateByDefault: true, nativeKeyboardActivity: .inactive, terminalProfileLayoutReader: { ttys in
                 ttys.enumerated().map { index, tty in .init(tty: tty, windowID: 42, windowOrder: 0, tabOrder: index,
                     customTitle: tty == sessions[1].tty ? title : nil) }
             })
-        engine.updateDiscovery(sessions, records: records)
+        engine.updateDiscovery(sessions, records: processes)
         await engine.connectScreenHost(.terminal)
         let members = sessions.enumerated().map { index, session in
             SessionGroupLiveSession(session: session, conversationID: ids[index], providerHome: index == 1 ? "/fixture/home" : nil).member
@@ -183,6 +193,175 @@ extension ApprovalTests {
         try await Task.sleep(for: .milliseconds(200))
         try expectEqual(tab.writes, ["/status", "escape", "queued message"])
         try expectEqual(try mailbox.message(message)?.lastResult, "direct_submitted")
+    }
+
+    @MainActor func testCodexRecheckAfterInconclusiveClear() async throws {
+        try await checkReviewedTab(changed: false)
+        try await checkReviewedTab(changed: true)
+    }
+
+    @MainActor private func checkReviewedTab(changed: Bool) async throws {
+        let tab = StatusTabFixture(), tabID = UUID(), home = "/fixture/home"
+        defer { try? FileManager.default.removeItem(at: tab.directory) }
+        let (engine, original, worker) = try await tab.setup(known: false, tabID: tabID)
+        defer { engine.stop() }
+        let runtime = worker.id, id = UUID(uuidString: tab.ids[1])!, legacyID = UUID().uuidString.lowercased()
+        let bindingKey = "codexApprovalBinding:" + runtime
+        var binding = CodexApprovalBinding(threadID: legacyID, title: "Legacy")
+        binding.discovered = nil
+        engine.sessions[runtime]?.channel = .terminalScreen
+        engine.sessions[runtime]?.codexApprovalBinding = binding
+        engine.sessions[runtime]?.automatic = true
+        let legacy = String(decoding: try JSONEncoder().encode(binding), as: UTF8.self)
+        try engine.store.set(bindingKey, legacy)
+        try engine.store.set("automatic:" + runtime, "true")
+        let prior = changed ? UUID() : id
+        var saved = CodexSessionDirectory(tty: worker.tty, terminal: .terminal, tab: tabID, home: home, id: prior, cwd: worker.cwd)
+        saved.retired = true
+        engine.saveCodexDirectories([runtime: saved])
+        func serve(_ ids: [String]) {
+            engine.codexDirectoryReader = {
+                .init(connected: { pid, path in pid == worker.pid && path == home },
+                      read: { _, uuid in ["id": uuid, "source": "cli", "cwd": worker.cwd, "status": ["type": "idle"]] },
+                      loaded: { _ in ids })
+            }
+        }
+        serve([tab.ids[1]])
+        let live = try await engine.readSessionGroupSessions(reconcile: false, useStatusCache: false)
+        guard let row = live.first(where: { $0.id == runtime }), let leader = live.first(where: { $0.id != runtime }) else {
+            throw AppError.message("Missing original tab")
+        }
+        try expectEqual(row.tabShell?.terminalSessionID, tabID)
+        var group = original
+        group.members[1].tabShell = row.tabShell
+        group.members[1].conversationID = prior.uuidString.lowercased()
+        try SessionGroupStore(directory: tab.directory).save([group], expected: [original])
+        var target = SessionGroupClearTarget(member: group.members[1], live: row)
+        target.phase = "needs_review"
+        target.processVerifiedBefore = true
+        target.issuedAt = Date().addingTimeInterval(-120)
+        let waiting = SessionGroupClearTarget(member: group.members[0], live: leader)
+        let job = SessionGroupClearOperation(id: UUID(), groupID: group.id, callerMemberID: waiting.memberID,
+                                             targets: [target, waiting])
+        let retries = (1...2).map { offset -> SessionGroupClearOperation in
+            var earlier = target
+            earlier.issuedAt = target.issuedAt?.addingTimeInterval(-120 * Double(offset))
+            return SessionGroupClearOperation(id: UUID(), groupID: group.id, callerMemberID: waiting.memberID, targets: [earlier])
+        }
+        try engine.saveGroupClears(retries + [job])
+        engine.transitionCodexConversation(runtime, to: nil, at: target.issuedAt!)
+        try expect(engine.groupClearActive(group.id))
+        try expectFalse(engine.canRetainCodexConnection(row, home: home, id: prior))
+        try expectNil(engine.statusTarget(engine.sessions[runtime]!))
+        try expectNil(row.conversationID)
+        engine.scheduleTabConversationRecovery(live, groups: [group])
+        try expectNil(engine.tabConversationTask)
+        try expect(tab.writes.isEmpty)
+
+        func held(_ reason: String, writes: [String] = []) async throws {
+            var failure: Error?
+            do { try await engine.requestAutomatic(runtime, enabled: true) } catch { failure = error }
+            try expectNotNil(failure, reason)
+            try expectEqual(tab.writes, writes, reason + " " + (failure?.localizedDescription ?? ""))
+            try expectEqual(engine.codexDirectories[runtime], saved)
+            try expectEqual(engine.store.value(bindingKey), legacy)
+            try expectNil(engine.statusTarget(engine.sessions[runtime]!))
+            if !writes.isEmpty { try await engine.waitForGroupStatusInput(worker, backgroundOnly: true) }
+        }
+        tab.show("Codex\n› draft\n ? for shortcuts")
+        try await held("Draft")
+        tab.show(tab.modal(tab.ids[1]))
+        try await held("User opened status")
+        tab.show(StatusTabFixture.idle)
+        engine.sessions[runtime]?.codexApprovalBinding?.discovered = false
+        try await held("Manual pin")
+        engine.sessions[runtime]?.codexApprovalBinding = binding
+        var pending = job
+        pending.targets[0].phase = "issued"
+        try engine.saveGroupClears(retries + [pending])
+        try await held("This tab is still clearing")
+        try engine.saveGroupClears(retries + [job])
+        serve([])
+        try await held("Not loaded", writes: ["/status", "escape"])
+        tab.show(StatusTabFixture.idle)
+        serve([tab.ids[1], legacyID])
+        try await held("Competing approval root", writes: ["/status", "escape"])
+        tab.show(StatusTabFixture.idle)
+        serve([tab.ids[1]])
+        engine.invalidatedGroupConversationIDs[runtime] = [id]
+        try await held("A separate manual reset", writes: ["/status", "escape"])
+        engine.invalidatedGroupConversationIDs[runtime] = nil
+        tab.show(StatusTabFixture.idle, unavailableReads: 2)
+        let inFlight = Task { try await engine.requestAutomatic(runtime, enabled: true) }
+        for _ in 0..<500 where tab.writes.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try expectEqual(tab.writes, ["/status"])
+        try engine.setAutomatic(runtime, enabled: false)
+        if case .success = await inFlight.result { throw AppError.message("Stale enable won a race with disable") }
+        try expectEqual(tab.writes, ["/status", "escape"])
+        try expectEqual(engine.codexDirectories[runtime], saved)
+        try expectEqual(engine.store.value("automatic:" + runtime), "false")
+        try await engine.waitForGroupStatusInput(worker, backgroundOnly: true)
+        tab.show(StatusTabFixture.idle)
+        try await engine.requestAutomatic(runtime, enabled: true)
+        try expectEqual(tab.writes, ["/status", "escape"])
+        try expectEqual(tab.visible, StatusTabFixture.idle)
+        guard let active = engine.sessions[runtime], let route = engine.statusTarget(active) else {
+            throw AppError.message("No live monitoring target")
+        }
+        try expectEqual(engine.daemonTarget(route)?.thread, tab.ids[1])
+        try expectEqual(active.codexApprovalBinding?.threadID, tab.ids[1])
+        try expect(active.automatic && active.codexApprovalBinding?.discovered == true)
+        try expectFalse(engine.codexDirectories[runtime]?.retired == true)
+        engine.groupClearOperations = nil
+        let history = try engine.loadGroupClears()
+        try expectEqual(history.count, 3)
+        for (previous, stored) in zip(retries, history) {
+            try expectEqual(stored.targets[0].excludesPreviousConversation, changed)
+            try expectEqual(stored.targets[0].issuedAt, previous.targets[0].issuedAt)
+            try expectEqual(stored.targets[0].phase, "needs_review")
+        }
+        let persisted = history[2]
+        try expectEqual(persisted.targets[1], waiting)
+        let reviewed = persisted.targets[0]
+        try expect(reviewed.dispatched)
+        try expectEqual(reviewed.excludesPreviousConversation, changed)
+        try expectEqual(engine.canRetainCodexConnection(row, home: home, id: prior), !changed)
+        try expectEqual(reviewed.phase, "needs_review")
+        try expectNil(reviewed.afterID)
+        try expectEqual(reviewed.issuedAt, target.issuedAt)
+        try expect(engine.assignmentHold(groupID: group.id, member: group.members[1], task: nil) != nil)
+        try expect(engine.canRetainCodexConnection(row, home: home, id: id))
+        try expectEqual(try SessionGroupStore(directory: tab.directory).load(), [group])
+        // Losing the in-memory status receipt must not lose the verified binding.
+        guard let settings = engine.store.value(CodexSessionDirectory.key),
+              let selection = engine.store.value(bindingKey) else { throw AppError.message("Missing saved tab") }
+        engine.groupStatusIdentities[runtime] = nil
+        engine.groupConversationStarts[runtime] = nil
+        engine.codexDirectories = try JSONDecoder().decode([String: CodexSessionDirectory].self, from: Data(settings.utf8))
+        engine.sessions[runtime]?.codexApprovalBinding = try JSONDecoder().decode(CodexApprovalBinding.self, from: Data(selection.utf8))
+        guard let restored = engine.sessions[runtime], let restoredRoute = engine.statusTarget(restored) else {
+            throw AppError.message("Lost the verified connection after a restart")
+        }
+        try expectEqual(engine.daemonTarget(restoredRoute)?.thread, tab.ids[1])
+        var later = reviewed
+        later.issuedAt = Date().addingTimeInterval(10)
+        try expect(later.excludesPreviousConversation, "A previous confirmation must never release a later clear")
+    }
+
+    func testCodexSpacedModelStatus() throws {
+        let line = "GPT-6.3 Astra high · ~/project · main · Ready · Context 62% left"
+        try expectEqual(CodexComposerStatusLine(line)?.model, "gpt-6.3-astra")
+        try expectEqual(CodexComposerStatusLine(line)?.effort, "high")
+        try expectEqual(CodexComposerStatusLine(line)?.status, "Ready")
+        let fast = line.replacingOccurrences(of: "Astra high", with: "Sol xhigh fast")
+        try expectEqual(CodexComposerStatusLine(fast)?.speed, "priority")
+        try expectEqual(CodexComposerStatusLine(fast)?.model, "gpt-6.3-sol")
+        try expectNil(CodexComposerStatusLine(line.replacingOccurrences(of: "Astra", with: "unknown")))
+        try expectNil(CodexComposerStatusLine(line.replacingOccurrences(of: "high", with: "running")))
+        let screen = "› Ask Codex to do anything\n" + line + "\n← for agents · ? for shortcuts"
+        try expectEqual(ActivityDetector.detect(screen, agent: .codex).phase, .idle)
+        try expectEqual(ActivityDetector.detect(screen.replacingOccurrences(of: "Ready", with: "Working"), agent: .codex).phase, .working)
+        try expectEqual(ActivityDetector.detect(screen.replacingOccurrences(of: "Ask Codex to do anything", with: "draft"), agent: .codex).phase, .input)
     }
 
     @MainActor func testAutomaticTabConversationRecovery() async throws {

@@ -167,7 +167,7 @@ extension ApprovalEngine {
             let status = groupStatusIdentities[current.id]
             var excluded = Set<UUID>()
             if let previous = profileClearOrigins[current.id].flatMap({ UUID(uuidString: $0.id) }) { excluded.insert(previous) }
-            for clear in clears where clear.identifies(current) && clear.providerHome == home && clear.dispatched {
+            for clear in clears where clear.identifies(current) && clear.providerHome == home && clear.excludesPreviousConversation {
                 if let previous = UUID(uuidString: clear.beforeID) { excluded.insert(previous) }
                 if let previous = UUID(uuidString: clear.savedID) { excluded.insert(previous) }
             }

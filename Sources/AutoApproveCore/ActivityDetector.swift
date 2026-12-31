@@ -41,7 +41,12 @@ struct CodexComposerStatusLine {
     init?(_ line: String) {
         let parts = line.components(separatedBy: " · ")
         guard parts.count >= 2, parts[1].hasPrefix("~/") || parts[1].hasPrefix("/") || parts[1] == "~" else { return nil }
-        let words = parts[0].lowercased().split(separator: " ").map(String.init)
+        var words = parts[0].lowercased().split(separator: " ").map(String.init)
+        // Recent Codex footers render the model family as a separate word.
+        if (3...4).contains(words.count), ["astra", "sol"].contains(words[1]),
+           words[0].range(of: #"^gpt-[0-9]+(?:\.[0-9]+)?$"#, options: .regularExpression) != nil {
+            words.replaceSubrange(0...1, with: [words[0] + "-" + words[1]])
+        }
         guard (2...3).contains(words.count), words[0].count <= 256,
               words[0].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:/+".contains($0)) }),
               ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(words[1]) else { return nil }
