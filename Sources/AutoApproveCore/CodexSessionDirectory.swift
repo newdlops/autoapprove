@@ -142,8 +142,16 @@ struct CodexSessionDirectoryReader {
                   let named = UUID(uuidString: nameID) else { return nil }
             id = named
         }
-        guard previous?.retired != true || previous?.id != id,
-              observed != nil || binding == nil || binding == id else { return nil }
+        guard previous?.retired != true || previous?.id != id else { return nil }
+        // An old approval selection is not the tab's identity. When no live
+        // process receipt is available, require the exact saved tab and the
+        // loaded replacement. Still check the root and unique title below.
+        if observed == nil, let binding, binding != id {
+            guard let tab, previous?.tab == tab, previous?.id == id, previous?.retired == false,
+                  let inventory = try? loaded(home) else { return nil }
+            let active = Set(inventory.compactMap(UUID.init(uuidString:)))
+            guard active.contains(id), !active.contains(binding) else { return nil }
+        }
         let uuid = id.uuidString.lowercased()
         // The TUI's original directory and the thread's current cwd can be
         // completely unrelated. Look up the UUID before checking the folder.

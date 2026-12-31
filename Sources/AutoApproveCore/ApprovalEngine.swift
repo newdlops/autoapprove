@@ -5982,8 +5982,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         guard value.agent == .codex, value.phase != .ended else { return value }
         var value = value
         if value.terminal == .terminal {
-            value.codexApprovalConflict = fencedCodexThreadBinding(for: value) == .conflicted ||
-                (value.codexApprovalBinding != nil && !currentApprovalRoot(value))
+            value.codexApprovalConflict = hasCodexApprovalConflict(value)
             value.codexApprovalMonitoring = codexApprovalDaemon.monitors(value.id) &&
                 statusTarget(value).map(codexStatusObserver.verifies) == true
         }
@@ -12141,6 +12140,11 @@ private struct ScreenAnalysisStorageKey: Hashable {
         return true
     }
 
+    private func hasCodexApprovalConflict(_ session: AgentSession) -> Bool {
+        fencedCodexThreadBinding(for: session) == .conflicted ||
+            (session.codexApprovalBinding != nil && !currentApprovalRoot(session))
+    }
+
     func statusTarget(_ session: AgentSession) -> CodexStatusObserver.Target? {
         let id = session.id
         guard !remoteInputStopped, !snapshot.paused, session.agent == .codex, session.terminal == .terminal,
@@ -12149,8 +12153,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             !record.retired && record.tty == session.tty && record.terminal == session.terminal ? record : nil
         }
         let thread: UUID?
-        switch fencedCodexThreadBinding(for: session) {
-        case .conflicted:
+        if hasCodexApprovalConflict(session) {
             // A pinned connection cannot grant anything in the replacement.
             // Keep listening passively to the verified new root.
             guard let saved else { return nil }
@@ -12160,15 +12163,18 @@ private struct ScreenAnalysisStorageKey: Hashable {
                status.matches(session, home: saved.home) {
                 thread = saved.id
             } else {
-                // A missed read retains passive status only, never a grant.
-                guard groupConversationStarts[id]?.id == nil, let last = codexConnectionIndicators[id],
+                // A verified tab may resume passive observation across app
+                // restarts without transferring the old approval selection.
+                guard groupConversationStarts[id]?.id.map({ UUID(uuidString: $0) == saved.id }) ?? true,
+                      let last = codexConnectionIndicators[id], last.binding == session.codexApprovalBinding?.threadID.lowercased(),
+                      last.tab?.terminalSessionID == saved.tab,
                       last.id == saved.id, last.home == saved.home, last.pid == session.pid, last.started == session.started,
                       last.tty == session.tty, last.terminal == session.terminal, last.cwd == session.cwd else { return nil }
                 thread = last.id
             }
-        case .bound(let value): thread = UUID(uuidString: value)
-        case .unbound: thread = saved?.id
-        }
+        } else if case .bound(let value) = fencedCodexThreadBinding(for: session) {
+            thread = UUID(uuidString: value)
+        } else { thread = saved?.id }
         guard let thread, !isRetiredCodexConversation(id, id: thread),
               let home = codexStatusHomes[id] ?? saved?.home, home.hasPrefix("/"),
               saved.map({ $0.id == thread && $0.home == home }) ?? true else { return nil }
@@ -12190,7 +12196,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let id = target.sessionID
         guard let session = sessions[id], screenConnections[.terminal]?.enabled == true,
               store.value("codexApprovalBinding:" + id) != "",
-              fencedCodexThreadBinding(for: session) != .conflicted else { return nil }
+              !hasCodexApprovalConflict(session) else { return nil }
         let thread = target.thread.uuidString.lowercased()
         let bound = fencedCodexThreadBinding(for: session) == .bound(thread)
         let cwd = codexDirectories[id].flatMap { $0.retired ? nil : $0.cwd } ?? session.cwd
@@ -12579,8 +12585,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
         let effectiveChannel = session.agent == .agy ? agyScreenChannel(for: session) : session.channel
         if session.agent == .codex, effectiveChannel == .terminalScreen, daemonScreenPrompt(state.prompt),
-           (fencedCodexThreadBinding(for: session) == .conflicted ||
-            codexApprovalDaemon.deferScreen(id, prompt: state.prompt)) { return }
+           (hasCodexApprovalConflict(session) || codexApprovalDaemon.deferScreen(id, prompt: state.prompt)) { return }
         if session.agent == .agy {
             if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
             guard !isAgyGloballyHeld, agyUnconfirmedReceipts.count < 200,

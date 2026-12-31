@@ -46,6 +46,14 @@ extension ApprovalTests {
         try expectEqual(route.thread, next)
         try expectEqual(updated.session.codexApprovalBinding?.threadID, before.uuidString.lowercased())
         try expectNil(engine.daemonTarget(route))
+        // A restart drops the in-memory status receipt. Verified directory
+        // evidence can restore observation, but the pin remains authoritative.
+        engine.groupStatusIdentities[id] = nil
+        engine.groupConversationStarts[id] = nil
+        try expectEqual(engine.statusTarget(updated.session)?.thread, next)
+        try expectNil(engine.daemonTarget(route))
+        engine.publish()
+        try expect(engine.snapshot.sessions.first(where: { $0.id == id })?.codexApprovalConflict == true)
         engine.sessions[id]?.codexApprovalBinding?.discovered = true
         engine.transitionCodexConversation(id, to: next, at: Date())
         try expectEqual(engine.sessions[id]?.codexApprovalBinding?.threadID, next.uuidString.lowercased())
@@ -102,6 +110,36 @@ extension ApprovalTests {
         try expectEqual(read(id)?.cwd, "/moved")
         loaded = []
         try expectNil(read(id))
+
+        let old = UUID(), tab = UUID(), other = UUID()
+        var pinned = session
+        pinned.terminalTitle = "Alpha | moved"
+        pinned.codexApprovalBinding = .init(threadID: old.uuidString, title: "Previous")
+        let source = CodexSessionDirectoryReader(connected: { _, _ in true }, read: { _, value in
+            ["id": value, "source": "cli", "cwd": "/moved", "name": "Alpha", "status": ["type": "idle"]]
+        }, loaded: { _ in loaded }, names: { _ in
+            var names = CodexGroupNamedConversation.Names()
+            names.full["Alpha"] = [id, other]
+            names.abbreviated["Alpha"] = [id, other]
+            return names
+        })
+        let saved = CodexSessionDirectory(tty: session.tty, terminal: .terminal, tab: tab, home: home, id: id, cwd: "/moved")
+        func recover(_ actualTab: UUID?) -> UUID? {
+            source.resolve(pinned, home: home, tab: actualTab, observed: nil, saved: saved, resume: nil)?.id
+        }
+        try expectNil(recover(tab))
+        loaded = [key]
+        try expectEqual(recover(tab), id)
+        try expectNil(recover(nil))
+        try expectNil(recover(UUID()))
+        loaded = [key, other.uuidString]
+        try expectNil(recover(tab))
+        loaded = [key, old.uuidString]
+        try expectNil(recover(tab))
+        loaded = [key]
+        pinned.terminalTitle = "Beta | moved"
+        try expectNil(recover(tab))
+        try expectEqual(pinned.codexApprovalBinding?.threadID, old.uuidString)
     }
 
     func testAuditClassificationAndSeek() throws {
