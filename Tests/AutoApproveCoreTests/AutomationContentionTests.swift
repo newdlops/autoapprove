@@ -852,7 +852,8 @@ extension ApprovalTests {
         }
         let requests: [(AutomationIPC.Purpose, String)] = [
             (.monitor, "monitor-1"), (.validation, "validation-1"), (.input, "input-1"),
-            (.monitor, "monitor-2"), (.validation, "validation-2"), (.input, "input-2"), (.recovery, "recovery")
+            (.monitor, "monitor-2"), (.monitor, "signalled"), (.validation, "validation-2"),
+            (.input, "input-2"), (.recovery, "recovery")
         ]
         var tasks: [Task<Void, Error>] = []
         for (purpose, name) in requests {
@@ -860,7 +861,9 @@ extension ApprovalTests {
                 if purpose == .input {
                     try await gate.input(host: "Terminal", budget: 1) { order.append(name) }
                 } else {
-                    try await gate.read(host: "Terminal", budget: 1, waitForSlot: purpose != .monitor, purpose: purpose) { order.append(name) }
+                    let responsive = name == "signalled"
+                    try await gate.read(host: "Terminal", budget: 1, waitForSlot: purpose != .monitor || responsive,
+                                        purpose: purpose, responsiveMonitor: responsive) { order.append(name) }
                 }
             })
             try await waitForDepth(tasks.count)
@@ -873,7 +876,7 @@ extension ApprovalTests {
         release.signal()
         try expect(try await blocker.value)
         for task in tasks { try await task.value }
-        try expectEqual(order.observed, ["recovery", "input-1", "input-2", "validation-1", "validation-2", "monitor-1", "monitor-2"])
+        try expectEqual(order.observed, ["recovery", "input-1", "input-2", "validation-1", "signalled", "validation-2", "monitor-1", "monitor-2"])
         try await waitForDepth(0)
     }
 

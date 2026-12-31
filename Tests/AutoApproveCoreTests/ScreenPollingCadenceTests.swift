@@ -116,6 +116,77 @@ extension ApprovalTests {
         try expectEqual(next(19, lastOther: 19), ["slow"])
     }
 
+    func testDeferredTerminalRotation() throws {
+        var rotation = RemoteTerminalPolling.MonitorRotation()
+        let all = ["idle", "done", "partial", "missing", "waiting"]
+        let dates = ["done": 20.0, "partial": 17.0, "missing": 16.0, "idle": 0.0, "waiting": 14.0]
+        rotation.completed(["done", "partial", "missing"], started: 15, finished: 20,
+                           deferred: ["missing", "partial"])
+        func pass(_ time: Double) -> [String] {
+            rotation.next(all, pending: ["waiting"], approvals: ["waiting"], intervals: [:],
+                          lastRead: dates, now: time, limit: 8)
+        }
+        try expectEqual(pass(20), ["waiting"])
+        try expectEqual(pass(20.1), ["missing"])
+        rotation.completed(["missing"], started: 20.1, finished: 22)
+        try expectEqual(pass(22), ["waiting"])
+        try expectEqual(pass(22.1), ["partial"])
+        rotation.completed(["partial"], started: 22.1, finished: 22.2)
+        try expectEqual(pass(22.2), ["waiting"])
+        try expectEqual(pass(22.3), ["idle"], "Ordinary reads must regain their slot")
+        rotation.completed(["done", "gone"], started: 23, finished: 25, deferred: ["gone"])
+        try expectEqual(rotation.next(["done"], pending: [], approvals: [], intervals: [:],
+                                      lastRead: ["done": 25], now: 25, limit: 2), [])
+    }
+
+    func testPendingTerminalWake() throws {
+        let now = Date(timeIntervalSince1970: 200)
+        var session = AgentSession(id: "tab", agent: .codex, pid: 1, started: "fixture",
+                                   tty: "/dev/fixture", cwd: "/fixture", terminal: .terminal)
+        session.phase = .working
+        let signal = now.addingTimeInterval(-16)
+        func eligible(pending: Bool, since: Date = .distantPast, automatic: Bool = true) -> Bool {
+            RemoteTerminalPolling.prioritizeApproval(session, automatic: automatic, now: now,
+                requestedAt: signal, observedAt: nil, conversation: (nil, since), pendingSignal: pending)
+        }
+        try expect(!eligible(pending: false))
+        try expect(eligible(pending: true))
+        try expect(!eligible(pending: true, since: now))
+        try expect(!eligible(pending: true, automatic: false))
+        session.pendingInTerminal = true
+        try expect(!eligible(pending: true))
+        session.pendingInTerminal = false
+        session.agent = .claude
+        try expect(!eligible(pending: true))
+    }
+
+    func testCodexStatusReadStages() throws {
+        var reads = CodexStatusReads()
+        reads.request("first", received: 1, registered: 1.5)
+        reads.request("other", received: 2, registered: 2)
+        reads.request("first", received: 3, registered: 3.5)
+        reads.confirm("first", selected: 2, started: 2, admitted: 2.25, received: 4, finished: 4.5)
+        try expectEqual(reads.requiredAfter("first"), 3)
+        try expectEqual(reads.diagnostics(now: 5)["oldestPendingMS"] as? Int, 4000)
+        reads.clear("other")
+        reads.clear("other")
+        reads.confirm("first", selected: 17, started: 17.25, admitted: 18, received: 19.5, finished: 20)
+        try expect(reads.requiredAfter("first") == nil)
+        reads.confirm("first", selected: 21, started: 21, admitted: nil, received: nil, finished: 22)
+        reads.request("another", received: 22, registered: 22)
+        reads.confirm("another", selected: 22, started: 22, admitted: nil, received: nil, finished: 22.25)
+        let result = reads.diagnostics(now: 23)
+        try expectEqual(result["screenReads"] as? Int, 2)
+        try expectEqual(result["pendingReads"] as? Int, 0)
+        try expectEqual(result["withdrawnReads"] as? Int, 1)
+        try expectEqual(result["mergedWakeups"] as? Int, 1)
+        try expectEqual(result["maxScreenReadMS"] as? Int, 19000)
+        try expectEqual(result["lastScreenReadMS"] as? Int, 250)
+        try expectEqual(result["longestReadStages"] as? [String: Int],
+                        ["registerMS":500, "scheduleMS":15500, "admissionMS":1000, "hostMS":1500, "afterFrameMS":500])
+        try expectEqual((result["lastReadStages"] as? [String: Int])?["sharedReadMS"], 250)
+    }
+
     func testCodexDaemonRequest() throws {
         let thread = UUID().uuidString.lowercased()
         var row: [String: Any] = ["id": thread, "cwd": "/fixture",

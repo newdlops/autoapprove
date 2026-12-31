@@ -171,11 +171,15 @@ public enum RemoteTerminalPolling {
     /// for the current conversation may keep the faster cadence after that.
     /// This is a scheduling hint, never evidence for sending input.
     package static func prioritizeApproval(_ session: AgentSession, automatic: Bool, now: Date,
-                                           requestedAt: Date?, observedAt: Date?, conversation: (id: String?, since: Date)?) -> Bool {
+                                           requestedAt: Date?, observedAt: Date?, conversation: (id: String?, since: Date)?,
+                                           pendingSignal: Bool = false) -> Bool {
         guard automatic, session.terminal == .terminal, session.phase != .ended, !session.pendingInTerminal else { return false }
         if session.phase == .approval { return true }
         let since = conversation?.since ?? .distantPast
         if let requestedAt, requestedAt >= since {
+            // A host cooldown can outlast the paint grace. Only a live,
+            // unconfirmed edge can retain priority across that gap.
+            if pendingSignal && session.agent == .codex { return true }
             let grace: TimeInterval = (observedAt ?? .distantPast) < requestedAt ? 12 : 2
             if (0..<grace).contains(now.timeIntervalSince(requestedAt)) { return true }
         }
@@ -191,10 +195,14 @@ public enum RemoteTerminalPolling {
     package struct MonitorRotation {
         private var servedApproval = false
         private var slowUntil: [String: TimeInterval] = [:]
+        private var deferred = Set<String>()
 
         package init() {}
 
-        package mutating func completed(_ ids: [String], started: TimeInterval, finished: TimeInterval) {
+        package mutating func completed(_ ids: [String], started: TimeInterval, finished: TimeInterval,
+                                        deferred missed: Set<String> = []) {
+            deferred.subtract(ids)
+            deferred.formUnion(missed)
             guard ids.count == 1, let id = ids.first else { return }
             let duration = finished - started
             slowUntil[id] = duration >= 1.5 ? finished + min(duration, 3) : nil
@@ -205,16 +213,26 @@ public enum RemoteTerminalPolling {
                                    now: TimeInterval, limit: Int) -> [String] {
             // Avoid immediately retrying a slow, repeatedly signalled tab
             // ahead of its neighbours. Never delay the sole due target.
+            if !deferred.isEmpty { deferred.formIntersection(all) }
             slowUntil = slowUntil.filter { $0.value > now && all.contains($0.key) }
             let others = all.filter { slowUntil[$0] == nil }
             let ids = !slowUntil.isEmpty && (others.contains(where: pending.contains) ||
                 !dueTargets(others, intervals: intervals, lastRead: lastRead, now: now).isEmpty) ? others : all
+            // A partial host response has no observation for the remaining
+            // TTYs. Give each one a single independent retry in ordinary
+            // rotation, never ahead of the next waiting approval slot.
+            let retry = deferred
+            func normal(_ pool: [String], limit: Int) -> [String] {
+                if !retry.isEmpty, let id = pool.filter({ retry.contains($0) }).min(by: {
+                    (lastRead[$0] ?? -.infinity, $0) < (lastRead[$1] ?? -.infinity, $1)
+                }) { return [id] }
+                return monitorBatch(pool, pending: pending, intervals: intervals, lastRead: lastRead, now: now, limit: limit)
+            }
             let waiting = ids.filter { approvals.contains($0) }
             let ready = Set(waiting.filter { pending.contains($0) }).union(dueTargets(waiting, intervals: intervals, lastRead: lastRead, now: now))
             if let id = ready.min(by: { (lastRead[$0] ?? -.infinity, $0) < (lastRead[$1] ?? -.infinity, $1) }) {
                 if servedApproval {
-                    let others = monitorBatch(ids.filter { !ready.contains($0) }, pending: pending, intervals: intervals,
-                                              lastRead: lastRead, now: now, limit: 1)
+                    let others = normal(ids.filter { !ready.contains($0) }, limit: 1)
                     if !others.isEmpty {
                         servedApproval = false
                         return others
@@ -224,7 +242,7 @@ public enum RemoteTerminalPolling {
                 return [id]
             }
             servedApproval = false
-            return monitorBatch(ids, pending: pending, intervals: intervals, lastRead: lastRead, now: now, limit: limit)
+            return normal(ids, limit: limit)
         }
     }
 

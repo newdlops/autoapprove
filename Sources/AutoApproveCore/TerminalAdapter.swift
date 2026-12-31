@@ -30,11 +30,30 @@ public struct TerminalSnapshot: Codable {
 
 /// One observation flight. The caller can take a snapshot at its IPC deadline
 /// even when the worker is still unwinding a later Apple event.
-private final class MonitorReadProgress: @unchecked Sendable {
+final class MonitorReadProgress: @unchecked Sendable {
     private let lock = NSLock()
     private var byTTY: [String: TerminalScreen] = [:]
+    private var received: [String: TimeInterval] = [:]
+    private var admitted: TimeInterval?
+    private var returned: TimeInterval?
+    let selected = ProcessInfo.processInfo.systemUptime
+    let responsive: Bool
+    @MainActor var deferredIDs = Set<String>()
 
-    func record(_ screen: TerminalScreen) { lock.withLock { byTTY[screen.tty] = screen } }
+    init(responsive: Bool = false) { self.responsive = responsive }
+
+    func begin() { lock.withLock { admitted = ProcessInfo.processInfo.systemUptime } }
+    func finish() { lock.withLock { returned = ProcessInfo.processInfo.systemUptime } }
+    func timing(_ tty: String) -> (admitted: TimeInterval?, received: TimeInterval?) {
+        lock.withLock { (admitted, received[tty] ?? returned) }
+    }
+
+    func record(_ screen: TerminalScreen) {
+        lock.withLock {
+            byTTY[screen.tty] = screen
+            received[screen.tty] = ProcessInfo.processInfo.systemUptime
+        }
+    }
     func snapshot() -> [TerminalScreen] { lock.withLock { Array(byTTY.values) } }
 }
 
@@ -208,8 +227,10 @@ public struct ScreenTarget: Equatable, Sendable {
 /// The per-host channel behind every screen connection. Tests replace these closures.
 public struct ScreenHostAdapter: Sendable {
     var usesHostIPC = false
-    func isolatedRead<T>(_ host:ScreenHost,waitForSlot:Bool = true,purpose:AutomationIPC.Purpose = .validation,_ read:@escaping @Sendable () throws -> T) async throws -> T {
-        if usesHostIPC { return try await AutomationIPC.shared.read(host:host.title,waitForSlot:waitForSlot,purpose:purpose,body:read) }
+    func isolatedRead<T>(_ host:ScreenHost,waitForSlot:Bool = true,purpose:AutomationIPC.Purpose = .validation,
+                         responsiveMonitor:Bool = false,_ read:@escaping @Sendable () throws -> T) async throws -> T {
+        if usesHostIPC { return try await AutomationIPC.shared.read(host:host.title,waitForSlot:waitForSlot,purpose:purpose,
+                                                                   responsiveMonitor:responsiveMonitor,body:read) }
         return try await Task.detached(priority:.userInitiated,operation:read).value
     }
     func dispatchInput<T>(_ host:ScreenHost,budget:TimeInterval = 30,admissionWait:TimeInterval = 0.8,_ body:@escaping @Sendable () throws -> T) async throws -> T {
@@ -241,12 +262,14 @@ public struct ScreenHostAdapter: Sendable {
     var monitorDirectory: (@Sendable () throws -> TerminalTabDirectory)?
     package var monitorScreens: (@Sendable ([ScreenTarget], @escaping @Sendable (TerminalScreen) -> Void) throws -> TerminalSnapshot)?
 
-    func readMonitor(_ targets: [ScreenTarget], host: ScreenHost, waitForSlot: Bool) async throws -> (TerminalSnapshot, Set<String>) {
-        guard let monitorScreens else { return (try await isolatedRead(host, waitForSlot: waitForSlot, purpose: .monitor) { try screens(targets) }, []) }
-        let progress = MonitorReadProgress()
+    func readMonitor(_ targets: [ScreenTarget], host: ScreenHost, waitForSlot: Bool, progress: MonitorReadProgress) async throws -> (TerminalSnapshot, Set<String>) {
         do {
-            return (try await isolatedRead(host, waitForSlot: waitForSlot, purpose: .monitor) {
-                try monitorScreens(targets) { progress.record($0) }
+            return (try await isolatedRead(host, waitForSlot: waitForSlot || progress.responsive, purpose: .monitor,
+                                           responsiveMonitor: progress.responsive) {
+                progress.begin()
+                defer { progress.finish() }
+                guard let monitorScreens else { return try screens(targets) }
+                return try monitorScreens(targets) { progress.record($0) }
             }, [])
         } catch {
             guard !Task.isCancelled, TerminalAppleEvents.isTransientReadFailure(error) else { throw error }

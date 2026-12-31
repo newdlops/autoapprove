@@ -13,6 +13,7 @@ extension ApprovalEngine {
 
     final class TextObservationFlight {
         let started = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
         let source: TextObservationSource
         let read: Task<(TerminalSnapshot, Set<String>), Error>
         var waiters = Set<UUID>()
@@ -40,10 +41,12 @@ extension ApprovalEngine {
     /// Read-only text consumers share an exact process binding. Presentation, title identity
     /// and all input checks have their own readers. Only successful, unambiguous rows are cached.
     func observeTerminalText(_ targets: [AgentSession], host: ScreenHost, adapter: ScreenHostAdapter,
-                             source: TextObservationSource, waitForSlot: Bool = true, reuseCompleted: Bool = true) async throws -> SharedTextObservation {
+                             source: TextObservationSource, waitForSlot: Bool = true, reuseCompleted: Bool = true,
+                             monitor: MonitorReadProgress? = nil, requiredAfter: [String: TimeInterval] = [:]) async throws -> SharedTextObservation {
         let requests = targets.map { ScreenTarget(tty: $0.tty, handle: $0.screenHandle, sourcePID: $0.pid, sourceStarted: $0.started) }
         func read(_ requests: [ScreenTarget]) async throws -> (TerminalSnapshot, Set<String>) {
-            if source == .monitor { return try await adapter.readMonitor(requests, host: host, waitForSlot: waitForSlot) }
+            if source == .monitor { return try await adapter.readMonitor(requests, host: host, waitForSlot: waitForSlot,
+                                                                        progress: monitor ?? MonitorReadProgress()) }
             return (try await adapter.readForValidation(requests, host: host), [])
         }
         let started = Date()
@@ -75,7 +78,7 @@ extension ApprovalEngine {
             flights[ObjectIdentifier(flight), default: (flight, [])].1.append(target)
         }
         for (target, request) in zip(targets, requests) {
-            if reuseCompleted, let cached = textObservationFrames[target.id], cached.key == keys[target.id],
+            if reuseCompleted, requiredAfter[target.id] == nil, let cached = textObservationFrames[target.id], cached.key == keys[target.id],
                source != .monitor || cached.source != .monitor,
                (0..<0.18).contains(started.timeIntervalSince(cached.date)) {
                 result.snapshot.screens.append(cached.screen)
@@ -127,6 +130,13 @@ extension ApprovalEngine {
             for (flight, members) in joined {
                 let (batch, deferred) = try await flight.read.value
                 try Task.checkCancellation()
+                // Let an earlier viewer finish without cancelling it or replacing
+                // its binding. A pre-signal frame cannot satisfy a new wakeup.
+                let members = members.filter { member in
+                    guard let since = requiredAfter[member.id], flight.uptime < since else { return true }
+                    result.deferred.insert(member.tty)
+                    return false
+                }
                 let requested = Set(members.map(\.tty))
                 let rows = Dictionary(grouping: batch.screens.filter { requested.contains($0.tty) }, by: \.tty)
                 result.snapshot.screens += rows.values.flatMap { $0 }
@@ -153,7 +163,7 @@ extension ApprovalEngine {
             let expired = targets.filter { !result.invalidated.contains($0.id) && cachedIDs.contains($0.id) && Date().timeIntervalSince(result.dates[$0.id] ?? .distantPast) >= 0.18 }
             if !expired.isEmpty {
                 let fresh = try await observeTerminalText(expired, host: host, adapter: adapter, source: source,
-                                                         waitForSlot: waitForSlot, reuseCompleted: false)
+                                                         waitForSlot: waitForSlot, reuseCompleted: false, requiredAfter: requiredAfter)
                 let ttys = Set(expired.map(\.tty))
                 result.snapshot.screens.removeAll { ttys.contains($0.tty) }
                 result.snapshot.screens.append(contentsOf: fresh.snapshot.screens)

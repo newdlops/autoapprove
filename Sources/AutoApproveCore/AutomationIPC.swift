@@ -187,7 +187,7 @@ package final class AutomationIPC: @unchecked Sendable {
         changes.notify()
         if reason == .timeout { timedOut(host, flight: flight) } else { metrics.cancelled += 1 }
     }
-    private func reserve<T>(_ host:String, readOnly:Bool, budget:TimeInterval, ticket:UUID? = nil, purpose requested:Purpose? = nil, requestedAt:TimeInterval? = nil, tripsBreaker:Bool = true, body:@escaping () throws -> T) throws -> ResultFlight<T> {
+    private func reserve<T>(_ host:String, readOnly:Bool, budget:TimeInterval, ticket:UUID? = nil, purpose requested:Purpose? = nil, requestedAt:TimeInterval? = nil, tripsBreaker:Bool = true, queueAs:Purpose? = nil, body:@escaping () throws -> T) throws -> ResultFlight<T> {
         let purpose = requested ?? (readOnly ? .validation : .input)
         if let current = active[host], now >= current.deadline { expire(host,current,.timeout) }
         if let recovery = reopen[host] {
@@ -195,7 +195,7 @@ package final class AutomationIPC: @unchecked Sendable {
             if now < recovery.retryAt && (!recovery.readOnly || purpose == .monitor || !tripsBreaker) { throw Failure.open }
         }
         guard active.count < IPCWorkers.maximumConcurrentHosts, active[host] == nil else { throw Failure.busy }
-        if let first = waiters[host]?.first, first.ticket != ticket, purpose.priority >= first.purpose.priority {
+        if let first = waiters[host]?.first, first.ticket != ticket, (queueAs ?? purpose).priority >= first.purpose.priority {
             throw Failure.busy
         }
         let flight = ResultFlight<T>(budget:budget)
@@ -339,6 +339,7 @@ package final class AutomationIPC: @unchecked Sendable {
         let start = ProcessInfo.processInfo.systemUptime
         let ticket = UUID()
         let until: TimeInterval
+        var responsiveMonitor = false
         var queued = false
     }
 
@@ -357,7 +358,10 @@ package final class AutomationIPC: @unchecked Sendable {
                     guard now < admission.until else { throw Failure.busy }
                 }
                 let probeNeeded = !readOnly && healthProbe != nil && reopen[host].map { $0.readOnly || now >= $0.retryAt } == true
-                let waitingPurpose: Purpose = probeNeeded ? .recovery : purpose
+                // A signalled monitor joins the FIFO for validation reads. Keep
+                // the actual monitor purpose for the breaker and diagnostics.
+                let queueAs: Purpose = purpose == .monitor && admission.responsiveMonitor ? .validation : purpose
+                let waitingPurpose: Purpose = probeNeeded ? .recovery : queueAs
                 // A queued input can turn into a recovery probe after an earlier
                 // flight times out. Keep its original arrival order among peers.
                 if admission.queued, let index = waiters[host]?.firstIndex(where: { $0.ticket == admission.ticket }),
@@ -374,7 +378,7 @@ package final class AutomationIPC: @unchecked Sendable {
                         return .probe(try reserve(host, readOnly:true, budget:2, ticket:admission.ticket, purpose:.recovery) { try healthProbe(host) })
                     }
                     return .granted(try reserve(host, readOnly:readOnly, budget:budget, ticket:admission.ticket,
-                        purpose:purpose, requestedAt:admission.start, tripsBreaker:tripsBreaker, body:body))
+                        purpose:purpose, requestedAt:admission.start, tripsBreaker:tripsBreaker, queueAs:queueAs, body:body))
                 } catch Failure.busy where now < admission.until {
                     if !admission.queued {
                         var queue = waiters[host] ?? []
@@ -425,11 +429,12 @@ package final class AutomationIPC: @unchecked Sendable {
         }
     }
 
-    private func acquireAsync<T>(host:String, budget:TimeInterval, admissionWait:TimeInterval, purpose:Purpose,
+    private func acquireAsync<T>(host:String, budget:TimeInterval, admissionWait:TimeInterval, purpose:Purpose, responsiveMonitor:Bool = false,
                                  body:@escaping () throws -> T) async throws -> ResultFlight<T> {
         let readOnly = purpose != .input
         let deadline = now + budget
-        var admission = Admission(until:now + (readOnly ? min(budget,admissionWait) : admissionWait))
+        var admission = Admission(until:now + (readOnly ? min(budget,admissionWait) : admissionWait),
+                                  responsiveMonitor:responsiveMonitor)
         defer { release(admission,host:host) }
         let observation = changes.observe(initiallyPending: false)
         while true {
@@ -445,10 +450,12 @@ package final class AutomationIPC: @unchecked Sendable {
         }
     }
 
-    package func read<T>(host:String,budget:TimeInterval = monitorBudget,waitForSlot:Bool = false,purpose:Purpose = .validation,body:@escaping () throws -> T) async throws -> T {
+    package func read<T>(host:String,budget:TimeInterval = monitorBudget,waitForSlot:Bool = false,purpose:Purpose = .validation,
+                         responsiveMonitor:Bool = false,body:@escaping () throws -> T) async throws -> T {
         let flight: ResultFlight<T>
         let admissionWait = waitForSlot ? 0.8 : (purpose == .monitor ? 0.35 : 0)
-        do { flight = try await acquireAsync(host:host,budget:budget,admissionWait:admissionWait,purpose:purpose,body:body) }
+        do { flight = try await acquireAsync(host:host,budget:budget,admissionWait:admissionWait,purpose:purpose,
+                                            responsiveMonitor:responsiveMonitor,body:body) }
         catch let reason as Failure { throw ReadNotStarted(reason) }
         return try await waitAsync(flight,host:host)
     }

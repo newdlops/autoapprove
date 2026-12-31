@@ -710,6 +710,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         var batchSize = RemoteTerminalPolling.BatchSize()
     }
     private struct HostScreenRead {
+        let started = ProcessInfo.processInfo.systemUptime
         let connectionID: UUID?
         let selectedOnly: Bool
         let monitoring: Bool
@@ -6675,7 +6676,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let automatic = !snapshot.paused && effectiveAutomatic(id)
             let waiting = host == .terminal && screens[id]?.attempted != true && screens[id]?.scheduledID == nil &&
                 RemoteTerminalPolling.prioritizeApproval(target, automatic: automatic, now: now,
-                    requestedAt: approvalScreenRequestedAt[id], observedAt: screenObservedAt[id], conversation: groupConversationStarts[id])
+                    requestedAt: approvalScreenRequestedAt[id], observedAt: screenObservedAt[id], conversation: groupConversationStarts[id],
+                    pendingSignal: codexStatusObserver.reads.requiredAfter(id) != nil)
             if waiting { approvals.insert(id) }
             let interval = RemoteTerminalPolling.sessionInterval(
                 priorityInput: hasPriorityInput || hasAutomaticInput,
@@ -6821,11 +6823,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         lastRead: self.screenReadAt, now: started, limit: self.screenAdapters[host]?.usesHostIPC == true ? (self.screenConnections[host]?.batchSize.limit ?? 2) : ids.count)
                     if !due.isEmpty {
                         let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
+                        let progress = MonitorReadProgress(responsive: host == .terminal &&
+                            (!approvals.isDisjoint(with: due) || (self.screenConnections[host]?.admissionMisses ?? 0) >= 2))
                         let read = await self.refreshScreenHost(host, reportConnecting:false,
-                            targets: due.compactMap { byID[$0] }, hostTargets: targets, monitoring: true)
-                        if read != nil { refreshPending.subtract(due) }
+                            targets: due.compactMap { byID[$0] }, hostTargets: targets, monitoring: true, progress: progress)
+                        if read != nil {
+                            refreshPending.subtract(due)
+                            refreshPending.formUnion(progress.deferredIDs)
+                        }
                         let finished = ProcessInfo.processInfo.systemUptime
-                        if host == .terminal { rotation.completed(due, started: started, finished: finished) }
+                        if host == .terminal, read != nil {
+                            // Host admission, unrelated work and parsing are not
+                            // evidence that the individual Terminal tab is slow.
+                            let timing = progress.timing(byID[due[0]]?.tty ?? "")
+                            let end = timing.received ?? finished
+                            rotation.completed(due, started: timing.admitted ?? end, finished: end, deferred: progress.deferredIDs)
+                        }
                         for id in due where (self.screenReadAt[id] ?? 0) >= started && finished - started >= (intervals[id] ?? 0) {
                             self.screenReadAt[id] = finished
                         }
@@ -8130,7 +8143,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     @discardableResult
     private func refreshScreenHost(_ host: ScreenHost, reportConnecting: Bool, targets suppliedTargets: [AgentSession]?,
-                                   hostTargets: [AgentSession]? = nil, selectedOnly: Bool = false, monitoring: Bool = false) async -> Bool? {
+                                   hostTargets: [AgentSession]? = nil, selectedOnly: Bool = false, monitoring: Bool = false,
+                                   progress: MonitorReadProgress = MonitorReadProgress()) async -> Bool? {
         let epoch = observationEpoch, connectionID = screenConnections[host]?.connectID
         while !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch,
               let connection = screenConnections[host], connection.enabled, connection.connectID == connectionID,
@@ -8146,6 +8160,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let epochs = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, automationRuntime.epoch($0.id)) })
             if let active = hostScreenReads[host] {
                 let covered = active.connectionID == connectionID && active.selectedOnly == selectedOnly &&
+                    !targets.contains { (codexStatusObserver.reads.requiredAfter($0.id) ?? 0) > active.started } &&
                     requests.allSatisfy { active.targets[$0.key] == $0.value && active.epochs[$0.key] == epochs[$0.key] } &&
                     (!targets.isEmpty || active.targets.isEmpty)
                 let result = await active.task.value
@@ -8156,7 +8171,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 defer { if observationEpoch == epoch { hostScreenReads[host] = nil } }
                 return await performScreenRead(host, connection: connection, adapter: adapter, epoch: epoch,
                                                targets: targets, hostTargets: hostTargets, selectedOnly: selectedOnly,
-                                               reportConnecting: reportConnecting, monitoring: monitoring)
+                                               reportConnecting: reportConnecting, monitoring: monitoring, progress: progress)
             }
             hostScreenReads[host] = HostScreenRead(connectionID: connectionID, selectedOnly: selectedOnly, monitoring: monitoring,
                                                   targets: requests, epochs: epochs, task: task)
@@ -8192,7 +8207,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
 
     private func performScreenRead(_ host: ScreenHost, connection: ScreenConnection, adapter: ScreenHostAdapter,
                                    epoch: UInt64, targets: [AgentSession], hostTargets: [AgentSession]?,
-                                   selectedOnly: Bool, reportConnecting: Bool, monitoring: Bool) async -> Bool? {
+                                   selectedOnly: Bool, reportConnecting: Bool, monitoring: Bool, progress: MonitorReadProgress) async -> Bool? {
         guard !Task.isCancelled, !remoteInputStopped, observationEpoch == epoch,
               screenConnections[host]?.enabled == true, screenConnections[host]?.connectID == connection.connectID else { return nil }
         let automationEpochs = automationRuntime.epochs
@@ -8209,18 +8224,24 @@ private struct ScreenAnalysisStorageKey: Hashable {
         let readStartedAt = Date()
         do {
             let readStartedUptime = ProcessInfo.processInfo.systemUptime
+            var requiredAfter: [String: TimeInterval] = [:]
+            if host == .terminal {
+                for target in targets where target.agent == .codex {
+                    requiredAfter[target.id] = codexStatusObserver.reads.requiredAfter(target.id)
+                }
+            }
             var sharedScreens: [String: TerminalScreen] = [:]
             var sharedDates: [String: Date] = [:]
             let sharedPermission: Bool
             let hasRecentViewerFrame = targets.contains { target in
-                guard let frame = remoteFrames[target.id], !userInputHasPriority(target.id) else { return false }
+                guard requiredAfter[target.id] == nil, let frame = remoteFrames[target.id], !userInputHasPriority(target.id) else { return false }
                 return (0..<0.18).contains(readStartedAt.timeIntervalSince(frame.frame.observedAt))
             }
             if host == .terminal, hasRecentViewerFrame, let target = targets.first, let capture = nativeWindowCapture(for: target) {
                 sharedPermission = try await capture.checkAutomationPermission()
             } else { sharedPermission = false }
             if host == .terminal, sharedPermission {
-                for target in targets where !userInputHasPriority(target.id) {
+                for target in targets where requiredAfter[target.id] == nil && !userInputHasPriority(target.id) {
                     guard let frame = remoteFrames[target.id],
                           frame.generation == remoteGeneration(target, host: host),
                           let read = remoteScreenReads[target.id], !read.task.isCancelled,
@@ -8243,7 +8264,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let viewerDates = sharedDates
             let waitForSlot = !monitoring || connection.admissionMisses >= 2
             let observationStarted = ProcessInfo.processInfo.systemUptime
-            let observation = try await observeTerminalText(requests, host: host, adapter: adapter, source: .monitor, waitForSlot: waitForSlot)
+            let observation = try await observeTerminalText(requests, host: host, adapter: adapter, source: .monitor,
+                                                            waitForSlot: waitForSlot, monitor: progress, requiredAfter: requiredAfter)
             let observationElapsed = ProcessInfo.processInfo.systemUptime - observationStarted
             for id in observation.reused { sharedDates[id] = observation.dates[id] }
             let reusedScreens = sharedScreens, reusedDates = sharedDates
@@ -8302,6 +8324,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                   screenConnections[host]?.connectID == connection.connectID else { return nil }
             let hadTargets = !targets.isEmpty
             let targets = targets.filter { target in
+                // A signal received during this pass has already queued
+                // another refresh. Do not publish its predecessor as current.
+                if host == .terminal, let after = codexStatusObserver.reads.requiredAfter(target.id),
+                   after > readStartedUptime { return false }
                 guard !observation.invalidated.contains(target.id), (automationEpochs[target.id] ?? automationDefaultEpoch) == automationRuntime.epoch(target.id),
                       let current = sessions[target.id], current.phase != .ended,
                       current.pid == target.pid, current.started == target.started,
@@ -8339,15 +8365,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
             unchangedScreenReads[host] = unchanged && !hasLiveViewer
                 ? min(unchangedScreenReads[host, default: 0] + 1, 16) : 0
             for target in targets {
+                if deferred.contains(target.tty) {
+                    progress.deferredIDs.insert(target.id)
+                    unchangedSessionReads[target.id] = 0
+                    continue
+                }
                 screenReadAt[target.id] = readStartedUptime
                 let read = screensByTTY[target.tty] != nil
                 if read {
                     screenReadSucceeded.insert(target.id)
                     lastConfirmedScreenRead[target.id] = readStartedUptime
                     if host == .terminal, target.agent == .codex {
-                        codexStatusObserver.confirmedScreen(target.id, started: readStartedUptime)
+                        let timing = progress.timing(target.tty)
+                        codexStatusObserver.reads.confirm(target.id, selected: progress.selected, started: readStartedUptime,
+                            admitted: timing.admitted, received: timing.received, finished: ProcessInfo.processInfo.systemUptime)
                     }
-                } else if !deferred.contains(target.tty) {
+                } else {
                     screenReadSucceeded.remove(target.id)
                     lastConfirmedScreenRead.removeValue(forKey:target.id)
                 }

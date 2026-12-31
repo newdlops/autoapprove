@@ -67,6 +67,63 @@ package struct CodexStatusEdges {
     }
 }
 
+/// Waiting edges on one tab can overlap. Keep the first time for latency
+/// and the latest for freshness. Neither is authorization to deliver input.
+package struct CodexStatusReads {
+    private struct Pending {
+        let first: TimeInterval
+        let registered: TimeInterval
+        var after: TimeInterval
+    }
+    private var pending: [String: Pending] = [:]
+    private var confirmed = 0, withdrawn = 0, coalesced = 0
+    private var lastMS = 0, maxMS = 0
+    private var last: [String: Int] = [:], longest: [String: Int] = [:]
+
+    package init() {}
+    package func requiredAfter(_ id: String) -> TimeInterval? { pending[id]?.after }
+
+    package mutating func request(_ id: String, received: TimeInterval, registered: TimeInterval) {
+        if let previous = pending[id] {
+            pending[id]?.after = max(previous.after, received)
+            coalesced += 1
+        } else {
+            pending[id] = Pending(first: received, registered: registered, after: received)
+        }
+    }
+
+    package mutating func clear(_ id: String) {
+        if pending.removeValue(forKey: id) != nil { withdrawn += 1 }
+    }
+
+    package mutating func confirm(_ id: String, selected: TimeInterval, started: TimeInterval,
+                                  admitted: TimeInterval?, received: TimeInterval?, finished: TimeInterval) {
+        guard let edge = pending[id], started >= edge.after else { return }
+        pending.removeValue(forKey: id)
+        confirmed += 1
+        func ms(_ seconds: TimeInterval) -> Int { Int(max(0, seconds) * 1000) }
+        lastMS = ms(finished - edge.first)
+        let selection = max(edge.registered, min(selected, started))
+        last = ["registerMS": ms(edge.registered - edge.first), "scheduleMS": ms(selection - edge.registered)]
+        if let admitted, let received, admitted >= selection, received >= admitted {
+            last["admissionMS"] = ms(admitted - selection)
+            last["hostMS"] = ms(received - admitted)
+            last["afterFrameMS"] = ms(finished - received)
+        } else {
+            // Shared viewer reads have no per-TTY monitor callback.
+            last["sharedReadMS"] = ms(finished - selection)
+        }
+        if lastMS >= maxMS { maxMS = lastMS; longest = last }
+    }
+
+    package func diagnostics(now: TimeInterval) -> [String: Any] {
+        ["screenReads": confirmed, "lastScreenReadMS": lastMS, "maxScreenReadMS": maxMS,
+         "lastReadStages": last, "longestReadStages": longest, "pendingReads": pending.count,
+         "oldestPendingMS": Int(max(0, now - (pending.values.map(\.first).min() ?? now)) * 1000),
+         "withdrawnReads": withdrawn, "mergedWakeups": coalesced]
+    }
+}
+
 /// A single passive connection per live Codex home, independent of window
 /// visibility. The ordinary screen and subtree polls also run during reconnect.
 @MainActor final class CodexStatusObserver {
@@ -84,28 +141,17 @@ package struct CodexStatusEdges {
     private var subscriptions: [String: Subscription] = [:]
     private var connected: [String: Set<Target>] = [:]
     private var recheckAfter: [String: TimeInterval] = [:]
-    private var pendingReads: [String: TimeInterval] = [:]
-    private var confirmedReads = 0
-    private var lastReadMS = 0
-    private var maxReadMS = 0
+    var reads = CodexStatusReads()
+    private var lateEvents = 0
     private var wakes = 0
     private var disconnects = 0
     var diagnostics: JSONObject {
-        ["servers": subscriptions.count, "connected": connected.count,
+        var result = reads.diagnostics(now: ProcessInfo.processInfo.systemUptime)
+        result.merge(["servers": subscriptions.count, "connected": connected.count,
          "targets": subscriptions.values.reduce(0) { $0 + $1.targets.count },
          "verifiedTargets": connected.values.reduce(0) { $0 + $1.count },
-         "wakeups": wakes, "disconnects": disconnects, "screenReads": confirmedReads,
-         "lastScreenReadMS": lastReadMS, "maxScreenReadMS": maxReadMS]
-    }
-
-    // Count only successful reads started after the signal. This measures
-    // end-to-end read latency, not whether a prompt was present or approved.
-    func confirmedScreen(_ id: String, started: TimeInterval) {
-        guard let since = pendingReads[id], started >= since else { return }
-        pendingReads.removeValue(forKey: id)
-        confirmedReads += 1
-        lastReadMS = Int((ProcessInfo.processInfo.systemUptime - since) * 1000)
-        maxReadMS = max(maxReadMS, lastReadMS)
+         "wakeups": wakes, "disconnects": disconnects, "lateEvents": lateEvents]) { _, new in new }
+        return result
     }
 
     private nonisolated static func open(_ home: String, targets: Set<Target>) throws -> (AsyncStream<CodexStatusEvent>, Set<Target>) {
@@ -147,7 +193,13 @@ package struct CodexStatusEdges {
                         var edges = CodexStatusEdges()
                         for await event in events {
                             guard !Task.isCancelled, let engine, let self else { return }
-                            guard (0..<3).contains(ProcessInfo.processInfo.systemUptime - event.uptime) else { continue }
+                            let late = !(0..<3).contains(ProcessInfo.processInfo.systemUptime - event.uptime)
+                            if late {
+                                self.lateEvents += 1
+                                // A late clear still retires a recorded edge. Dropping it
+                                // would suppress the next wait on this same connection.
+                                guard event.state == .clear else { continue }
+                            }
                             var owners: [UUID: Set<String>] = [:]
                             for member in verified {
                                 guard let current = engine.sessions[member.sessionID], engine.statusTarget(current) == member else { continue }
@@ -159,8 +211,11 @@ package struct CodexStatusEdges {
                                 }
                             }
                             guard let id = edges.changed(event, owners: owners) else { continue }
+                            if event.state == .waiting {
+                                self.reads.request(id, received: event.uptime, registered: ProcessInfo.processInfo.systemUptime)
+                            } else { self.reads.clear(id) }
+                            guard !late else { continue }
                             self.wakes += 1
-                            self.pendingReads[id] = event.state == .waiting ? event.uptime : nil
                             engine.codexStatusChanged(id, event: event)
                         }
                     } catch { /* The periodic readers remain available. */ }
@@ -179,7 +234,7 @@ package struct CodexStatusEdges {
     private func removeConnection(_ home: String) {
         recheckAfter.removeValue(forKey: home)
         guard let members = connected.removeValue(forKey: home) else { return }
-        for member in members { pendingReads.removeValue(forKey: member.sessionID) }
+        for member in members { reads.clear(member.sessionID) }
     }
 
     deinit { for item in subscriptions.values { item.task.cancel() } }
