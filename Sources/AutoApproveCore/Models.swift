@@ -139,6 +139,8 @@ public struct AgentSession: Identifiable, Codable, Equatable {
     public var codexQuestionsObservedAt: Date?
     public var codexQuestionsError: String?
     public var codexApprovalBinding: CodexApprovalBinding?
+    public var codexApprovalMonitoring: Bool?
+    public var codexApprovalConflict: Bool?
     public var codexActivity: CodexActivitySnapshot?
     public var completion: WorkCompletion?
     public var completionError: String?
@@ -176,7 +178,7 @@ public struct AgentSession: Identifiable, Codable, Equatable {
         return isMonitoring ? "대기 중 · 모니터링" : phase.title
     }
     public var needsReview: Bool { (interruption?.needsAttention == true && interruption?.acknowledgedAt == nil) || (phase != .ended && (osPermissionWaiting==true || phase == .approval || phase == .input || questions.contains { $0.needsAnswer || $0.reply?.phase == .sending })) }
-    public var canApprove: Bool { agent != .shell && phase != .ended && (channel != .none || backgroundChildren.contains(where: \.canApprove)) }
+    public var canApprove: Bool { agent != .shell && phase != .ended && codexApprovalConflict != true && (codexApprovalMonitoring == true || channel != .none || backgroundChildren.contains(where: \.canApprove)) }
     public var automaticWaitingForConnection: Bool { automatic && !canApprove && phase != .ended }
     public var canReveal: Bool {
         phase != .ended && (terminal == .terminal || terminal == .iterm || (terminal == .orca && orcaHandle != nil)
@@ -231,6 +233,21 @@ public struct AuditContext: Codable, Equatable {
 
 public enum AuditResult: String, CaseIterable, Codable {
     case delivered, review, manual, queued
+    static let outcomes: [AuditResult: [String]] = [
+        .delivered: ["승인 전달", "승인 입력 전달", "질문 응답 전달", "이어서 진행 요청 전달", "웹 입력 전달",
+                     "시스템 변경 거절 · 안전한 대안 안내 전달 확인", "안전한 대안 안내 전달 확인", "시스템 변경 거절 입력 전달",
+                     "서버 승인 확인", "시스템 변경 거절 확인"],
+        .manual: ["터미널에서 확인"],
+        .queued: ["답변 대기열 등록", "답변 원본 터미널 전달"]
+    ]
+    static let byOutcome = Dictionary(uniqueKeysWithValues: outcomes.flatMap { category, values in
+        values.map { ($0, category) }
+    })
+    func predicate(_ field: String) -> String {
+        let values = Self.outcomes[self] ?? Self.byOutcome.keys.sorted()
+        let list = values.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }.joined(separator: ",")
+        return field + (self == .review ? " NOT IN (" : " IN (") + list + ")"
+    }
     public var title: String {
         switch self { case .delivered: return "응답 전달"; case .review: return "확인 필요"; case .manual: return "터미널 응답"; case .queued: return "전달 대기" }
     }
@@ -249,12 +266,7 @@ public struct AuditEvent: Identifiable, Codable, Equatable {
     public var request: String?
     public var answer: String?
     public var guardDecision: SystemCommandRisk?
-    public var result: AuditResult {
-        if ["승인 전달", "승인 입력 전달", "질문 응답 전달", "이어서 진행 요청 전달", "웹 입력 전달", "시스템 변경 거절 · 안전한 대안 안내 전달 확인", "안전한 대안 안내 전달 확인", "시스템 변경 거절 입력 전달"].contains(outcome) { return .delivered }
-        if outcome == "터미널에서 확인" { return .manual }
-        if outcome == "답변 대기열 등록" || outcome == "답변 원본 터미널 전달" { return .queued }
-        return .review
-    }
+    public var result: AuditResult { AuditResult.byOutcome[outcome] ?? .review }
     public var requestText: String { request ?? summary }
     public init(sessionID: String, summary: String, outcome: String, source: String, context: AuditContext? = nil, tool: String? = nil, request: String? = nil, answer: String? = nil) {
         self.sessionID = sessionID; self.summary = summary; self.outcome = outcome; self.source = source
@@ -262,9 +274,21 @@ public struct AuditEvent: Identifiable, Codable, Equatable {
     }
 }
 
+public struct AuditCursor: Equatable, Sendable {
+    let date: Double
+    let id: String
+    public init(_ event: AuditEvent) {
+        date = event.date.timeIntervalSince1970
+        id = event.id
+    }
+    init(date: Double, id: String) { self.date = date; self.id = id }
+}
+
 public struct AuditPage {
     public var events: [AuditEvent]
     public var total: Int
+    public var totalIsExact = true
+    public var last: AuditCursor?
 }
 
 public struct ConnectionHealth: Codable, Equatable {

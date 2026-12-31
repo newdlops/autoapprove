@@ -42,6 +42,7 @@ extension ApprovalEngine {
         let pid = (payload["agentPID"] as? NSNumber)?.int32Value ?? 0
         let started = payload["agentStarted"] as? String ?? ""
         let key = pid > 0 && !started.isEmpty ? "process:\(pid):\(started)" : "claude:\(providerID)"
+        guard event == "SessionStart" || !retiredProviderEvent(key, providerID) else { return [:] }
         // A new child may call its hook before the polling loop has discovered it.
         var lineageVerified = true
         if pid > 0, !records.contains(where: { $0.key == key }) || claudeParents[key] != nil || sessions[key]?.terminal == .claudeBackground {
@@ -67,6 +68,9 @@ extension ApprovalEngine {
            !isBackgroundGroupSession(session) {
             let home = TerminalProfileExecutionSettingsReader.home(for: .claude, environment: ProcessEnvironment.read(record) ?? [:])
             autosaveClearedConversation(.init(session: session, conversationID: providerID, providerHome: home), previous: [before])
+        }
+        if event == "SessionStart", lineageVerified {
+            noteProviderTransition(key, previous: session.providerID ?? groupConversationStarts[key]?.id, current: providerID)
         }
         session.providerID = providerID; session.lastActivity = Date()
         // A hook owns this session now; any queued screen approval is obsolete.
@@ -358,6 +362,14 @@ extension ApprovalEngine {
     /// hash the complete tool input just to establish the same identity again.
     func handleClaudeHook(_ envelope: ClaudeHookEnvelope, at now: Date) throws -> JSONObject {
         guard envelope.expiresAt > now else { return bridgeResponse([:]) }
+        if envelope.event != "SessionStart", let id = envelope.payload["session_id"] as? String,
+           retiredProviderEvent(envelope.sessionID, id) {
+            if liveClaudeHooks[envelope.id]?.receipt.fingerprint == envelope.fingerprint { removeLiveClaudeHook(envelope.id) }
+            if ["PreToolUse", "PermissionRequest"].contains(envelope.event) {
+                return bridgeResponse(SystemCommandRisk.denial(event: envelope.event, message: "종료된 대화의 요청입니다."))
+            }
+            return bridgeResponse([:])
+        }
         // A live receipt is authoritative within this process: every in-process
         // write updates it before notifying the waiter. Avoid a SQLite read and
         // JSON decode on each helper retry; restart recovery still reads below.

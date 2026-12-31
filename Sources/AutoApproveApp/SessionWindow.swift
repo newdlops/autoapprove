@@ -933,7 +933,7 @@ struct PhaseLabel: View {
     let session: AgentSession
     var highlighted = false
     var body: some View {
-        Label(session.automaticWaitingForConnection ? "연결 필요 · 자동 승인 대기" : session.phaseTitle, systemImage: symbol).foregroundStyle(highlighted ? Color.primary : color)
+        Label(session.automaticWaitingForConnection ? (session.codexApprovalConflict == true ? "현재 대화 확인 필요" : "연결 필요 · 자동 승인 대기") : session.phaseTitle, systemImage: symbol).foregroundStyle(highlighted ? Color.primary : color)
             .help(AppHelp.phase(session))
     }
     private var symbol: String {
@@ -1116,10 +1116,14 @@ private struct SessionDetail: View {
                             Text("이 터미널의 백그라운드 \(session.backgroundChildren.count)개에도 같은 자동 승인 설정이 적용됩니다.")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        Label(session.channel == .none && session.canApprove ? "백그라운드 훅 연결됨" : session.channel.title, systemImage: session.canApprove ? "link" : "link.badge.plus")
+                        Label(session.codexApprovalConflict == true ? "현재 대화 확인 필요" :
+                              session.codexApprovalMonitoring == true ? "Codex 서버 감시 중" :
+                              session.channel == .none && session.canApprove ? "백그라운드 훅 연결됨" : session.channel.title, systemImage: session.canApprove ? "link" : "link.badge.plus")
                             .font(.callout.weight(.medium))
-                            .help(AppHelp.channel(session.channel))
-                        Text(session.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .help(AppHelp.approvalSource(session))
+                        Text(session.codexApprovalConflict == true || (session.codexApprovalMonitoring == true && session.channel == .none) ?
+                             AppHelp.approvalSource(session) : session.detail)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             if let color = session.customization?.color { SessionColorTag(color: color) }
                             Text(session.displayedTerminalTitle)

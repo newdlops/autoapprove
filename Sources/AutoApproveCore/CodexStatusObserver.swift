@@ -48,7 +48,9 @@ package struct CodexStatusEdges {
             if parents.count < 4096 { parents[event.thread] = parent }
             return nil
         case .clear:
-            guard waiting.removeValue(forKey: event.thread) != nil else { return nil }
+            // An owner may have gone away or the child may now belong to another tab.
+            guard let owner = waiting.removeValue(forKey: event.thread), !waiting.values.contains(owner) else { return nil }
+            return owner
         case .waiting:
             guard waiting[event.thread] == nil, waiting.count < 4096 else { return nil }
         }
@@ -56,8 +58,7 @@ package struct CodexStatusEdges {
         while seen.count < 64, seen.insert(cursor).inserted {
             if let candidates = owners[cursor] {
                 guard candidates.count == 1, let owner = candidates.first else { return nil }
-                if event.state == .waiting { waiting[event.thread] = owner }
-                else if waiting.values.contains(owner) { return nil }
+                waiting[event.thread] = owner
                 return owner
             }
             guard let parent = parents[cursor] else { return nil }
@@ -141,6 +142,7 @@ package struct CodexStatusReads {
     private var subscriptions: [String: Subscription] = [:]
     private var connected: [String: Set<Target>] = [:]
     private var recheckAfter: [String: TimeInterval] = [:]
+    func verifies(_ target: Target) -> Bool { connected[target.home]?.contains(target) == true }
     var reads = CodexStatusReads()
     private var lateEvents = 0
     private var wakes = 0

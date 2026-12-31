@@ -32,8 +32,9 @@ public enum MCPToolProfile: String {
 }
 
 public enum AutoApproveMCPServer {
-    public static var tools: [JSONObject] { toolSchema }
-    private static let toolSchema: [JSONObject] = {
+    // Schema objects are temporary. An idle stdio connection retains only
+    // the names and dispatch policy, not a second copy of every property tree.
+    public static var tools: [JSONObject] {
         let string: JSONObject = ["type": "string"]
         let ids: JSONObject = ["type": "array", "items": string, "uniqueItems": true, "maxItems": 32]
         let timeout: JSONObject = ["type": "integer", "minimum": 1, "maximum": 604800]
@@ -131,7 +132,7 @@ public enum AutoApproveMCPServer {
                  ["title": string, "scope": ["type": "string", "enum": ["display", "window"]], "sourceID": ["type": "integer", "minimum": 1], "durationSeconds": ["type": "integer", "minimum": 30, "maximum": 900]]),
             tool("stop_screen_share", "이 MCP 연결에서 시작한 화면 공유를 종료하고 보관한 이미지를 폐기합니다.", ["shareID": string], ["shareID"])
         ] + desktopTools(string: string, tool: tool)
-    }()
+    }
     /// Background desktop control shared by every agent. None of these tools
     /// activates an app, moves the pointer or changes the user's keyboard focus.
     private static func desktopTools(string: JSONObject, tool: (String, String, JSONObject, [String], Bool, Bool) -> JSONObject) -> [JSONObject] {
@@ -177,7 +178,7 @@ public enum AutoApproveMCPServer {
         case "tools/call":
             do {
                 guard let params = message["params"] as? JSONObject, let name = params["name"] as? String,
-                      profile.allows(name), tools.contains(where: { $0["name"] as? String == name }) else { throw AppError.message("지원하지 않는 MCP 도구입니다.") }
+                      profile.allows(name), toolPolicy[name] != nil else { throw AppError.message("지원하지 않는 MCP 도구입니다.") }
                 var value = try call(name, params["arguments"] as? JSONObject ?? [:])
                 // A window capture is returned as an image block, not as base64 text.
                 let image = value.removeValue(forKey: "image") as? JSONObject
@@ -191,10 +192,43 @@ public enum AutoApproveMCPServer {
         default: return ["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found"]]
         }
     }
-    private static let queryTools = Set(Self.tools.compactMap { tool -> String? in
-            guard (tool["annotations"] as? JSONObject)?["readOnlyHint"] as? Bool == true else { return nil }
-            return tool["name"] as? String
-        }).union(["get_group_status"])
+    private static let toolPolicy: [String: Bool] = Dictionary(uniqueKeysWithValues: tools.compactMap { tool in
+        guard let name = tool["name"] as? String else { return nil }
+        return (name, name == "get_group_status" || (tool["annotations"] as? JSONObject)?["readOnlyHint"] as? Bool == true)
+    })
+
+    /// The ID namespace is local to stdin. An EOF can also be a half-close
+    /// after one batch, so finish admitted work and drop overflow reads only.
+    private final class Calls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var live = Set<String>()
+        private var cancelled = Set<String>()
+        private var reads = Set<String>()
+        private var queued = Set<String>()
+        func insert(_ id: String, query: Bool) -> Bool {
+            lock.withLock {
+                guard live.insert(id).inserted else { return false }
+                if query {
+                    if reads.count >= 4 { queued.insert(id) }
+                    reads.insert(id)
+                }
+                return true
+            }
+        }
+        func begin(_ id: String) -> Bool {
+            lock.withLock { queued.remove(id); return live.contains(id) && !cancelled.contains(id) }
+        }
+        func finish(_ id: String) -> Bool {
+            lock.withLock {
+                queued.remove(id)
+                reads.remove(id)
+                return live.remove(id) != nil && cancelled.remove(id) == nil
+            }
+        }
+        func cancel(_ id: String) { lock.withLock { if live.contains(id) { cancelled.insert(id) } } }
+        func close() { lock.withLock { cancelled.formUnion(queued) } }
+        func active(_ id: String) -> Bool { lock.withLock { live.contains(id) && !cancelled.contains(id) } }
+    }
     private static let groupTools: Set<String> = ["wait_group_dependencies", "update_group_wait", "complete_group_task", "get_session_groups", "get_group_status", "get_group_topology", "set_group_relationship", "manage_group_subgroup", "assign_group_task", "assign_group_tasks", "list_group_background_jobs","stop_group_background_job","watch_group_events","explain_group_delivery","get_group_member_goal","manage_group_member_goal","manage_group_task","retry_group_submission","replace_group_task","clear_group_composer","interrupt_group_task","interrupt_group_member", "manage_group_inbox", "cancel_group_messages", "set_group_message_priority", "answer_group_question", "reconnect_group_member", "send_group_message", "ask_group_question", "reply_group_question", "get_group_messages", "get_group_member_terminal", "ack_group_messages", "clear_session_group", "clear_group_member", "set_group_member_title", "set_group_member_tab_color", "get_group_clear_status"]
 
     final class ParentContext {
@@ -245,7 +279,8 @@ public enum AutoApproveMCPServer {
         queries.name = "autoapprove.mcp.queries"; queries.maxConcurrentOperationCount = 4
         let slots = DispatchSemaphore(value: 16), output = NSLock()
         func reply(_ value: JSONObject) { output.lock(); defer { output.unlock() }; write(value) }
-        defer { tools.sync {}; queries.waitUntilAllOperationsAreFinished() }
+        let calls = Calls()
+        defer { calls.close(); tools.sync {}; queries.waitUntilAllOperationsAreFinished() }
         var reportedInitialization = false
         let input = MCPInputReader(descriptor: STDIN_FILENO)
         while autoreleasepool(invoking: { () -> Bool in
@@ -265,8 +300,17 @@ public enum AutoApproveMCPServer {
                         "tool": "connection_initialized", "owner": owner, "parentPID": Int(parent)]], timeout: 3)
                 }
             }
+            if message["method"] as? String == "notifications/cancelled", message["id"] == nil,
+               message["jsonrpc"] as? String == "2.0", let params = message["params"] as? JSONObject,
+               let id = params["requestId"].flatMap(CodexQueueConnection.requestKey) {
+                calls.cancel(id)
+                return true
+            }
+            let requestID = message["id"].flatMap(CodexQueueConnection.requestKey)
+            let isCall = message["method"] as? String == "tools/call" && message["id"] != nil
             let handle = {
-            if let value = response(message, profile: profile, call: { tool, arguments in
+            if isCall, let key = requestID, !calls.begin(key) { _ = calls.finish(key); return }
+            let value = response(message, profile: profile, call: { tool, arguments in
                 if tool == "desktop_chrome" {
                     var command = arguments
                     let thread = try CodexGroupIdentity.conversationID(in: message)
@@ -314,16 +358,26 @@ public enum AutoApproveMCPServer {
                         if groupTool { params["agentKind"] = agent.agent?.rawValue }
                     }
                 }
-                return try MCPBridgeClient.request(path: paths.socket, message: ["method": "mcp", "params": params], timeout: tool == "assign_group_tasks" ? 300 : groupTool ? 60 : 20)
-            }) { reply(value) }
+                return try MCPBridgeClient.request(path: paths.socket, message: ["method": "mcp", "params": params],
+                    timeout: tool == "assign_group_tasks" ? 300 : groupTool ? 60 : 20,
+                    cancelled: { requestID.map { !calls.active($0) } ?? false })
+            })
+            if isCall, let key = requestID, !calls.finish(key) { return }
+            if let value { reply(value) }
             }
-            if message["method"] as? String == "tools/call", message["id"] != nil {
+            if isCall {
                 guard slots.wait(timeout: .now()) == .success else {
                     reply(["jsonrpc": "2.0", "id": message["id"]!, "error": ["code": -32000, "message": "MCP 도구 요청이 많습니다. 진행 중인 요청의 결과를 확인한 뒤 다시 시도해주세요."]])
                     return true
                 }
                 let name = (message["params"] as? JSONObject)?["name"] as? String ?? ""
-                if queryTools.contains(name) {
+                let query = toolPolicy[name] == true
+                guard let requestID, calls.insert(requestID, query: query) else {
+                    slots.signal()
+                    reply(["jsonrpc": "2.0", "id": message["id"]!, "error": ["code": -32600, "message": "Invalid or duplicate request id"]])
+                    return true
+                }
+                if query {
                     queries.addOperation { defer { slots.signal() }; autoreleasepool { handle() } }
                 } else {
                     tools.async { defer { slots.signal() }; autoreleasepool { handle() } }

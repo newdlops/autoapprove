@@ -59,7 +59,12 @@ private final class CodexDirectoryIndex: @unchecked Sendable {
     private let inventoryLock = NSLock()
     private let namesLock = NSLock()
     private var inventories: [String: Result<[String], Error>] = [:]
-    private var names: [CodexConversationScope: CodexGroupNamedConversation.Names] = [:]
+    private final class Lookup {
+        let lock = NSLock()
+        var complete = false
+        var value: CodexGroupNamedConversation.Names?
+    }
+    private var names: [CodexConversationScope: Lookup] = [:]
 
     func sharingIndex(_ reader: CodexSessionDirectoryReader) -> CodexSessionDirectoryReader {
         var copy = reader
@@ -71,11 +76,17 @@ private final class CodexDirectoryIndex: @unchecked Sendable {
             }
         }
         copy.names = { scope in
-            self.namesLock.withLock {
-                if let names = self.names[scope] { return names }
-                let names = reader.names(scope)
-                self.names[scope] = names
-                return names
+            let lookup = self.namesLock.withLock {
+                let value = self.names[scope] ?? Lookup()
+                self.names[scope] = value
+                return value
+            }
+            return lookup.lock.withLock {
+                if !lookup.complete {
+                    lookup.value = reader.names(scope)
+                    lookup.complete = true
+                }
+                return lookup.value
             }
         }
         return copy
@@ -111,7 +122,8 @@ struct CodexSessionDirectoryReader {
 
     func observe(_ session: AgentSession, home: String, tab: UUID?, observed: UUID?,
                  saved: CodexSessionDirectory?, resume: UUID?) -> CodexDirectoryObservation? {
-        guard let title = session.terminalTitle, !title.isEmpty, TerminalProfileEntry.path(home),
+        let title = session.terminalTitle ?? ""
+        guard !title.isEmpty || observed != nil, TerminalProfileEntry.path(home),
               connected(session.pid, home) else { return nil }
         if let saved, !saved.matches(session, home: home, tab: tab), observed == nil { return nil }
         let previous = saved.flatMap { $0.matches(session, home: home, tab: tab) ? $0 : nil }
@@ -136,10 +148,17 @@ struct CodexSessionDirectoryReader {
         // The TUI's original directory and the thread's current cwd can be
         // completely unrelated. Look up the UUID before checking the folder.
         guard let thread = read(home, uuid), CodexQueueTransport.matchesThread(thread, id: uuid, expectedDirectory: nil),
-              let cwd = thread["cwd"] as? String, let name = thread["name"] as? String,
-              CodexGroupNamedConversation.labels(title: title, cwd: cwd).contains(CodexGroupNamedConversation.rendered(name)),
-              names(.init(home: home, cwd: cwd))?.lookup(title: title, cwd: cwd, resumed: id,
-                                                        loadedIDs: { try loaded(home) }) == uuid else { return nil }
+              let cwd = thread["cwd"] as? String, TerminalProfileEntry.path(cwd) else { return nil }
+        if observed == id && CodexProfileConversationBinding.terminalName(title, cwd: cwd) == nil {
+            // A direct process or matched MCP receipt and the connected server
+            // establish identity without a visible title. Reject unloaded roots.
+            guard (try? loaded(home).contains(where: { UUID(uuidString: $0) == id })) == true else { return nil }
+        } else {
+            guard let name = thread["name"] as? String,
+                  CodexGroupNamedConversation.labels(title: title, cwd: cwd).contains(CodexGroupNamedConversation.rendered(name)),
+                  names(.init(home: home, cwd: cwd))?.lookup(title: title, cwd: cwd, resumed: id,
+                                                            loadedIDs: { try loaded(home) }) == uuid else { return nil }
+        }
         let directory = CodexSessionDirectory(tty: session.tty, terminal: session.terminal, tab: tab, home: home, id: id, cwd: cwd)
         return CodexDirectoryObservation(directory, runtime: session.id, thread: thread)
     }
@@ -196,8 +215,10 @@ extension ApprovalEngine {
               !pendingMCP || groupMCPIdentity(for: row.session, home: home)?.conversationID == proof.id,
               row.conversationID.map({ UUID(uuidString: $0) == proof.id }) ?? true,
               row.session.codexApprovalBinding?.threadID == original.codexApprovalBinding?.threadID,
-              let label = CodexProfileConversationBinding.terminalName(original.terminalTitle, cwd: proof.cwd),
-              label == CodexProfileConversationBinding.terminalName(row.session.terminalTitle, cwd: proof.cwd)
+              original.terminalTitle == row.session.terminalTitle ||
+                (CodexProfileConversationBinding.terminalName(original.terminalTitle, cwd: proof.cwd) != nil &&
+                 CodexProfileConversationBinding.terminalName(original.terminalTitle, cwd: proof.cwd) ==
+                 CodexProfileConversationBinding.terminalName(row.session.terminalTitle, cwd: proof.cwd))
         else { row.codexDirectory = nil; return }
         row.conversationID = proof.id.uuidString.lowercased()
     }
@@ -209,7 +230,7 @@ extension ApprovalEngine {
         let inputs = rows.compactMap { row, environment -> (AgentSession, ProcessRecord, String, UUID?, UUID?)? in
             let session = row.session
             guard session.agent == .codex, [.terminal, .iterm].contains(session.terminal),
-                  session.terminalTitle != nil, !row.providerIdentityAmbiguous, let home = row.providerHome,
+                  !row.providerIdentityAmbiguous, let home = row.providerHome,
                   home == (processHomes.map { $0[session.id] } ?? CodexGroupIdentity.home(environment: environment)),
                   let process = records[session.pid],
                   process.key == session.id else { return nil }

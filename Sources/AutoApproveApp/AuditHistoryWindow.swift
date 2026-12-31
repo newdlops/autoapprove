@@ -17,6 +17,11 @@ private struct AuditHistoryRefresh: Equatable {
     @State private var events: [AuditEvent] = []
     @State private var selectedID: String?
     @State private var total = 0
+    @State private var totalIsExact = true
+    @State private var cursors: [Int: AuditCursor] = [:]
+    @State private var refreshTask: Task<Void, Never>?
+    @State private var appliedQuery: String?
+    private var countLabel: String { totalIsExact ? "\(total)건" : "\(total - 1)건 초과" }
     @State private var offset = 0
     @State private var through = Date()
     @State private var loading = true
@@ -45,7 +50,13 @@ private struct AuditHistoryRefresh: Equatable {
                         Text("승인 내역").font(.title2.weight(.semibold))
                         Spacer()
                         if loading { ProgressView().controlSize(.small).accessibilityLabel("내역 불러오는 중").help("저장된 승인 내역을 불러오고 있습니다.") }
-                        Text("\(total)건").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        if totalIsExact {
+                            Text(countLabel).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        } else {
+                            Button(countLabel) { request(offset, countTotal: true) }
+                                .buttonStyle(.link).font(.callout.monospacedDigit()).disabled(loading)
+                                .accessibilityLabel("전체 건수 확인").help("현재 검색 조건의 전체 건수를 확인합니다.")
+                        }
                     }.padding(.top, 20)
                     TextField("프로젝트, 명령, 도구, TTY 검색", text: $search)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("승인 내역 검색")
@@ -87,12 +98,12 @@ private struct AuditHistoryRefresh: Equatable {
                     }
                     Divider()
                     HStack {
-                        Text(total == 0 ? "0건" : "\(offset + 1)–\(offset + events.count) / \(total)건")
+                        Text(total == 0 ? "0건" : "\(offset + 1)–\(offset + events.count) / \(countLabel)")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
-                        Button("이전") { Task { await load(at: max(0, offset - 100)) } }.disabled(loading || offset == 0)
+                        Button("이전") { request(max(0, offset - 100)) }.disabled(loading || offset == 0)
                             .help(loading ? "승인 내역을 불러오고 있습니다." : (offset == 0 ? "가장 최근 내역을 보고 있습니다." : "현재 페이지보다 최근인 내역을 최대 100건 표시합니다."))
-                        Button("다음") { Task { await load(at: offset + 100) } }.disabled(loading || offset + events.count >= total)
+                        Button("다음") { request(offset + 100) }.disabled(loading || offset + events.count >= total)
                             .help(loading ? "승인 내역을 불러오고 있습니다." : (offset + events.count >= total ? "더 오래된 내역이 없습니다." : "더 오래된 내역을 최대 100건 표시합니다."))
                     }.controlSize(.small).padding(.bottom, 12)
                 }.padding(.horizontal, 16).frame(minWidth: 300, idealWidth: 380, maxWidth: 480)
@@ -110,12 +121,12 @@ private struct AuditHistoryRefresh: Equatable {
                 .map { _ in () }.eraseToAnyPublisher()
         ])
         .onChange(of: viewUpdates.isVisible) { _, visible in
-            guard visible else { return }
+            guard visible else { refreshTask?.cancel(); return }
             if hasBeenVisible {
                 if offset == 0 { reload() }
                 else {
                     hasNew = hasNew || engine.snapshot.events.contains { $0.date > through }
-                    Task { await load(at: offset) }
+                    request(offset)
                 }
             } else { hasBeenVisible = true }
         }
@@ -123,13 +134,15 @@ private struct AuditHistoryRefresh: Equatable {
             Button { reload() } label: { Label("새로고침", systemImage: "arrow.clockwise") }.disabled(loading).keyboardShortcut("r")
                 .help(loading ? "승인 내역을 불러오고 있습니다." : "최신 내역을 다시 불러오고 첫 페이지로 돌아갑니다. ⌘R")
         }
-        .task(id: queryKey) {
-            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
-            through = Date(); await load(at: 0)
-        }
-        .onChange(of: engine.snapshot.events) { _, _ in
+        .task(id: queryKey) { request(0, debounce: true) }
+        .onDisappear { refreshTask?.cancel() }
+        .onChange(of: engine.snapshot.events) { old, new in
             guard viewUpdates.isVisible else { return }
-            if offset == 0 { reload() } else { hasNew = true }
+            guard offset == 0, search.isEmpty else { hasNew = true; return }
+            if !mergeRecent(previous: old, current: new) {
+                if loading { hasNew = true }
+                else { request(0, debounce: true) }
+            }
         }
         .onChange(of: selectedID) { _, _ in copied = false }
     }
@@ -176,13 +189,53 @@ private struct AuditHistoryRefresh: Equatable {
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }.background(Color(nsColor: .textBackgroundColor))
     }
-    private func reload() { through = Date(); hasNew = false; Task { await load(at: 0) } }
-    @MainActor private func load(at newOffset: Int) async {
+    // Keep the query and its pagination boundary stable. A replacement of
+    // an old receipt may remove a match, so ask SQLite to fill the gap.
+    @MainActor private func mergeRecent(previous: [AuditEvent], current: [AuditEvent]) -> Bool {
+        guard !loading, appliedQuery == queryKey, error == nil, search.isEmpty,
+              !previous.isEmpty, let first = previous.first,
+              let boundary = current.firstIndex(where: { $0.id == first.id }) else { return false }
+        let known = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
+        guard current[boundary...].allSatisfy({ known[$0.id] == $0 }) else { return false }
+        let added = current.prefix(boundary)
+        guard added.allSatisfy({ $0.date > through && known[$0.id] == nil }) else { return false }
+        let index = Dictionary(grouping: added, by: \.result)
+        let matches = filter.map { index[$0] ?? [] } ?? Array(added)
+        through = max(through, added.map(\.date).max() ?? through)
+        if matches.isEmpty { return true }
+        events = Array((matches + events).sorted {
+            $0.date == $1.date ? $0.id > $1.id : $0.date > $1.date
+        }.prefix(100))
+        cursors.removeAll()
+        if let last = events.last { cursors[100] = AuditCursor(last) }
+        if totalIsExact { total += matches.count }
+        if !events.contains(where: { $0.id == selectedID }) { selectedID = events.first?.id }
+        return true
+    }
+
+    @MainActor private func reload() { request(0) }
+    @MainActor private func request(_ newOffset: Int, debounce: Bool = false, countTotal: Bool = false) {
+        refreshTask?.cancel()
+        refreshTask = Task {
+            if debounce { try? await Task.sleep(for: .milliseconds(180)) }
+            guard !Task.isCancelled else { return }
+            if newOffset == 0 && !countTotal { through = Date(); hasNew = false; cursors.removeAll() }
+            await load(at: newOffset, countTotal: countTotal)
+        }
+    }
+
+    @MainActor private func load(at newOffset: Int, countTotal: Bool) async {
         let token = UUID(); requestID = token; loading = true
         defer { if requestID == token { loading = false } }
         do {
-            let page = try await engine.auditHistory(search: search, result: filter, through: through, offset: newOffset)
-            guard requestID == token, !Task.isCancelled else { return }
+            let key = queryKey
+            let page = try await engine.auditHistory(search: search, result: filter, through: through, offset: newOffset,
+                                                     before: cursors[newOffset], countTotal: countTotal)
+            guard requestID == token, !Task.isCancelled, queryKey == key else { return }
+            appliedQuery = key
+            totalIsExact = page.totalIsExact
+            cursors[newOffset + 100] = page.last
+            if hasNew, newOffset == 0, search.isEmpty, !countTotal { request(0, debounce: true) }
             events = page.events; total = page.total; offset = newOffset; error = nil
             if !events.contains(where: { $0.id == selectedID }) { selectedID = events.first?.id }
         } catch {

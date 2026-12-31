@@ -1129,6 +1129,13 @@ func expectThrows<T>(_ operation: @autoclosure () throws -> T) throws {
         ]
 #if DEBUG
         cases.insert(contentsOf: [
+            ("Session reliability: passive observation, pinned and automatic roots", tests.testIsolatedConversationTransitions),
+            ("Session reliability: consecutive approvals and original waiting owner", tests.testApprovalContinuityAndOwnership),
+            ("Session reliability: loaded process evidence without a title", tests.testBackgroundIDWithoutTitle),
+            ("Session reliability: chronological audit cursor and matching filters", tests.testAuditClassificationAndSeek),
+            ("Session reliability: late Claude and Antigravity callbacks remain retired", tests.testRetiredProviderHooks),
+            ("Session reliability: a fresh wake skips older flights", tests.testWakeSkipsOldFlight),
+            ("Session reliability: shared budget and cancellation", tests.testMetadataBudgetAndCancellation),
             ("Automation IPC: hidden Terminal tabs keep exact routing when moved or closed", tests.testTerminalDirectoryRouting),
             ("Session profiles: grouped identity reads proceed during a delayed tab inventory", tests.testHiddenTabObservation),
             ("Session directory changes: overlap, independent cancellation and fresh verification", tests.testSharedMetadataReads),

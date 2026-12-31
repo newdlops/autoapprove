@@ -24,7 +24,32 @@ import Foundation
     private var nextCheck: [String: TimeInterval] = [:]
     private var held = Set<String>()
     private var useScreen = Set<String>()
-    private var answered = Set<String>()
+    /// Keep only fingerprints until a neutral frame. A missing acknowledgement
+    /// blocks screen fallback, but never a distinct, live server callback.
+    struct AnswerHistory {
+        private var commands = Set<String>()
+        private var mcp = false
+        private var uncertain = false
+
+        private static func key(_ text: String) -> String {
+            PromptDetector.fingerprint(text.filter { !$0.isWhitespace })
+        }
+        mutating func record(_ approval: CodexServerApproval, confirmed: Bool) {
+            guard confirmed, commands.count < 64 else { uncertain = true; return }
+            guard let text = approval.commandCheck?.text else { mcp = true; return }
+            commands.insert(Self.key(text))
+            if let plain = CodexSubagentApprovals.unwrapShellCommand(text) { commands.insert(Self.key(plain)) }
+        }
+        func holds(_ prompt: ApprovalPrompt?) -> Bool {
+            guard !uncertain, let prompt else { return true }
+            if CodexMCPConsent.isScreenPrompt(prompt) { return mcp }
+            guard case let .command(command, compact, clipped, _) = CodexScreenCommand.read(prompt.dialog),
+                  clipped.isEmpty, !command.isEmpty else { return true }
+            return commands.contains(Self.key(command)) || compact.map { commands.contains(Self.key($0)) } == true
+        }
+    }
+    private var answered = [String: AnswerHistory]()
+    func monitors(_ id: String) -> Bool { targets[id] != nil && socket != nil && process?.isRunning == true }
     private var launchAfter: TimeInterval = 0
     private var counters: [String: Int] = [:]
 
@@ -86,14 +111,14 @@ import Foundation
 
     func update(_ candidates: [CodexDaemonTarget], engine: ApprovalEngine) {
         self.engine = engine
-        let unique = Dictionary(grouping: candidates, by: \.thread).values.compactMap { $0.count == 1 ? $0.first : nil }
+        let unique = Dictionary(grouping: candidates, by: { [$0.home, $0.thread.lowercased()] }).values.compactMap { $0.count == 1 ? $0.first : nil }
         let incoming = Dictionary(uniqueKeysWithValues: unique.map { ($0.session, $0) })
         let previous = targets
         targets = incoming
         for (id, target) in previous where incoming[id] != target {
             nextCheck.removeValue(forKey: id)
             held.remove(id)
-            answered.remove(id)
+            answered.removeValue(forKey: id)
             useScreen.remove(id)
             if let job = jobs[id] { finish(job, state: "retired") }
         }
@@ -123,10 +148,11 @@ import Foundation
 
     /// Hold only this tab while its command callback is being inspected. An
     /// old painted approval must never cause a second input after a response.
-    func deferScreen(_ id: String) -> Bool {
+    func deferScreen(_ id: String, prompt: ApprovalPrompt? = nil) -> Bool {
         guard targets[id] != nil else { return false }
         if let job = jobs[id] { job.waitingScreen = true; return true }
-        if answered.contains(id) || held.contains(id) { return true }
+        if held.contains(id) { return true }
+        if let history = answered[id], !useScreen.contains(id) || history.holds(prompt) { return true }
         guard socket != nil, !useScreen.contains(id) else { return false }
         check(id)
         jobs[id]?.waitingScreen = true
@@ -135,7 +161,7 @@ import Foundation
 
     func clearedScreen(_ id: String) {
         guard jobs[id]?.reservation == nil else { return }
-        answered.remove(id)
+        answered.removeValue(forKey: id)
         useScreen.remove(id)
     }
 
@@ -177,7 +203,6 @@ import Foundation
         var reply: JSONObject = ["op": "decision", "token": token]
         if let reservation = await engine.authorizeCodexDaemon(job.target, request: request, token: token) {
             job.reservation = reservation
-            answered.insert(id)
             reply["result"] = reservation.1.result
         }
         if jobs[id] === job { send(reply) }
@@ -203,12 +228,13 @@ import Foundation
             }
         }
         if let (session, approval) = job.reservation {
+            if current { answered[id, default: AnswerHistory()].record(approval, confirmed: state == "confirmed") }
             engine?.finishCodexApproval(session, approval: approval, confirmed: state == "confirmed")
             if current { engine?.requestApprovalScreen(session) }
         }
-        // Several MCP calls can share a waitingOnApproval edge. A fresh read
+        // Several callbacks can share a waitingOnApproval edge. A fresh read
         // after each acknowledgement drains them without replaying an answer.
-        if current && (job.followUp || mcpConfirmed) && socket != nil {
+        if current && (job.followUp || (job.reservation != nil && state == "confirmed")) && socket != nil {
             check(id)
         } else if current && state != "held" && job.reservation == nil && job.waitingScreen {
             engine?.scheduleScreenApproval(id)

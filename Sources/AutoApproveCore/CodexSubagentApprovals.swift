@@ -47,8 +47,10 @@ public struct CodexApprovalBinding: Codable, Equatable, Sendable {
     public var threadID: String
     public var title: String
     public var status: String
-    public init(threadID: String, title: String, status: String = "승인 연결을 확인하고 있습니다…") {
-        self.threadID = threadID; self.title = title; self.status = status
+    // A binding without provenance was stored by a previous version. Treat it as pinned.
+    public var discovered: Bool?
+    public init(threadID: String, title: String, status: String = "승인 연결을 확인하고 있습니다…", discovered: Bool = false) {
+        self.threadID = threadID; self.title = title; self.status = status; self.discovered = discovered
     }
 }
 
@@ -785,8 +787,23 @@ package enum CodexSubagentApprovals {
     /// Read just the root and its stored descendants. The previous status path
     /// read every loaded thread one RPC at a time, which delayed updates on
     /// servers containing many unrelated conversations.
-    static func subtree(_ connection:CodexQueueConnection,root:JSONObject)throws->[JSONObject] {
+    static func subtree(_ connection:CodexQueueConnection,root:JSONObject,loaded:Set<String>? = nil,
+                        didReadLive: () -> Void = {})throws->[JSONObject] {
         guard let rootID=root["id"] as? String,UUID(uuidString:rootID) != nil else{throw AppError.message("부모 대화를 확인하지 못했습니다.")}
+        func legacyRows() throws -> [JSONObject] {
+            didReadLive()
+            let ids = try loaded ?? Set(loadedThreadIDs(connection))
+            var result = [root]
+            for id in ids.sorted() where id != rootID {
+                try Task.checkCancellation()
+                let response = try connection.request("thread/read", ["threadId": id, "includeTurns": false])
+                guard let row = response["thread"] as? JSONObject, row["id"] as? String == id else {
+                    throw AppError.message("대화 식별자가 바뀌었습니다.")
+                }
+                result.append(row)
+            }
+            return result
+        }
         var rows=[root],ids:Set<String>=[rootID],cursor:String?,cursors=Set<String>()
         repeat {
             var params:JSONObject=["ancestorThreadId":rootID,"archived":false,"limit":100,"useStateDbOnly":true]
@@ -796,14 +813,10 @@ package enum CodexSubagentApprovals {
             catch let error as CodexControlRPCError where [-32601,-32602].contains(error.code) {
                 // Older compatible servers may not expose the experimental
                 // relation filter; retain their previous complete loaded scan.
-                var legacy=try loadedThreads(connection)
-                if !legacy.contains(where:{$0["id"] as? String==rootID}){legacy.append(root)}
-                return legacy
+                return try legacyRows()
             }
             catch let error as RemoteHTTPError where error.diagnostics?["rpcCode"] == "-32601" {
-                var legacy=try loadedThreads(connection)
-                if !legacy.contains(where:{$0["id"] as? String==rootID}){legacy.append(root)}
-                return legacy
+                return try legacyRows()
             }
             guard let data=page["data"] as? [JSONObject],data.count<=100 else{throw AppError.message("서브에이전트 목록을 확인하지 못했습니다.")}
             for row in data {
@@ -825,9 +838,11 @@ package enum CodexSubagentApprovals {
     /// but its status can lag a live subagent turn. Refresh only loaded rows in
     /// this root's subtree; unrelated conversations stay out of the poll.
     static func currentSubtree(_ connection:CodexQueueConnection,root:JSONObject,loaded:Set<String>)throws->[JSONObject] {
-        let rows=try subtree(connection,root:root)
+        var liveScan = false
+        let rows = try subtree(connection, root: root, loaded: loaded) { liveScan = true }
+        if liveScan { return rows }
         return try rows.map { stored in
-            guard let id=stored["id"] as? String,loaded.contains(id) else{return stored}
+            guard let id = stored["id"] as? String, id != root["id"] as? String, loaded.contains(id) else { return stored }
             let response=try connection.request("thread/read",["threadId":id,"includeTurns":false])
             guard let live=response["thread"] as? JSONObject,live["id"] as? String==id,
                   live["cwd"] as? String==stored["cwd"] as? String,

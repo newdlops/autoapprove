@@ -2,6 +2,45 @@ import Foundation
 
 final class SessionMetadataReads: Sendable {
     static let limit = 4
+    private let permits = Permits()
+
+    /// One budget for all overlapping callers, including work that suspends on
+    /// server I/O. Never block a cooperative thread waiting for a slot.
+    private actor Permits {
+        private struct Waiter {
+            let id: UUID
+            let priority: TaskPriority
+            let continuation: CheckedContinuation<Void, Error>
+        }
+        private var used = 0
+        private var waiting: [Waiter] = []
+
+        func take(_ priority: TaskPriority) async throws {
+            try Task.checkCancellation()
+            if used < SessionMetadataReads.limit { used += 1; return }
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    waiting.append(Waiter(id: id, priority: priority, continuation: continuation))
+                }
+            } onCancel: {
+                Task { await self.cancel(id) }
+            }
+        }
+        private func cancel(_ id: UUID) {
+            if let index = waiting.firstIndex(where: { $0.id == id }) {
+                waiting.remove(at: index).continuation.resume(throwing: CancellationError())
+            }
+        }
+        func release() {
+            guard let index = waiting.indices.max(by: { waiting[$0].priority < waiting[$1].priority }) else {
+                used -= 1
+                return
+            }
+            waiting.remove(at: index).continuation.resume()
+        }
+    }
+
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "AutoApprove.session-metadata"
@@ -27,9 +66,17 @@ final class SessionMetadataReads: Sendable {
         try await withThrowingTaskGroup(of: (Int, Output).self) { tasks in
             func schedule(_ index: Int) {
                 let input = inputs[index]
-                tasks.addTask(priority: priority) {
-                    try Task.checkCancellation()
-                    let value = try await read(input)
+                tasks.addTask(priority: priority) { [permits] in
+                    try await permits.take(priority)
+                    let value: Output
+                    do {
+                        try Task.checkCancellation()
+                        value = try await read(input)
+                    } catch {
+                        await permits.release()
+                        throw error
+                    }
+                    await permits.release()
                     try Task.checkCancellation()
                     return (index, value)
                 }

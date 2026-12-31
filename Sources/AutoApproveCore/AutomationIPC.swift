@@ -138,6 +138,7 @@ package final class AutomationIPC: @unchecked Sendable {
     private var readTimeouts: [String:Int] = [:]
     private var metrics = Metrics()
     private var durations: [Double] = []
+    private var hostDurations: [String: [Double]] = [:]
     private var durationsByHost: [String: [String: [Double]]] = [:]
     private func record(_ key: WritableKeyPath<Activity, Int>, host: String, purpose: Purpose) {
         metrics.byHost[host, default: [:]][purpose.rawValue, default: Activity()][keyPath: key] += 1
@@ -254,6 +255,7 @@ package final class AutomationIPC: @unchecked Sendable {
                 }
                 let elapsed = (now - (requestedAt ?? flight.start)) * 1000
                 Self.append(elapsed, to: &durations)
+                Self.append(elapsed, to: &hostDurations[host, default: []])
                 Self.append(elapsed, to: &durationsByHost[host, default: [:]][purpose.rawValue, default: []])
                 active.removeValue(forKey:host)
                 flight.finished.leave()
@@ -602,7 +604,7 @@ package final class AutomationIPC: @unchecked Sendable {
                     total.timeouts += activity.timeouts
                     total.rejected += activity.rejected
                 }
-                (total.p50MS, total.p95MS, total.p99MS) = percentiles(samplesByStage.values.flatMap { $0 })
+                (total.p50MS, total.p95MS, total.p99MS) = percentiles(hostDurations[host] ?? [])
                 result.byHost[host]?["all"] = total
             }
             return result

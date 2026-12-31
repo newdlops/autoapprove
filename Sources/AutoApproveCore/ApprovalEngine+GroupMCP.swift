@@ -713,14 +713,20 @@ extension ApprovalEngine {
             }
             let now = Date()
             let previousStarts = groupConversationStarts
-            groupConversationStarts = Dictionary(uniqueKeysWithValues: observed.map { row in
+            groupConversationStarts = previousStarts.filter { sessions[$0.key]?.phase != .ended && sessions[$0.key] != nil }
+            for row in observed {
                 let id = row.conversationID?.lowercased()
                 let previous = previousStarts[row.id]
-                return (row.id, (id, previous.map { $0.id == id ? $0.since : now } ?? .distantPast))
-            })
+                groupConversationStarts[row.id] = (id, previous.map { $0.id == id ? $0.since : now } ?? .distantPast)
+            }
             for id in Set(previousStarts.keys).union(groupConversationStarts.keys)
                 where previousStarts[id]?.id != groupConversationStarts[id]?.id {
-                clearFencedCodexVerification(id)
+                if let row = observed.first(where: { $0.id == id }), row.session.agent == .codex, !row.providerIdentityAmbiguous,
+                   let next = row.conversationID.flatMap(UUID.init(uuidString:)),
+                   codexDirectories[id]?.id == next, !isRetiredCodexConversation(id, id: next),
+                   previousStarts[id] != nil || row.session.codexApprovalBinding.map({ UUID(uuidString: $0.threadID) != next }) == true {
+                    transitionCodexConversation(id, to: next, at: now)
+                } else { clearFencedCodexVerification(id) }
             }
             groupReadScreens = groupReadScreens.filter { groupConversationStarts[$0.key] != nil }
             groupConnectionObservation = (now, observed)
@@ -735,8 +741,9 @@ extension ApprovalEngine {
     }
 
     func readSessionGroupSessions(runtimeID: String? = nil, selectedIDs: Set<String>? = nil, reconcile: Bool = true, useStatusCache: Bool = true, priority: TaskPriority = .utility,
-                                  shareMetadata: Bool = false) async throws -> [SessionGroupLiveSession] {
+                                  shareMetadata: Bool = true) async throws -> [SessionGroupLiveSession] {
         let epoch = observationEpoch
+        let startedAt = Date()
         let candidates = runtimeID.map { sessions[$0].map { [$0] } ?? [] } ?? selectedIDs.map { $0.compactMap { sessions[$0] } } ?? Array(sessions.values)
         let originals = candidates.filter { $0.agent != .shell && $0.phase != .ended && $0.pid > 0 && !isBackgroundGroupSession($0) }
         guard !originals.isEmpty || runtimeID == nil else { return [] }
@@ -765,11 +772,21 @@ extension ApprovalEngine {
                   "/dev/" + record.tty == original.tty else { return nil }
             return (original, record)
         }
-        let rows = try await collectGroupMetadata(inputs, agySnapshot: agySnapshot, priority: priority,
+        let fetched = try await collectGroupMetadata(inputs, agySnapshot: agySnapshot, priority: priority,
                                                   shared: shareMetadata && useStatusCache, inventory: discovered)
         let byPID = try await Task.detached(priority: priority) { ProcessDiscovery.index(try reader()) }.value
         try Task.checkCancellation()
         guard observationEpoch == epoch, !remoteInputStopped else { throw CancellationError() }
+        // A read that straddles a clear can still prove the caller's process.
+        // Discard only its outdated conversation evidence, including the raw
+        // source used to resume a delayed clear. The normal PID and tab checks
+        // below still apply, and a fresh receipt can identify the replacement.
+        let rows = fetched.map { observation, environment in
+            guard let start = groupConversationStarts[observation.id], start.since > startedAt,
+                  start.id == nil || start.id != observation.conversationID?.lowercased() else { return (observation, environment) }
+            let process = SessionGroupLiveSession(session: observation.session, conversationID: nil, providerHome: observation.providerHome)
+            return (process, environment)
+        }
         // Maintenance may inspect the old rollout to confirm or retry an issued clear.
         // Published metadata must never advertise it as the current conversation.
         let issuedClears = (groupClearOperations ?? []).flatMap(\.targets).filter { $0.phase == "issued" }

@@ -29,16 +29,22 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     var processVerifiedBefore: Bool?
     // Set only by a new self-clear request after an uncertain write.
     var retryLeaderClearIfUnchanged: Bool?
+    var originalTerminal: TerminalKind?
+    var verificationResumedAt: Date?
     var issuedAt: Date?
     public var verifiedAt: Date?
     public var phase: String = "waiting"
     public var detail: String?
     public var identityAttempts = 0
+    var dispatched: Bool {
+        issuedAt != nil || (phase == "completed" && afterID.flatMap(UUID.init(uuidString:)) != nil)
+    }
     var awaitingModelReview: Bool { phase == "needs_review" && afterID != nil && !retainedSettings.isEmpty }
     public var terminal: Bool { ["completed", "failed", "needs_review"].contains(phase) }
     func identifies(_ session: AgentSession) -> Bool {
         runtimeID == session.id && pid == session.pid && started == session.started &&
-            tty == session.tty && cwd == session.cwd && agent == session.agent.rawValue
+            tty == session.tty && (originalTerminal == nil || originalTerminal == session.terminal) &&
+            (dispatched || cwd == session.cwd) && agent == session.agent.rawValue
     }
     func leaderHandoffPrompt() -> String? {
         let file = URL(fileURLWithPath: cwd).appendingPathComponent("LEADER_HANDOFF.md")
@@ -64,6 +70,7 @@ public struct SessionGroupClearTarget: Codable, Equatable, Sendable {
     public init(member: SessionGroupMember, live: SessionGroupLiveSession?) {
         memberID = member.id; runtimeID = live?.id ?? member.runtimeID ?? ""
         pid = live?.session.pid ?? 0; started = live?.session.started ?? ""; tty = live?.session.tty ?? ""
+        originalTerminal = live?.session.terminal
         cwd = live?.session.cwd ?? member.cwd; agent = member.agent.rawValue; providerHome = live?.providerHome ?? member.providerHome
         beforeID = member.conversationID; savedID = member.conversationID
         if live == nil { phase = "failed"; detail = "원래 터미널 연결을 확인하지 못했습니다." }

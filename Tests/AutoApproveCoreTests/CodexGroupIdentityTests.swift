@@ -1563,6 +1563,13 @@ extension ApprovalTests {
         try expect(try profiles.autosaveAfterClear(live, previousIDs: [id], groupID: group.id, memberID: member.id))
         let after = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
         try expectEqual(after.entries[0].conversationID, next)
+        let third = UUID().uuidString.lowercased()
+        var latest = live
+        latest.conversationID = third
+        try expect(try profiles.autosaveAfterClear(latest, previousIDs: [next], groupID: group.id, memberID: member.id))
+        try expectFalse(try profiles.autosaveAfterClear(live, previousIDs: [id], groupID: group.id, memberID: member.id))
+        let current = try TerminalProfileStore.decode(TerminalProfileStore.read(profiles.file(saved.id)))
+        try expectEqual(current.entries[0].conversationID, third)
         try expectEqual(after.entries[0].cwd, live.session.cwd)
         try expectEqual(after.entries[0].terminalTab, entry.terminalTab)
         try expectEqual(after.groups?[0].group.members[0].cwd, live.session.cwd)

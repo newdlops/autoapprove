@@ -414,6 +414,25 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupBadgeRefreshPending = false
     private var groupBadgeSessionIDs: Set<String> = []
     var groupBadgeRefreshedAt = Date.distantPast
+    // Retired provider IDs belong to this exact process lifetime. A confirmed
+    // SessionStart (including an explicit resume) may select one again.
+    var retiredProviderIDs: [String: Set<UUID>] = [:]
+
+    func noteProviderTransition(_ runtime: String, previous: String?, current: String) {
+        guard let next = UUID(uuidString: current) else { return }
+        retiredProviderIDs[runtime]?.remove(next)
+        if let old = previous.flatMap(UUID.init(uuidString:)), old != next {
+            retiredProviderIDs[runtime, default: []].insert(old)
+            groupConversationStarts[runtime] = (current.lowercased(), Date())
+            groupConnectionObservation = nil
+        }
+    }
+
+    func retiredProviderEvent(_ runtime: String, _ id: String) -> Bool {
+        guard let uuid = UUID(uuidString: id) else { return false }
+        return retiredProviderIDs[runtime]?.contains(uuid) == true
+    }
+
     var groupConversationStarts: [String: (id: String?, since: Date)] = [:]
     // Presentation only. Never persisted, used for targeting, or copied into a profile.
     var codexConnectionIndicators: [String: CodexConnectionIndicator] = [:]
@@ -442,6 +461,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
             profileConversations.removeValue(forKey: runtime)
             if let thread = questionThreadBySession[runtime].flatMap(UUID.init(uuidString:)), previous.contains(thread) {
                 questionThreadBySession.removeValue(forKey: runtime)
+                sessions[runtime]?.queuedQuestions = nil
+                sessions[runtime]?.codexQuestionsObservedAt = nil
             }
             if let origin = profileClearOrigins[runtime], let uuid = UUID(uuidString: origin.id), previous.contains(uuid) {
                 profileClearOrigins.removeValue(forKey: runtime)
@@ -455,6 +476,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 pruneAgyCleanSessions(forSessionID: runtime, preservingConversationID: id)
                 revokeAgyLease(runtime)
             }
+            noteProviderTransition(runtime, previous: current.providerID ?? target.beforeID, current: id)
             sessions[runtime]?.providerID = id
         }
         let session = sessions[runtime] ?? current
@@ -466,11 +488,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         groupStatusIdentities[runtime] = GroupStatusIdentity(session: session, conversationID: id, home: target.providerHome,
                                                              contradictedRollout: old)
-        groupConversationStarts[runtime] = (id, at)
+        if current.agent == .codex {
+            transitionCodexConversation(runtime, to: next, at: at)
+            live.session = sessions[runtime] ?? current
+        } else { groupConversationStarts[runtime] = (id, at) }
         updateCodexConnectionIndicator(&live)
         groupConnectionObservation = nil
         clearFencedCodexVerification(runtime)
         rememberCodexDirectories([live])
+        if current.agent == .codex { reconcileCodexApprovalTasks() }
         return live
     }
 
@@ -527,6 +553,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
         } catch {
             log(AuditEvent(sessionID: live.id, summary: "그룹장 초기화 후 모델 복구", outcome: error.localizedDescription, source: "세션 그룹"), session: live.session)
             return
+        }
+        if groupConversationStarts[live.id]?.id != next.uuidString.lowercased() {
+            transitionCodexConversation(live.id, to: next, at: origin.at)
         }
         profileClearOrigins.removeValue(forKey: live.id)
         profileClearReads.removeValue(forKey: live.id)?.cancel()
@@ -1474,6 +1503,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         invalidateHostIPC()
         backgroundJobMonitor?.cancel(); backgroundJobMonitor = nil; jobSnapshots.removeAll(); jobExitObservers.removeAll()
         groupClearTask?.cancel(); groupClearTask = nil; groupClearChanges.notify()
+        for task in groupClearWorkers.values { task.cancel() }
+        groupClearWorkers.removeAll()
         groupConnectionObservation = nil
         profileClearReads.values.forEach { $0.cancel() }
         profileClearReads.removeAll()
@@ -1483,6 +1514,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
         groupReadScreens.removeAll()
         groupMCPIdentities.removeAll()
         invalidatedGroupConversationIDs.removeAll()
+        retiredProviderIDs.removeAll()
         codexConnectionIndicators.removeAll()
         tabConversationTask?.cancel()
         tabConversationTask = nil
@@ -5561,6 +5593,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
     var groupClearOperations: [SessionGroupClearOperation]?
     let groupDeliveryChanges = RemoteTerminalChangeSignal()
     let groupClearChanges = RemoteTerminalChangeSignal()
+    var groupClearWorkers: [String: Task<Void, Never>] = [:]
     var groupClearTask: Task<Void, Never>?
     var groupClearDiscoveryReady = false
     var tabLabelChanges: Set<String> = []
@@ -5946,8 +5979,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func projectCodexActivity(_ value: AgentSession, conversationID: String? = nil) -> AgentSession {
-        guard value.agent == .codex, value.phase != .ended,
-              value.codexActivity != nil || value.codexApprovalBinding != nil else { return value }
+        guard value.agent == .codex, value.phase != .ended else { return value }
+        var value = value
+        if value.terminal == .terminal {
+            value.codexApprovalConflict = fencedCodexThreadBinding(for: value) == .conflicted ||
+                (value.codexApprovalBinding != nil && !currentApprovalRoot(value))
+            value.codexApprovalMonitoring = codexApprovalDaemon.monitors(value.id) &&
+                statusTarget(value).map(codexStatusObserver.verifies) == true
+        }
+        guard value.codexActivity != nil || value.codexApprovalBinding != nil else { return value }
         let identity = groupConversationStarts[value.id]
         let since = max(Date().addingTimeInterval(-15), identity?.since ?? .distantPast)
         var terminal: ActivityObservation?
@@ -7636,6 +7676,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             let stillLiveRawAgy = sessions[key]?.agent == .agy && liveAgyRecordKeys.contains(key)
             let newlyEnded = sessions[key]?.phase != .ended
             if newlyEnded {
+                if !stillLiveRawAgy { retiredProviderIDs.removeValue(forKey: key) }
                 prepareExitRecovery(key)
                 discardGroupMCPIdentities(for: key)
                 codexConnectionIndicators.removeValue(forKey: key)
@@ -8632,11 +8673,15 @@ private struct ScreenAnalysisStorageKey: Hashable {
         publish()
     }
 
-    public func auditHistory(search: String = "", result: AuditResult? = nil, through: Date = Date(), offset: Int = 0) async throws -> AuditPage {
+    public func auditHistory(search: String = "", result: AuditResult? = nil, through: Date = Date(), offset: Int = 0,
+                             before: AuditCursor? = nil, countTotal: Bool = true) async throws -> AuditPage {
         let path = paths.database
-        return try await Task.detached(priority: .utility) {
-            try AuditStore(path: path, readOnly: true).history(search: search, result: result, through: through, offset: offset)
-        }.value
+        let reader = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            return try AuditStore(path: path, readOnly: true).history(search: search, result: result, through: through,
+                                                                     offset: offset, before: before, countTotal: countTotal)
+        }
+        return try await withTaskCancellationHandler { try await reader.value } onCancel: { reader.cancel() }
     }
 
     func contextualEvent(_ event: AuditEvent, session: AgentSession? = nil) -> AuditEvent {
@@ -8757,7 +8802,13 @@ private struct ScreenAnalysisStorageKey: Hashable {
         endedAgySessionUptimes.removeValue(forKey: agent.key)
         let conversation = event.conversationId.lowercased()
         let previous = agyEvents[agent.key]
-        pruneAgyCleanSessions(forSessionID: agent.key, preservingConversationID: conversation)
+        let stale = event.hookEventName != .sessionStart && retiredProviderEvent(agent.key, conversation)
+        if !stale {
+            if event.hookEventName == .sessionStart || event.hookEventName == .preInvocation {
+                noteProviderTransition(agent.key, previous: previous?.conversationId ?? sessions[agent.key]?.providerID, current: conversation)
+            }
+            pruneAgyCleanSessions(forSessionID: agent.key, preservingConversationID: conversation)
+        }
         let model = event.modelName ?? (previous?.conversationId == conversation ? previous?.modelName : nil)
         let recorded = event.modelName == nil ? (previous?.conversationId == conversation ? previous?.modelRecordedAt : nil) : Date()
         revokeAgyLease(agent.key)
@@ -8878,6 +8929,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                 ]
             }
         }
+        // Retire only the provider projection. Tool guards above still belong
+        // to the original call, including a late completion of a risky tool.
+        if stale { return result }
         let state = AgyState(conversationId: conversation, isIdle: event.isIdle, modelName: model, modelRecordedAt: recorded)
         agyEvents[agent.key] = state
         agySessionObservedUptime[agent.key] = max(agySessionObservedUptime[agent.key] ?? 0, state.observedUptime)
@@ -9360,7 +9414,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     invalidatedGroupConversationIDs[sessionID, default: []].insert(previous)
                 }
                 groupStatusIdentities.removeValue(forKey: sessionID)
-                groupConversationStarts[sessionID] = (nil, now)
+                transitionCodexConversation(sessionID, to: nil, at: now)
                 codexConnectionIndicators.removeValue(forKey: sessionID)
                 clearFencedCodexVerification(sessionID)
                 groupConnectionObservation = nil
@@ -10392,7 +10446,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               CodexResumeCheck.draftVisible(raw, text: CodexCapacityStop.goalResumeText) else { return }
         let cacheKey = id + ":" + receipt.id + ":" + key
         if legacyResumeDraftReceipts[cacheKey] == nil {
-            guard let events = try? store.history(search: id, limit: 32).events else { return }
+            guard let events = try? store.history(search: id, limit: 32, countTotal: false).events else { return }
             legacyResumeDraftReceipts[cacheKey] = events.compactMap { event in
                 guard event.sessionID == id, event.answer == receipt.resumeCommand, let region = event.request else { return nil }
                 let rows = PromptDetector.normalizedLines(region)
@@ -12010,7 +12064,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
             try await codexQueue.validate(target, session.cwd)
             let choices = try await Task.detached { try CodexSubagentApprovals.roots(target: target, cwd: session.cwd) }.value
             guard let choice = choices.first(where: { $0.id == threadID }) else { throw AppError.message("실행 중인 부모 대화를 다시 선택해주세요.") }
-            binding = CodexApprovalBinding(threadID: threadID, title: choice.title)
+            binding = CodexApprovalBinding(threadID: threadID, title: choice.title, discovered: discovered)
         }
         guard sessions[sessionID]?.pid == session.pid, sessions[sessionID]?.started == session.started,
               sessions[sessionID]?.cwd == session.cwd, sessions[sessionID]?.phase != .ended,
@@ -12019,7 +12073,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
         if discovered {
             guard !remoteInputStopped, !snapshot.paused, sessions[sessionID]?.automatic == true,
                   sessions[sessionID]?.codexApprovalBinding == nil, store.value("codexApprovalBinding:" + sessionID) == nil,
-                  questionThreadBySession[sessionID].map({ $0 == threadID }) ?? true else { return }
+                  questionThreadBySession[sessionID].map({ $0 == threadID }) ?? true,
+                  groupConversationStarts[sessionID].map({ $0.id == threadID || ($0.id == nil && $0.since == .distantPast) }) ?? true else { return }
         }
         try store.set("codexApprovalBinding:" + sessionID, binding.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "")
         codexApprovalTasks.removeValue(forKey: sessionID)?.cancel()
@@ -12034,6 +12089,58 @@ private struct ScreenAnalysisStorageKey: Hashable {
         reconcileCodexApprovalTasks(); reconcileCodexStatusObserver(); publish()
     }
 
+    private func retireApprovalWork(_ id: String) {
+        codexApprovalTasks.removeValue(forKey: id)?.cancel()
+        codexApprovalEpochs.removeValue(forKey: id)
+        codexApprovalSignals.removeValue(forKey: id)
+        codexStatusHomes.removeValue(forKey: id)
+        codexStatusObserver.reads.clear(id)
+        approvalScreenRequestedAt.removeValue(forKey: id)
+        sessions[id]?.codexActivity = nil
+        clearFencedCodexVerification(id)
+        screens.removeValue(forKey: id)
+    }
+
+    // A confirmed transition invalidates all in-flight grants. Manual connections
+    // keep their selected root and can only resume when it is the current root.
+    func transitionCodexConversation(_ runtime: String, to next: UUID?, at: Date) {
+        guard let session = sessions[runtime], session.agent == .codex else { return }
+        let thread = next?.uuidString.lowercased()
+        groupConversationStarts[runtime] = (thread, at)
+        groupReadScreens.removeValue(forKey: runtime)
+        groupConnectionObservation = nil
+        retireApprovalWork(runtime)
+        if let prior = questionThreadBySession[runtime], prior.lowercased() != thread {
+            questionThreadBySession.removeValue(forKey: runtime)
+            sessions[runtime]?.queuedQuestions = nil
+            sessions[runtime]?.codexQuestionsObservedAt = nil
+        }
+        if let next, let old = session.codexApprovalBinding, UUID(uuidString: old.threadID) != next {
+            if old.discovered == true, store.value("codexApprovalBinding:" + runtime) != "" {
+                let replacement = CodexApprovalBinding(threadID: next.uuidString.lowercased(),
+                    title: session.displayedTerminalTitle, discovered: true)
+                do {
+                    try store.set("codexApprovalBinding:" + runtime, String(decoding: try JSONEncoder().encode(replacement), as: UTF8.self))
+                    sessions[runtime]?.codexApprovalBinding = replacement
+                } catch {
+                    sessions[runtime]?.codexApprovalBinding?.status = "새 대화의 자동 연결을 저장하지 못했습니다."
+                }
+            } else {
+                sessions[runtime]?.codexApprovalBinding?.status = "고정한 부모 대화와 현재 대화가 달라 승인을 보류했습니다."
+            }
+        }
+        reconcileCodexApprovalTasks()
+        reconcileCodexStatusObserver()
+    }
+
+    private func currentApprovalRoot(_ session: AgentSession) -> Bool {
+        guard session.phase != .ended, let root = session.codexApprovalBinding?.threadID,
+              let uuid = UUID(uuidString: root), !isRetiredCodexConversation(session.id, id: uuid),
+              fencedCodexThreadBinding(for: session) == .bound(root.lowercased()) else { return false }
+        if let saved = codexDirectories[session.id], !saved.retired, saved.id != uuid { return false }
+        return true
+    }
+
     func statusTarget(_ session: AgentSession) -> CodexStatusObserver.Target? {
         let id = session.id
         guard !remoteInputStopped, !snapshot.paused, session.agent == .codex, session.terminal == .terminal,
@@ -12043,7 +12150,22 @@ private struct ScreenAnalysisStorageKey: Hashable {
         }
         let thread: UUID?
         switch fencedCodexThreadBinding(for: session) {
-        case .conflicted: return nil
+        case .conflicted:
+            // A pinned connection cannot grant anything in the replacement.
+            // Keep listening passively to the verified new root.
+            guard let saved else { return nil }
+            if let status = groupStatusIdentities[id], status.home == saved.home,
+               UUID(uuidString: status.conversationID) == saved.id,
+               groupConversationStarts[id]?.id.flatMap(UUID.init(uuidString:)) == saved.id,
+               status.matches(session, home: saved.home) {
+                thread = saved.id
+            } else {
+                // A missed read retains passive status only, never a grant.
+                guard groupConversationStarts[id]?.id == nil, let last = codexConnectionIndicators[id],
+                      last.id == saved.id, last.home == saved.home, last.pid == session.pid, last.started == session.started,
+                      last.tty == session.tty, last.terminal == session.terminal, last.cwd == session.cwd else { return nil }
+                thread = last.id
+            }
         case .bound(let value): thread = UUID(uuidString: value)
         case .unbound: thread = saved?.id
         }
@@ -12067,7 +12189,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
     func daemonTarget(_ target: CodexStatusObserver.Target) -> CodexDaemonTarget? {
         let id = target.sessionID
         guard let session = sessions[id], screenConnections[.terminal]?.enabled == true,
-              store.value("codexApprovalBinding:" + id) != "" else { return nil }
+              store.value("codexApprovalBinding:" + id) != "",
+              fencedCodexThreadBinding(for: session) != .conflicted else { return nil }
         let thread = target.thread.uuidString.lowercased()
         let bound = fencedCodexThreadBinding(for: session) == .bound(thread)
         let cwd = codexDirectories[id].flatMap { $0.retired ? nil : $0.cwd } ?? session.cwd
@@ -12104,14 +12227,14 @@ private struct ScreenAnalysisStorageKey: Hashable {
     }
 
     private func reconcileCodexApprovalTasks() {
-        for id in Array(codexApprovalTasks.keys) where sessions[id]?.phase == .ended || sessions[id]?.codexApprovalBinding == nil {
+        for id in Array(codexApprovalTasks.keys) where sessions[id].map(currentApprovalRoot) != true {
             codexApprovalTasks.removeValue(forKey: id)?.cancel()
             codexApprovalEpochs.removeValue(forKey: id)
             codexStatusHomes.removeValue(forKey: id)
             codexApprovalSignals.removeValue(forKey: id)
             approvalScreenRequestedAt.removeValue(forKey: id)
         }
-        for session in sessions.values where session.phase != .ended && session.codexApprovalBinding != nil && codexApprovalTasks[session.id] == nil {
+        for session in sessions.values where currentApprovalRoot(session) && codexApprovalTasks[session.id] == nil {
             let id = session.id, binding = session.codexApprovalBinding!, transport = questionTransport
             let epoch = UUID(); codexApprovalEpochs[id] = epoch
             let signal = RemoteTerminalChangeSignal()
@@ -12123,6 +12246,10 @@ private struct ScreenAnalysisStorageKey: Hashable {
                     do {
                         guard let current = self.sessions[id], current.phase != .ended,
                               current.codexApprovalBinding?.threadID == binding.threadID else { break }
+                        if !self.currentApprovalRoot(current) {
+                            await changes.waitForChange(timeout: 3)
+                            continue
+                        }
                         do {
                             let holdReason=self.codexApprovalHoldReason(sessionID:id)
                             let approvalsEnabled = current.automatic && !self.snapshot.paused && holdReason == nil
@@ -12156,7 +12283,9 @@ private struct ScreenAnalysisStorageKey: Hashable {
                         self.publish()
                         self.setCodexApprovalStatus(id, threadID: binding.threadID, message: "연결 확인 필요: " + error.localizedDescription)
                     }
-                    await changes.waitForChange(timeout: 3)
+                    let watching = self.sessions[id].flatMap(self.statusTarget).map(self.codexStatusObserver.verifies) == true
+                    let quiet = self.sessions[id]?.codexActivity.map { $0.children.isEmpty } == true
+                    await changes.waitForChange(timeout: watching && quiet ? 12 : 3)
                 }
             }
         }
@@ -12188,7 +12317,7 @@ private struct ScreenAnalysisStorageKey: Hashable {
               codexApprovalHoldReason(sessionID: original.id) == nil,
               current.phase != .ended, current.pid == original.pid, current.started == original.started,
               current.tty == original.tty, current.cwd == original.cwd,
-              current.codexApprovalBinding?.threadID == threadID,
+              currentApprovalRoot(current), current.codexApprovalBinding?.threadID == threadID,
               codexApprovalEpochs[original.id] == epoch,
               store.value("codexApprovalAttempt:" + approval.key) == nil,
               approval.unchangedDeletionRisk(in: sessionGuardPaths(current.cwd)) else { return false }
@@ -12450,7 +12579,8 @@ private struct ScreenAnalysisStorageKey: Hashable {
               groupHookRisk[id] == nil, self.screenApprovalRisk(state.prompt,agent:session.agent,cwd:session.cwd) == nil else { return }
         let effectiveChannel = session.agent == .agy ? agyScreenChannel(for: session) : session.channel
         if session.agent == .codex, effectiveChannel == .terminalScreen, daemonScreenPrompt(state.prompt),
-           codexApprovalDaemon.deferScreen(id) { return }
+           (fencedCodexThreadBinding(for: session) == .conflicted ||
+            codexApprovalDaemon.deferScreen(id, prompt: state.prompt)) { return }
         if session.agent == .agy {
             if agyPersistenceDirty { scheduleAgyPersistenceRetry() }
             guard !isAgyGloballyHeld, agyUnconfirmedReceipts.count < 200,

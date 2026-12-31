@@ -982,23 +982,21 @@ public final class AuditStore {
         return events
     }
 
-    public func history(search: String = "", result: AuditResult? = nil, through: Date = Date(), offset: Int = 0, limit: Int = 100) throws -> AuditPage {
+    public func history(search: String = "", result: AuditResult? = nil, through: Date = Date(), offset: Int = 0, limit: Int = 100,
+                        before: AuditCursor? = nil, countTotal: Bool = true) throws -> AuditPage {
         connectionLock.lock(); defer { connectionLock.unlock() }
-        var conditions = ["date <= ?"]
+        try Task.checkCancellation()
+        // A dedicated reader owns this connection for the entire request.
+        // Never interrupt a writer, hook receipt, or another window's query.
+        sqlite3_progress_handler(db, 1024, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        var conditions = ["date <= ?1"]
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty {
             let fields = ["summary", "request", "answer", "outcome", "source", "tool", "sessionID", "context.cwd", "context.agent", "context.tty", "context.pid"]
             conditions.append("(" + fields.map { "COALESCE(json_extract(json, '$.\($0)'), '') LIKE ?2 ESCAPE '\\'" }.joined(separator: " OR ") + ")")
         }
-        if let result {
-            let outcome = "json_extract(json, '$.outcome')"
-            switch result {
-            case .delivered: conditions.append("\(outcome) IN ('승인 전달', '승인 입력 전달', '질문 응답 전달', '이어서 진행 요청 전달')")
-            case .manual: conditions.append("\(outcome) = '터미널에서 확인'")
-            case .queued: conditions.append("\(outcome) = '답변 대기열 등록'")
-            case .review: conditions.append("\(outcome) NOT IN ('승인 전달', '승인 입력 전달', '질문 응답 전달', '이어서 진행 요청 전달', '터미널에서 확인', '답변 대기열 등록')")
-            }
-        }
+        if let result { conditions.append(result.predicate("json_extract(json, '$.outcome')")) }
         let predicate = conditions.joined(separator: " AND ")
         let escaped = query.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
         func prepare(_ sql: String) throws -> OpaquePointer? {
@@ -1006,10 +1004,44 @@ public final class AuditStore {
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw AppError.message("저장된 승인 내역을 읽지 못했습니다.") }
             sqlite3_bind_double(statement, 1, through.timeIntervalSince1970)
             if !query.isEmpty { bind("%\(escaped)%", to: statement, at: 2) }
+            if let before, sqlite3_bind_parameter_count(statement) >= 4 {
+                sqlite3_bind_double(statement, 3, before.date)
+                bind(before.id, to: statement, at: 4)
+            }
             return statement
         }
         let pageLimit = max(1, min(limit, 200))
         let pageOffset = max(0, offset)
+        if !countTotal || before != nil {
+            let seek = before == nil ? "" : " AND (date,id) < (?3,?4)"
+            let skip = before == nil ? pageOffset : 0
+            let sql = "SELECT json,date,id FROM events WHERE \(predicate)\(seek) ORDER BY date DESC,id DESC LIMIT \(pageLimit + 1) OFFSET \(skip)"
+            let statement = try prepare(sql)
+            defer { sqlite3_finalize(statement) }
+            var events: [AuditEvent] = [], last: AuditCursor?
+            var status = sqlite3_step(statement)
+            while status == SQLITE_ROW, events.count < pageLimit {
+                try Task.checkCancellation()
+                guard let data = eventData(from: statement), let id = sqlite3_column_text(statement, 2) else {
+                    throw AppError.message("승인 내역에 읽을 수 없는 데이터가 있습니다.")
+                }
+                events.append(try decoder.decode(AuditEvent.self, from: data))
+                last = AuditCursor(date: sqlite3_column_double(statement, 1), id: String(cString: id))
+                status = sqlite3_step(statement)
+            }
+            try Task.checkCancellation()
+            guard status == SQLITE_ROW || status == SQLITE_DONE else { throw AppError.message("저장된 승인 내역을 읽지 못했습니다.") }
+            let more = status == SQLITE_ROW
+            let base = min(pageOffset, Int.max - pageLimit - 1)
+            var total = base + events.count + (more ? 1 : 0)
+            if countTotal {
+                let count = try prepare("SELECT COUNT(*) FROM events WHERE \(predicate)")
+                defer { sqlite3_finalize(count) }
+                guard sqlite3_step(count) == SQLITE_ROW else { throw AppError.message("승인 내역의 건수를 읽지 못했습니다.") }
+                total = Int(sqlite3_column_int64(count, 0))
+            }
+            return AuditPage(events: events, total: total, totalIsExact: countTotal || !more, last: last)
+        }
         if !query.isEmpty {
             // Evaluate the JSON predicate once. Materialize keys only, then load the page's payloads.
             let sql = """

@@ -223,6 +223,12 @@ extension ApprovalEngine {
         var values = try loadGroupClears()
         guard let ji = values.firstIndex(where: { $0.id == request }), let ti = values[ji].targets.firstIndex(where: { $0.memberID == target.memberID }) else { throw AppError.message("초기화 요청이 바뀌었습니다.") }
         if values[ji].targets[ti] == target { return }
+        let saved = values[ji].targets[ti]
+        // A manual ID refresh can finish a needs_review receipt. No worker
+        // may take it back to waiting or overwrite a different confirmed ID.
+        let verified = saved.phase == "needs_review" && (target.phase == "needs_review" || target.phase == "completed") &&
+            target.afterID != nil && (saved.afterID == nil || saved.afterID == target.afterID)
+        guard !Task.isCancelled, !saved.terminal || verified else { throw CancellationError() }
         values[ji].targets[ti] = target; try saveGroupClears(values)
     }
 
@@ -256,6 +262,7 @@ extension ApprovalEngine {
                 guard processChanged || (row.session.agent == .codex && mcp?.conversationID == next &&
                     (mcp?.receivedAt ?? .distantPast) >= issued) else { continue }
                 target.phase = "issued"
+                target.verificationResumedAt = Date()
                 target.identityAttempts = 0
                 // Only Codex can need an asynchronous settings restore. Other
                 // CLIs re-read the registry before committing on the next pass.
@@ -278,12 +285,31 @@ extension ApprovalEngine {
         guard groupClearDiscoveryReady, groupClearTask == nil, !remoteInputStopped else { return }
         groupClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
+            var attempts: [String: TimeInterval] = [:]
             while !Task.isCancelled, let self, !self.remoteInputStopped {
                 guard let jobs = try? self.loadGroupClears(), jobs.contains(where: { !$0.done }) else { self.groupClearTask = nil; return }
                 if !self.snapshot.paused {
-                    for job in jobs where !job.done {
-                        for target in job.targets where !target.terminal {
-                            guard !Task.isCancelled, !self.remoteInputStopped else { return }
+                    var seen = Set<String>()
+                    let waiting = jobs.filter { !$0.done }.flatMap { job in
+                        job.targets.filter { !$0.terminal && seen.insert($0.runtimeID).inserted }.map { (job, $0) }
+                    }.sorted { attempts[$0.1.runtimeID, default: 0] < attempts[$1.1.runtimeID, default: 0] }
+                    for (job, target) in waiting {
+                        guard !Task.isCancelled, !self.remoteInputStopped else { return }
+                        let id = target.runtimeID
+                        guard self.groupClearWorkers[id] == nil, self.groupClearWorkers.count < 4 else { continue }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if let previous = attempts[id], now - previous < self.groupClearInterval { continue }
+                        attempts[id] = now
+                        self.groupClearWorkers[id] = Task { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            defer {
+                                if !Task.isCancelled {
+                                    attempts[id] = ProcessInfo.processInfo.systemUptime
+                                    self.groupClearWorkers.removeValue(forKey: id)
+                                }
+                            }
+                            guard !self.remoteInputStopped, !self.snapshot.paused,
+                                  self.groupClearOperations?.first(where: { $0.id == job.id })?.targets.contains(target) == true else { return }
                             await self.advanceGroupClear(job, target: target)
                         }
                     }
@@ -351,15 +377,23 @@ extension ApprovalEngine {
         do {
             if target.memberID == job.callerMemberID, let current = try loadGroupClears().first(where: { $0.id == job.id }),
                current.targets.contains(where: { $0.memberID != job.callerMemberID && !$0.terminal }) { return }
-            guard let current = sessions[target.runtimeID], current.pid == target.pid, current.started == target.started,
-                  current.tty == target.tty, current.cwd == target.cwd, current.agent.rawValue == target.agent, current.phase != .ended else {
-                target.phase = "failed"; target.detail = "원래 터미널이 종료되거나 교체되어 초기화하지 않았습니다."; try saveGroupClearTarget(job.id, target); return
+            guard let current = sessions[target.runtimeID], target.identifies(current), current.phase != .ended else {
+                target.phase = target.issuedAt == nil ? "failed" : "needs_review"
+                target.detail = target.issuedAt == nil ? "원래 터미널이 종료되거나 교체되어 초기화하지 않았습니다." :
+                    "전달 후 원래 터미널을 확인할 수 없습니다. 초기화를 다시 보내지 않습니다."
+                try saveGroupClearTarget(job.id, target); return
+            }
+            if let issued = target.issuedAt, target.phase == "issued", target.afterID == nil,
+               target.retryLeaderClearIfUnchanged != true, Date().timeIntervalSince(target.verificationResumedAt ?? issued) >= 90 {
+                target.phase = "needs_review"
+                target.detail = "전달 후 90초 동안 새 대화를 확인하지 못했습니다. 재전송 없이 새 ID를 기다립니다."
+                try saveGroupClearTarget(job.id, target); return
             }
             guard let group = try SessionGroupStore(directory: paths.directory).load().first(where: { $0.id == job.groupID }),
                   let member = group.members.first(where: { $0.id == target.memberID }), member.agent == current.agent,
                   target.phase != "waiting" || group.leaderMemberID == nil || group.canManage(job.callerMemberID, member: target.memberID),
                   member.runtimeID == nil || member.runtimeID == current.id, member.providerHome == nil || target.providerHome == nil || member.providerHome == target.providerHome else {
-                target.phase = "failed"; target.detail = "그룹 소속이나 원래 연결이 바뀌었습니다."; try saveGroupClearTarget(job.id, target); return
+                target.phase = target.dispatched ? "needs_review" : "failed"; target.detail = "그룹 소속이나 원래 연결이 바뀌었습니다."; try saveGroupClearTarget(job.id, target); return
             }
             func readyFrame() async throws -> RemoteTerminalFrame? {
                 guard !(await userInputHasPriority(current.id,backgroundOnly:true)), !snapshot.paused, !automaticInputBusy(current.id),
@@ -454,7 +488,7 @@ extension ApprovalEngine {
                         let latest = try await self.remoteTerminal(sessionID: current.id, realtime: true, textOnly: true, requireFresh: true)
                         let userPriority=await self.userInputHasPriority(current.id,backgroundOnly:true)
                         let latestGroup = try SessionGroupStore(directory: self.paths.directory).load().first { $0.id == job.groupID }
-                        guard let latestGroup, latestGroup.leaderMemberID == nil || latestGroup.canManage(job.callerMemberID, member: target.memberID),
+                        guard self.sessions[current.id]?.cwd == target.cwd, let latestGroup, latestGroup.leaderMemberID == nil || latestGroup.canManage(job.callerMemberID, member: target.memberID),
                               let latestMember = latestGroup.members.first(where: { $0.id == target.memberID }),
                               latestMember.runtimeID == nil || latestMember.runtimeID == current.id,
                               latestMember.agent == current.agent,
@@ -469,7 +503,7 @@ extension ApprovalEngine {
                     })
                 } catch {
                     if (error as? RemoteHTTPError)?.diagnostics?["delivery"] == "not_started" {
-                        target.phase = "waiting"; target.issuedAt = nil
+                        target.phase = "waiting"; target.issuedAt = nil; target.verifiedAt = nil
                     }
                     target.detail = error.localizedDescription
                     try saveGroupClearTarget(job.id, target)
@@ -481,8 +515,8 @@ extension ApprovalEngine {
                 groupStatusIdentities.removeValue(forKey: current.id)
                 codexConnectionIndicators.removeValue(forKey: current.id)
                 groupConnectionObservation = nil
-                groupConversationStarts[current.id] = (nil, issued)
-                clearFencedCodexVerification(current.id)
+                if current.agent == .codex { transitionCodexConversation(current.id, to: nil, at: issued) }
+                else { groupConversationStarts[current.id] = (nil, issued) }
                 // A call from the new thread may already have arrived during the terminal write.
                 groupMCPIdentities = groupMCPIdentities.filter {
                     $0.value.runtimeID != current.id || $0.value.receivedAt >= issued
@@ -514,6 +548,7 @@ extension ApprovalEngine {
                   latest.phase != .ended, target.identifies(latest) else { return }
             try await finishGroupClear(job, target: target, current: latest, newID: newID)
         } catch is ClearModelPending { return } catch {
+            guard !Task.isCancelled, !remoteInputStopped else { return }
             if let failure = error as? RemoteHTTPError, failure.diagnostics?["delivery"] == "not_started",
                failure.diagnostics?["reason"] == "terminal_focus" || failure.diagnostics?["retryable"] == "true" {
                 // A read-only /status probe could not start. Keep the original clear phase, including after an issued write.

@@ -85,8 +85,14 @@ extension ApprovalEngine {
                 result.dates[target.id] = cached.date
                 result.reused.insert(target.id)
             } else if let pending = textObservationFlights[target.id], pending.key == keys[target.id], !pending.flight.read.isCancelled {
-                join(pending.flight, target)
-                result.reused.insert(target.id)
+                if let since = requiredAfter[target.id], pending.flight.uptime < since {
+                    // Do not await or replace the earlier viewer. This tab
+                    // keeps its wakeup and gets a fresh monitor pass.
+                    result.deferred.insert(target.tty)
+                } else {
+                    join(pending.flight, target)
+                    result.reused.insert(target.id)
+                }
             } else {
                 needed.append(request)
                 missing.append(target)
@@ -128,15 +134,19 @@ extension ApprovalEngine {
                 }
             }
             for (flight, members) in joined {
-                let (batch, deferred) = try await flight.read.value
-                try Task.checkCancellation()
-                // Let an earlier viewer finish without cancelling it or replacing
-                // its binding. A pre-signal frame cannot satisfy a new wakeup.
-                let members = members.filter { member in
-                    guard let since = requiredAfter[member.id], flight.uptime < since else { return true }
-                    result.deferred.insert(member.tty)
-                    return false
+                let batch: TerminalSnapshot, deferred: Set<String>
+                do { (batch, deferred) = try await flight.read.value }
+                catch {
+                    try Task.checkCancellation()
+                    guard source != .viewer, members.count < targets.count,
+                          !(error is TerminalAdapterError), !(error is AutomationIPC.Failure),
+                          !(error is AutomationIPC.ReadNotStarted), !(error is CancellationError) else { throw error }
+                    for member in members {
+                        result.snapshot.failures.append(.init(tty: member.tty, message: error.localizedDescription))
+                    }
+                    continue
                 }
+                try Task.checkCancellation()
                 let requested = Set(members.map(\.tty))
                 let rows = Dictionary(grouping: batch.screens.filter { requested.contains($0.tty) }, by: \.tty)
                 result.snapshot.screens += rows.values.flatMap { $0 }

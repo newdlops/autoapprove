@@ -27,7 +27,18 @@ enum AppHelp {
             : "모든 세션의 새 자동 승인을 멈춥니다. 이미 시작된 터미널 작업은 계속됩니다."
     }
 
+    static func approvalSource(_ session: AgentSession) -> String {
+        if session.codexApprovalConflict == true {
+            return "현재 대화 ID를 확인하는 동안 승인 입력을 보류합니다. 고정한 부모 대화가 있으면 연결할 대화를 확인하세요."
+        }
+        if session.codexApprovalMonitoring == true {
+            return "Codex 서버에서 이 대화의 승인 요청을 감시합니다. 상태 창을 열거나 탭을 선택할 필요가 없습니다."
+        }
+        return channel(session.channel)
+    }
+
     static func automatic(_ session: AgentSession, paused: Bool) -> String {
+        if session.codexApprovalConflict == true { return approvalSource(session) }
         if session.phase == .ended { return "종료된 세션입니다. 실행 중인 세션에서 자동 승인을 설정하세요." }
         if !session.canApprove {
             return session.automatic ? "연결이 끊겨 자동 승인이 대기 중입니다. 끄면 연결 복원 후에도 자동 승인하지 않습니다."
@@ -43,6 +54,7 @@ enum AppHelp {
     }
 
     static func phase(_ session: AgentSession) -> String {
+        if session.codexApprovalConflict == true { return approvalSource(session) }
         if session.automaticWaitingForConnection { return "자동 승인 설정은 켜져 있지만 요청을 받을 연결이 없습니다. 연결 설정을 확인하세요." }
         if session.isMonitoring { return "다음 지시를 받을 수 있지만 백그라운드 작업 또는 예약된 후속 작업이 남아 있습니다. 대기 중 개수에 포함하며 모든 작업이 끝났다는 뜻은 아닙니다." }
         switch session.phase {
